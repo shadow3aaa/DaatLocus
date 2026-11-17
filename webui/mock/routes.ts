@@ -670,17 +670,24 @@ async function route(method: string, path: string, url: URL, req: Request): Prom
   }
 
   // ---- config --------------------------------------------------------------
-  if (path === "/v1/config" && method === "GET") return json(configHolder.current);
-  if (path === "/v1/config" && method === "PUT") {
+  if (path === "/v1/config" && method === "GET") return json(await configView());
+  if ((path === "/v1/config" && method === "PUT") || (path === "/v1/config/preview" && method === "POST")) {
     const body = await jsonBody(req);
-    if (!body || !Array.isArray(body.models)) return invalidRequest("Expected a SetupConfigRequest body");
-    configHolder.current = body as unknown as SetupConfigRequest;
-    return json(readiness());
-  }
-  if (path === "/v1/config/preview" && method === "POST") {
-    const body = await jsonBody(req);
-    if (!body || !Array.isArray(body.models)) return invalidRequest("Expected a SetupConfigRequest body");
-    return json(readiness());
+    if (!body || !Array.isArray(body.models) || !Array.isArray(body.providers)) return invalidRequest();
+    const base = configHolder.current, revision = await configRevision(base);
+    if(body.revision !== revision)return conflict();
+    const input = body as unknown as SetupConfigRequest;
+    const name = (value:string)=>value.trim().replace(/[^\p{L}\p{N}_.-]/gu,"-").replace(/^-+|-+$/g,"");
+    const providers = input.providers.map(({credential_configured:_configured,draft_id:_draft,...provider})=>({...provider,name:name(provider.name),credential_name:name(provider.name),api_key:provider.api_key ?? base.providers.find(old=>old.name === (provider.credential_name ?? provider.name) && old.kind === provider.kind)?.api_key ?? null}));
+    if(providers.some(provider=>!provider.name || provider.kind !== "ollama" && !provider.kind.startsWith("open_code") && provider.kind !== "codex" && !provider.api_key) || new Set(providers.map(provider=>provider.name)).size !== providers.length)return invalidRequest();
+    const removed = base.providers.filter(old=>!providers.some(provider=>provider.name === old.name)).map(provider=>provider.name);
+    const models = input.models.filter(model=>!removed.includes(name(model.provider_name))).map(model=>({...model,name:name(model.name),provider_name:name(model.provider_name),model_id:model.model_id.trim()}));
+    if(models.some(model=>!model.name || !model.model_id || !providers.some(provider=>provider.name === model.provider_name)) || new Set(models.map(model=>model.name)).size !== models.length)return invalidRequest();
+    const candidate:SetupConfigRequest = {...input,providers,models,main_model:models.some(model=>model.name === name(input.main_model ?? "")) ? name(input.main_model!) : models[0]?.name ?? null,approval_model:models.some(model=>model.name === name(input.approval_model ?? "")) ? name(input.approval_model!) : null};
+    if(path.endsWith("/preview"))return json({candidate_revision:await configRevision(candidate),provider_names:providers.map(provider=>provider.name)});
+    if(configHolder.current !== base)return conflict();
+    configHolder.current = candidate;
+    return json(await configView());
   }
   if (path === "/v1/config/readiness" && method === "GET") return json(readiness());
   if (path === "/v1/config/models/discover" && method === "POST") return json({ models: [], source: "catalog" });
@@ -688,6 +695,19 @@ async function route(method: string, path: string, url: URL, req: Request): Prom
     return notFound("Provider authentication is not available in the mock server");
 
   return null;
+}
+
+function configValue(config:SetupConfigRequest) {
+  const {revision:_revision,...value} = config as SetupConfigRequest & {revision?:string};
+  return {...value,providers:[...value.providers].sort((a,b)=>a.name.localeCompare(b.name)),models:[...value.models].sort((a,b)=>a.name.localeCompare(b.name))};
+}
+async function configRevision(config:SetupConfigRequest) {
+  const bytes = new TextEncoder().encode(JSON.stringify(configValue(config)));
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+async function configView() {
+  const current = configHolder.current;
+  return {...configValue(current),revision:await configRevision(current),providers:configValue(current).providers.map(provider=>({...provider,credential_name:provider.name,api_key:null,credential_configured:Boolean(provider.api_key)}))};
 }
 
 async function sessionRoute(method: string, path: string, url: URL, req: Request): Promise<Response | null> {

@@ -20,7 +20,6 @@ pub(crate) use auth::native_bootstrap;
 use crate::{
     actors::{ActorRecord, ActorSystem, Attachment, MessageRecord, Page},
     config::{ProviderConfig, resolve_env_reference},
-    config_setup::PendingSetupProviderAuthFlow,
 };
 use axum::{
     Json, Router,
@@ -40,7 +39,7 @@ pub struct ServiceState {
     pub system: ActorSystem,
     /// Trusted browser origins. Never derive authorization from Host or forwarded headers.
     origins: Arc<Vec<String>>,
-    auth_flows: Arc<Mutex<HashMap<String, PendingSetupProviderAuthFlow>>>,
+    auth_flows: Arc<Mutex<HashMap<String, Arc<Mutex<admin::AuthFlow>>>>>,
     authentication: Arc<Mutex<auth::Authentication>>,
     codex_imports: Arc<crate::conversation_import::sources::CodexSources>,
     listen_address: Option<std::net::SocketAddr>,

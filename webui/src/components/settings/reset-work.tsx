@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { t } from "@/lib/i18n";
+import { recoverRead } from "@/lib/read-recovery";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
@@ -16,16 +17,15 @@ export function ResetWork() {
   const [confirmation, setConfirmation] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [retry, setRetry] = useState(0);
   useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     setInfo(null); setError(null); setConfirmation("");
-    void getResetStatus({signal: controller.signal}).then(value => {
-      if (!controller.signal.aborted) setInfo(value);
+    void recoverRead(() => getResetStatus({signal: controller.signal}), controller.signal, cause => setError(errorText(cause))).then(value => {
+      setInfo(value);setError(null);
     }).catch(cause => { if (!controller.signal.aborted) setError(errorText(cause)); });
     return () => controller.abort();
-  }, [open, retry]);
+  }, [open]);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -54,7 +54,6 @@ export function ResetWork() {
           <p>{t("reset_work.offline_devices")}</p>
           {!info && !error && <Spinner />}
           <StatusNote text={error} error />
-          {error && !info && <Button type="button" variant="outline" onClick={() => setRetry(value => value + 1)}>{t("app.retry")}</Button>}
           {info && <Field><FieldLabel htmlFor="dl-reset-confirmation">{t("reset_work.confirm_name", {name: info.name})}</FieldLabel><Input id="dl-reset-confirmation" value={confirmation} disabled={pending || info.resetting} autoComplete="off" spellCheck={false} onChange={event => setConfirmation(event.target.value)} /></Field>}
           <DialogFooter><Button type="button" variant="outline" disabled={pending} onClick={() => setOpen(false)}>{t("reset_work.cancel")}</Button><Button type="submit" variant="destructive" disabled={pending || !info || info.resetting || confirmation !== info.name}>{pending && <Spinner data-icon="inline-start" />}{pending ? t("reset_work.resetting") : t("reset_work.confirm")}</Button></DialogFooter>
         </form>

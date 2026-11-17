@@ -19,7 +19,14 @@ export class AutoSave<T> {
       while (this.queued !== undefined) {
         const value = this.queued; this.queued = undefined;
         try { await this.save(value); this.saved?.(); }
-        catch (error) { if(this.queued===undefined)this.retained=value;this.failed(error); }
+        catch (error) {
+          if (this.queued === undefined) {
+            this.retained = value;
+            const status = (error as {status?: number})?.status;
+            if (!status || status >= 500 || [408, 429].includes(status)) this.timer = setTimeout(() => { this.timer = undefined; void this.flush(); }, 2000);
+          }
+          this.failed(error);
+        }
       }
     })().finally(() => { this.running = undefined; if(this.queued!==undefined)return this.flush(); });
     return this.running;

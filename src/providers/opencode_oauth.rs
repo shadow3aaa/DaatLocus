@@ -1,7 +1,8 @@
 //! OpenCode Console OAuth (device-code flow) support.
 //!
 //! Standard and Go inference share the Console device-code login. Tokens are
-//! persisted in a private device-local file and resolved before inference.
+//! persisted in private device-local files, synchronized with account configuration,
+//! and resolved before inference.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -105,6 +106,8 @@ pub enum OpenCodeDevicePoll {
     Pending,
     /// The server asked us to poll more slowly.
     SlowDown,
+    Expired,
+    Denied,
     /// Authorization completed and tokens were issued.
     Ready(OpenCodeOAuthTokens),
 }
@@ -305,6 +308,7 @@ pub async fn opencode_poll_device_token(
         .send()
         .await
         .map_err(|err| miette!("OpenCode device token request failed: {err}"))?;
+    let success = response.status().is_success();
     let body = response
         .text()
         .await
@@ -314,6 +318,9 @@ pub async fn opencode_poll_device_token(
     let token: TokenResponse = serde_json::from_str(&body)
         .map_err(|err| miette!("OpenCode device token response parse failed: {err}: {body}"))?;
     if let Some(access_token) = token.access_token {
+        if !success || access_token.trim().is_empty() {
+            return Err(miette!("Invalid OpenCode token response"));
+        }
         return Ok(OpenCodeDevicePoll::Ready(OpenCodeOAuthTokens {
             access_token,
             refresh_token: token.refresh_token.unwrap_or_default(),
@@ -325,8 +332,8 @@ pub async fn opencode_poll_device_token(
     match token.error.as_deref() {
         Some("authorization_pending") => Ok(OpenCodeDevicePoll::Pending),
         Some("slow_down") => Ok(OpenCodeDevicePoll::SlowDown),
-        Some("expired_token") => Err(miette!("OpenCode device code expired")),
-        Some("access_denied") => Err(miette!("OpenCode device authorization was denied")),
+        Some("expired_token") => Ok(OpenCodeDevicePoll::Expired),
+        Some("access_denied") => Ok(OpenCodeDevicePoll::Denied),
         Some(error) => Err(miette!(
             "OpenCode device authorization failed: {}",
             token
@@ -355,7 +362,9 @@ pub async fn write_opencode_oauth_tokens(
                 "write OpenCode tokens {} failed: {err}",
                 auth_file.display()
             )
-        })
+        })?;
+    crate::accounts::configuration::oauth_changed().notify_waiters();
+    Ok(())
 }
 
 async fn read_opencode_oauth_tokens(auth_file: &Path) -> Result<OpenCodeOAuthTokens> {

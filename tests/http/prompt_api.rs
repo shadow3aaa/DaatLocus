@@ -4,8 +4,11 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 async fn composition(fixture: &Fixture, role: &str) -> Value {
-    fixture
-        .owner(Method::GET, &format!("/v1/system-prompt?role={role}"))
+    read_json(fixture.owner(Method::GET, &format!("/v1/system-prompt?role={role}"))).await
+}
+
+async fn read_json(request: reqwest::RequestBuilder) -> Value {
+    request
         .send()
         .await
         .unwrap()
@@ -144,23 +147,15 @@ async fn instruction_library_edits_membership_and_source_reads_share_one_assembl
                 .iter()
                 .all(|file| file["layer_id"].is_null())
         );
-        let body: Value = fixture
-            .owner(
-                Method::GET,
-                &format!(
-                    "/v1/system-prompt/{}?role={role}&revision={}",
-                    file["index"],
-                    enabled["revision"].as_str().unwrap()
-                ),
-            )
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let body = read_json(fixture.owner(
+            Method::GET,
+            &format!(
+                "/v1/system-prompt/{}?role={role}&revision={}",
+                file["index"],
+                enabled["revision"].as_str().unwrap()
+            ),
+        ))
+        .await;
         assert_eq!(body["content"], created["content"]);
     }
     let previous_core = composition(&fixture, "core").await;
@@ -212,16 +207,8 @@ async fn instruction_library_edits_membership_and_source_reads_share_one_assembl
             .status(),
         StatusCode::OK
     );
-    let library: Value = fixture
-        .owner(Method::GET, "/v1/instruction-layers?q=shared&limit=1")
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let library =
+        read_json(fixture.owner(Method::GET, "/v1/instruction-layers?q=shared&limit=1")).await;
     assert_eq!(library["items"][0]["id"], id, "search includes the content");
     assert!(library["items"][0].get("content").is_none());
     assert_eq!(
@@ -303,6 +290,66 @@ async fn instruction_mutations_require_owner_origin_and_valid_file_names() {
 }
 
 #[tokio::test]
+async fn instruction_creation_identity_is_create_only_and_retries_do_not_publish_changes() {
+    let fixture = Fixture::new().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let body = json!({"id":id,"name":"stable","content":"Original"});
+    let created = read_json(
+        fixture
+            .owner(Method::POST, "/v1/instruction-layers")
+            .json(&body),
+    )
+    .await;
+    assert_eq!(created["id"], id);
+    let store = fixture.system.instructions();
+    store
+        .replace(
+            daat_locus::instruction_layers::Role::Core,
+            vec![id.clone()],
+            |_| Ok(()),
+        )
+        .unwrap();
+    let before = store.snapshot();
+    let cursor = store.event_cursor();
+    let replay = read_json(
+        fixture
+            .owner(Method::POST, "/v1/instruction-layers")
+            .json(&body),
+    )
+    .await;
+    assert_eq!(replay["revision"], created["revision"]);
+    assert_eq!(store.snapshot(), before);
+    assert_eq!(store.event_cursor(), cursor);
+    for request in [
+        json!({"id":id,"name":"stable","content":"Different"}),
+        json!({"id":uuid::Uuid::new_v4(),"name":"STABLE.md","content":"Duplicate"}),
+    ] {
+        assert_eq!(
+            fixture
+                .owner(Method::POST, "/v1/instruction-layers")
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let path = format!("/v1/instruction-layers/{id}");
+    assert_eq!(
+        fixture
+            .owner(Method::PATCH, &path)
+            .json(&json!({"name":"stable","content":"Missing revision"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(store.snapshot(), before);
+}
+
+#[tokio::test]
 async fn role_prompt_files_match_sources_and_reject_stale_or_invalid_reads() {
     let fixture = Fixture::new().await;
     assert_eq!(
@@ -326,31 +373,18 @@ async fn role_prompt_files_match_sources_and_reject_stale_or_invalid_reads() {
                 .replace("{{models}}", r#"[{"model":"mock","capabilities":""}]"#),
         ),
     ] {
-        let list: Value = fixture
-            .owner(
-                Method::GET,
-                &format!("/v1/system-prompt?role={role}&limit=1"),
-            )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let list = read_json(fixture.owner(
+            Method::GET,
+            &format!("/v1/system-prompt?role={role}&limit=1"),
+        ))
+        .await;
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert!(list["items"][0].get("content").is_none());
         let base = format!(
             "/v1/system-prompt/0?role={role}&revision={}",
             list["revision"].as_str().unwrap()
         );
-        let file: Value = fixture
-            .owner(Method::GET, &base)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let file = read_json(fixture.owner(Method::GET, &base)).await;
         assert_eq!(file["content"], expected);
         assert!(file["next_offset"].is_null());
         assert_eq!(
@@ -362,17 +396,11 @@ async fn role_prompt_files_match_sources_and_reject_stale_or_invalid_reads() {
                 .status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        let catalog: Value = fixture
-            .owner(
-                Method::GET,
-                &format!("/v1/system-prompt?role={role}&limit=100"),
-            )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let catalog = read_json(fixture.owner(
+            Method::GET,
+            &format!("/v1/system-prompt?role={role}&limit=100"),
+        ))
+        .await;
         let has_platform_patch = catalog["items"]
             .as_array()
             .unwrap()
@@ -388,17 +416,11 @@ async fn role_prompt_files_match_sources_and_reject_stale_or_invalid_reads() {
             "the inspected assembly must enforce the same Core/platform boundary as execution"
         );
         if role == "core" {
-            let next: Value = fixture
-                .owner(
-                    Method::GET,
-                    &format!("/v1/system-prompt?role={role}&after=1&limit=1"),
-                )
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let next = read_json(fixture.owner(
+                Method::GET,
+                &format!("/v1/system-prompt?role={role}&after=1&limit=1"),
+            ))
+            .await;
             assert_eq!(next["items"][0]["index"], 1);
         }
     }

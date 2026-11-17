@@ -38,10 +38,11 @@ pub use codex_oauth::{
     codex_oauth_client_version, codex_oauth_default_base_url, import_codex_cli_oauth_file,
     imported_codex_oauth_auth_file, write_codex_oauth_tokens,
 };
+pub(crate) use codex_oauth::{codex_oauth_snapshot, codex_oauth_storage};
 mod opencode_oauth;
 pub use opencode_oauth::{
     OPENCODE_GO_BASE_URL, OPENCODE_OAUTH_DEFAULT_SERVER, OPENCODE_ZEN_BASE_URL, OpenCodeDevicePoll,
-    OpenCodeOAuthClient, opencode_auth_file_path, opencode_console_access,
+    OpenCodeOAuthClient, OpenCodeOAuthTokens, opencode_auth_file_path, opencode_console_access,
     opencode_poll_device_token, opencode_start_device_code, write_opencode_oauth_tokens,
 };
 mod ollama;

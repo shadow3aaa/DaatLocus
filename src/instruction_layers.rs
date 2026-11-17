@@ -371,19 +371,20 @@ impl InstructionStore {
             return Err(ActorError::Invalid("Empty instruction file".into()).into());
         }
         self.update(|library| {
-            let existing = id
-                .map(|id| {
-                    library
-                        .layers
-                        .iter()
-                        .position(|layer| layer.id == id)
-                        .ok_or_else(|| ActorError::NotFound("Instruction file not found".into()))
-                })
-                .transpose()?;
-            if let Some(index) = existing
-                && revision != Some(library.layers[index].revision().as_str())
-            {
-                return Err(ActorError::Conflict("Instruction file changed".into()).into());
+            let existing = library
+                .layers
+                .iter()
+                .position(|layer| Some(layer.id.as_str()) == id);
+            if let Some(index) = existing {
+                let current = &library.layers[index];
+                if revision.is_none() && current.name == name && current.content == content {
+                    return Ok(current.clone());
+                }
+                if revision != Some(current.revision().as_str()) {
+                    return Err(ActorError::Conflict("Instruction file changed".into()).into());
+                }
+            } else if revision.is_some() {
+                return Err(ActorError::NotFound("Instruction file not found".into()).into());
             }
             if library.layers.iter().any(|layer| {
                 Some(layer.id.as_str()) != id && layer.name.to_lowercase() == name.to_lowercase()
@@ -711,8 +712,22 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = InstructionStore::open(directory.path(), StageId::new()).unwrap();
         let file = store
-            .save(None, None, "instruction.md", "Original text".into())
+            .save(
+                Some(&Uuid::new_v4().to_string()),
+                None,
+                "instruction.md",
+                "Original text".into(),
+            )
             .unwrap();
+        let reopened = InstructionStore::open(directory.path(), store.snapshot().writer).unwrap();
+        let cursor = reopened.event_cursor();
+        assert_eq!(
+            reopened
+                .save(Some(&file.id), None, "instruction", "Original text".into())
+                .unwrap(),
+            file
+        );
+        assert_eq!(reopened.event_cursor(), cursor);
         let saved = store
             .save(
                 Some(&file.id),

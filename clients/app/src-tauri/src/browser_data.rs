@@ -21,7 +21,7 @@ pub(crate) struct Search {
     pub query: String,
     pub time: u64,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Visit {
     pub id: String,
     pub url: String,
@@ -111,36 +111,49 @@ impl Library {
                 if title.len() > 4096 {
                     return Err("Bookmark name is too long".into());
                 }
-                if id.is_some()
-                    && !self
-                        .bookmarks
-                        .iter()
-                        .any(|entry| Some(entry.id.as_str()) == id)
-                {
-                    return Err("Bookmark no longer exists".into());
+                let title = if title.is_empty() {
+                    default_title.as_str()
+                } else {
+                    title
+                };
+                let creation_id = input["create_id"].as_str();
+                if id.is_some() == creation_id.is_some() {
+                    return Err("Specify a bookmark or creation identity".into());
                 }
-                if id.is_some()
-                    && self
-                        .bookmarks
-                        .iter()
-                        .any(|entry| entry.url == url && Some(entry.id.as_str()) != id)
+                let target = id.or(creation_id).unwrap();
+                let previous = self.bookmarks.iter().find(|entry| entry.id == target);
+                if let Some(key) = creation_id {
+                    if !uuid::Uuid::parse_str(key).is_ok_and(|id| id.to_string() == key) {
+                        return Err("Invalid bookmark creation identity".into());
+                    }
+                    if let Some(entry) = previous {
+                        return if entry.url == url && entry.title == title {
+                            Ok(json!(entry))
+                        } else {
+                            Err("Bookmark changed".into())
+                        };
+                    }
+                } else {
+                    let current = previous.ok_or("Bookmark no longer exists")?;
+                    if serde_json::from_value::<Visit>(input["expected"].clone())
+                        .ok()
+                        .as_ref()
+                        != Some(current)
+                    {
+                        return Err("Bookmark changed".into());
+                    }
+                }
+                if self
+                    .bookmarks
+                    .iter()
+                    .any(|entry| entry.url == url && entry.id != target)
                 {
                     return Err("This page is already bookmarked".into());
                 }
-                let previous = self
-                    .bookmarks
-                    .iter()
-                    .find(|entry| id.map_or(entry.url == url, |id| entry.id == id));
                 let entry = Visit {
-                    id: previous
-                        .map(|entry| entry.id.clone())
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()),
+                    id: target.into(),
                     url,
-                    title: if title.is_empty() {
-                        default_title
-                    } else {
-                        title.into()
-                    },
+                    title: title.into(),
                     time: now(),
                     favicon: input["favicon"]
                         .as_str()
@@ -306,16 +319,16 @@ mod tests {
         let mut library = Library::default();
         library.visit("https://example.com/history", "History");
         let icon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6sVcAAAAASUVORK5CYII=";
-        let first = library
-            .saved(
-                "save_bookmark",
-                json!({"url":"https://example.com","title":"Original","favicon":icon}),
-            )
-            .unwrap();
+        let creation = json!({"create_id":uuid::Uuid::new_v4(),"url":"https://example.com","title":"Original","favicon":icon});
+        let first = library.saved("save_bookmark", creation.clone()).unwrap();
+        assert_eq!(
+            library.saved("save_bookmark", creation.clone()).unwrap(),
+            first
+        );
         let duplicate = library
             .saved(
                 "save_bookmark",
-                json!({"url":"https://example.com/","title":"Changed"}),
+                json!({"id":first["id"],"expected":first,"url":"https://example.com/","title":"Changed"}),
             )
             .unwrap();
         assert_eq!(first["id"], duplicate["id"]);
@@ -327,10 +340,15 @@ mod tests {
             .unwrap();
         assert_eq!(loaded["item"]["title"], "Changed");
         assert_eq!(loaded["item"]["favicon"], icon);
+        assert!(
+            library.saved("save_bookmark", creation).is_err(),
+            "a late creation retry cannot overwrite a newer edit"
+        );
+        assert!(library.saved("save_bookmark", json!({"id":first["id"],"expected":first,"url":"https://example.org/lost","title":"Stale"})).is_err());
         library
             .saved(
                 "save_bookmark",
-                json!({"id":first["id"],"url":"https://example.org/docs","title":"Documentation"}),
+                json!({"id":first["id"],"expected":loaded["item"],"url":"https://example.org/docs","title":"Documentation"}),
             )
             .unwrap();
         library.save(root.path()).unwrap();

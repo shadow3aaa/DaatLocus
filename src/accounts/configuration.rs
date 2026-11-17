@@ -1,5 +1,5 @@
-//! Account-owned model definitions. Local OAuth files, locale and listener remain
-//! device settings; signed records travel only between private account peers.
+//! Account-owned models and provider credentials. Signed private records never
+//! carry device-local file locations, locale or listener settings.
 use crate::{
     actors::ActorSystem,
     config::{Config, ModelConfig, ProviderConfig},
@@ -100,6 +100,8 @@ pub struct Definitions {
     models: HashMap<String, ModelConfig>,
     main_model: String,
     approval_model: Option<String>,
+    #[serde(default)]
+    oauth: Vec<super::oauth::Credential>,
 }
 impl Definitions {
     fn from_config(config: &Config, account: String, revision: u64, writer: StageId) -> Self {
@@ -113,7 +115,7 @@ impl Definitions {
             }
         }
         Self {
-            version: 1,
+            version: 2,
             issued_at_ms: chrono::Utc::now().timestamp_millis(),
             account,
             revision,
@@ -122,6 +124,7 @@ impl Definitions {
             models: config.models.clone(),
             main_model: config.main_model.clone(),
             approval_model: config.approval_model.clone(),
+            oauth: Vec::new(),
         }
     }
     fn materialize(&self, base: &Config) -> Config {
@@ -167,6 +170,11 @@ pub struct ConfigurationStore {
     lock: Arc<Mutex<()>>,
     changed: Arc<Notify>,
 }
+
+pub(crate) fn oauth_changed() -> &'static Notify {
+    static CHANGED: Notify = Notify::const_new();
+    &CHANGED
+}
 impl ConfigurationStore {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory).into_diagnostic()?;
@@ -201,7 +209,7 @@ impl ConfigurationStore {
             fresh,
             |data: &Definitions| data.issued_at_ms,
         )?;
-        if data.version != 1
+        if !matches!(data.version, 1 | 2)
             || data.revision == 0
             || data.revision == u64::MAX
             || host.account_id().as_deref() != Some(&data.account)
@@ -209,9 +217,11 @@ impl ConfigurationStore {
         {
             return Err(miette!("Configuration does not belong to this account"));
         }
-        data.materialize(&host.system.config())
+        let config = data.materialize(&host.system.config());
+        config
             .validate_settings()
             .map_err(|_| miette!("Account model definitions are incomplete"))?;
+        super::oauth::validate(&data.oauth, &config)?;
         Ok(data)
     }
     pub fn binding(record: &Record) -> String {
@@ -228,7 +238,31 @@ impl ConfigurationStore {
             .transpose()
     }
     pub fn candidate(host: &Host, record: &Record) -> Result<Config> {
-        Ok(Self::verify(host, record, false)?.materialize(&host.system.config()))
+        let data = Self::verify(host, record, false)?;
+        Ok(host
+            .configurations
+            .materialize(&data, &host.system.config(), host.local))
+    }
+    fn materialize(&self, data: &Definitions, base: &Config, local: StageId) -> Config {
+        let mut config = data.materialize(base);
+        super::oauth::materialize(
+            &data.oauth,
+            &mut config,
+            self.path.parent().expect("account directory"),
+            data.writer == local,
+        );
+        config
+    }
+    pub async fn restore(&self, host: &Host, record: &Record) -> Result<()> {
+        let data = Self::verify(host, record, false)?;
+        let config = self.materialize(&data, &host.system.config(), host.local);
+        let persistent = config.clone();
+        host.system
+            .update_config_with(config, async {
+                super::oauth::persist(&data.oauth, &persistent, false)?;
+                persist_device_config(&host.system, &persistent)
+            })
+            .await
     }
     fn persist(&self, record: &Record) -> Result<()> {
         let bytes = Zeroizing::new(
@@ -246,6 +280,9 @@ impl ConfigurationStore {
     }
     pub fn publish(&self, host: &Host, config: &Config) -> Result<()> {
         let _lock = self.lock.lock();
+        self.publish_locked(host, config)
+    }
+    fn publish_locked(&self, host: &Host, config: &Config) -> Result<()> {
         let old = self
             .current()?
             .map(|record| Self::verify(host, &record, false))
@@ -254,8 +291,9 @@ impl ConfigurationStore {
         let own = host
             .enrollment()
             .map_err(|_| miette!("Account membership unavailable"))?;
-        let data =
+        let mut data =
             Definitions::from_config(config, own.root.group_id.clone(), revision, host.local);
+        data.oauth = super::oauth::capture(config)?;
         let record = Record {
             enrollment: own,
             proof: host
@@ -266,6 +304,33 @@ impl ConfigurationStore {
         };
         Self::verify(host, &record, false)?;
         self.persist(&record)
+    }
+    pub(crate) fn publish_oauth_changes(&self, host: &Host) -> Result<()> {
+        let _lock = self.lock.lock();
+        let Some(record) = self.current()? else {
+            return Ok(());
+        };
+        let previous = Self::verify(host, &record, false)?;
+        let config = host.system.config();
+        // A settings transaction persists its signed candidate before publishing
+        // the live registry. Do not export credentials against that older registry.
+        let live = Definitions::from_config(
+            &config,
+            previous.account.clone(),
+            previous.revision,
+            host.local,
+        );
+        if previous.providers != live.providers
+            || previous.models != live.models
+            || previous.main_model != live.main_model
+            || previous.approval_model != live.approval_model
+        {
+            return Ok(());
+        }
+        if previous.oauth != super::oauth::capture(&config)? {
+            self.publish_locked(host, &config)?;
+        }
+        Ok(())
     }
     pub fn needs_import(&self, host: &Host, record: &Record) -> Result<Option<Config>> {
         let next = Self::verify(host, record, true)?;
@@ -281,16 +346,27 @@ impl ConfigurationStore {
                 return Err(miette!("Conflicting account configuration revision"));
             }
         }
-        Ok(Some(next.materialize(&host.system.config())))
+        Ok(Some(self.materialize(
+            &next,
+            &host.system.config(),
+            host.local,
+        )))
     }
     pub async fn import(&self, host: &Host, record: Record) -> Result<bool> {
         let Some(candidate) = self.needs_import(host, &record)? else {
             return Ok(false);
         };
+        let next = Self::verify(host, &record, true)?;
+        let credentials_unchanged = self
+            .current()?
+            .map(|record| Self::verify(host, &record, false))
+            .transpose()?
+            .is_some_and(|current| current.oauth == next.oauth);
         if serde_json::to_value(&candidate)
             .map_err(|_| miette!("Cannot compare model definitions"))?
             == serde_json::to_value(host.system.config())
                 .map_err(|_| miette!("Cannot compare model definitions"))?
+            && credentials_unchanged
         {
             let _lock = self.lock.lock();
             if self.needs_import(host, &record)?.is_some() {
@@ -308,6 +384,8 @@ impl ConfigurationStore {
                 if store.current()?.map(|record| Self::binding(&record)) != expected {
                     return Err(miette!("Account configuration changed during import"));
                 }
+                let data = Self::verify(host, &record, true)?;
+                super::oauth::persist(&data.oauth, &persistent, true)?;
                 persist_device_config(&host.system, &persistent)?;
                 store.persist(&record)
             })
@@ -423,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn opencode_channel_sync_omits_sender_auth_and_retains_receiver_login() {
+    fn opencode_definitions_without_credentials_retain_receiver_paths() {
         for (source, target) in [
             ("open-code-console-oauth", "open-code-go-oauth"),
             ("open-code-go-oauth", "open-code-console-oauth"),

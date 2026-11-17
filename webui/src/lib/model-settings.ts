@@ -16,7 +16,9 @@ export function removeConfiguredModel(config: SetupConfigRequest, index: number)
 }
 
 export function selectDiscoveredModel(model: ModelConfig, found: DiscoveredModel): ModelConfig {
+  const {context_window_tokens:_context,max_completion_tokens:_output,...number_text} = model.number_text ?? {};
   return {...model,
+    number_text,
     name: !model.name || model.name === model.model_id ? found.id : model.name,
     model_id: found.id, context_window_tokens: found.context_window_tokens ?? null,
     capabilities: model.model_id === found.id ? model.capabilities : "",

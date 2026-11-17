@@ -3,6 +3,7 @@ import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import * as api from "@/lib/actor-api";
 import { clearStoredDrafts, loadDraft, saveDraft } from "@/lib/conversation-drafts";
+import { recoverRead } from "@/lib/read-recovery";
 export type GenerationDraft = {
   generation: number;
   assistant: string;
@@ -18,7 +19,6 @@ export type ConversationState = {
   events: api.EventRecord[];
   generations: Record<string, GenerationDraft>;
   tools: ToolRef[];
-  toolNext: Record<string, number | null>;
   approvals: api.ApprovalRecord[];
   cursor: number;
   nextCursor: number | null;
@@ -43,8 +43,6 @@ export type ConversationAction = {
 } | {
   type: "tools";
   actorId: string;
-  messageId: string;
-  nextCursor: number | null;
   tools: api.ToolSummary[];
 } | {
   type: "approval";
@@ -54,7 +52,7 @@ export type ConversationAction = {
   type: "cursor";
   cursor: number;
 };
-export function initialConversation(actorId: string | null): ConversationState { return { actorId, actor: null, messages: [], events: [], generations: {}, tools: [], toolNext: {}, approvals: [], cursor: 0, nextCursor: null, deleted: false }; }
+export function initialConversation(actorId: string | null): ConversationState { return { actorId, actor: null, messages: [], events: [], generations: {}, tools: [], approvals: [], cursor: 0, nextCursor: null, deleted: false }; }
 const terminal = (status: api.MessageStatus) => !["queued", "running"].includes(status);
 function mergeMessages(current: api.MessageRecord[], incoming: api.MessageRecord[]): api.MessageRecord[] {
   const values = new Map(current.map(message => [message.id, message]));
@@ -81,7 +79,7 @@ export function conversationReducer(state: ConversationState, action: Conversati
     case "page": return { ...state, messages: mergeMessages(state.messages, [...action.page.items, ...(action.page.active ? [action.page.active] : [])].filter(message => message.actor_id === state.actorId)), nextCursor: action.page.next_cursor,
       cursor: action.initial ? Math.max(state.cursor, action.page.event_cursor ?? 0) : state.cursor };
     case "message": return action.message.actor_id === state.actorId ? { ...state, messages: mergeMessages(state.messages, [action.message]) } : state;
-    case "tools": return action.actorId === state.actorId ? { ...state, tools: mergeTools(state.tools, action.tools.map(tool => ({ ...tool, status: "completed" }))), toolNext: { ...state.toolNext, [action.messageId]: action.nextCursor } } : state;
+    case "tools": return action.actorId === state.actorId ? { ...state, tools: mergeTools(state.tools, action.tools.map(tool => ({ ...tool, status: "completed" }))) } : state;
     case "approval": {
       if (action.actorId !== state.actorId)
         return state;
@@ -223,7 +221,6 @@ export function useActorConversation(actorId: string | null, options: Conversati
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [streamStatus, setStreamStatus] = useState<api.StreamStatus>("closed");
-  const [toolDetails, setToolDetails] = useState<Record<string, api.ToolResult>>({});
   const [reload, setReload] = useState(0);
   const draftEntry = useCallback(() => { let entry = sessionDrafts.get(draftKey); if (!entry) {
     entry = actorId ? loadDraft(draftKey, actorId) || { text: "", attachments: [] } : { text: "", attachments: [] };
@@ -257,15 +254,10 @@ export function useActorConversation(actorId: string | null, options: Conversati
     try {
       const page = await api.listToolSummaries(actorId, messageId, { before, signal: controller.current?.signal });
       if (valid(generation))
-        dispatch({ type: "tools", actorId, messageId, nextCursor: page.next_cursor, tools: page.items });
+        dispatch({ type: "tools", actorId, tools: page.items });
       return page;
     } finally { inFlight.delete(messageId); }
   }, [actorId, valid]);
-  const loadMoreTools = useCallback(async (messageId: string) => {
-    const before = stateRef.current.toolNext[messageId];
-    if (before === undefined || before === null) return;
-    return loadTools(messageId, before);
-  }, [loadTools]);
   useEffect(() => {
     if (!acceptsInput) return;
     const sync = () => { const entry = draftEntry(); setDraftState(entry.text); setSkillsState(entry.skills || []); setAttachments([...entry.attachments]); setUploading(Boolean(entry.uploadQueue?.pending)); };
@@ -285,7 +277,6 @@ export function useActorConversation(actorId: string | null, options: Conversati
     controller.current = abort;
     loadingTools.current = new Set();
     dispatch({ type: "reset", actorId });
-    setToolDetails({});
     setError(null);
     setSending(false);
     setUploading(false);
@@ -303,8 +294,9 @@ export function useActorConversation(actorId: string | null, options: Conversati
       try {
         // Capture the history cursor first; Actor changes during subsequent
         // reads are replayed by the stream and deduplicated by event ID.
-        const page = await api.listMessages(actorId!, { signal: abort.signal });
-        const actor = await api.getActor(actorId!, { signal: abort.signal });
+        const readFailed = (failure: unknown) => { if (valid(generation)) { setError(errorText(failure)); setLoading(false); } };
+        const page = await recoverRead(() => api.listMessages(actorId!, { signal: abort.signal }), abort.signal, readFailed);
+        const actor = await recoverRead(() => api.getActor(actorId!, { signal: abort.signal }), abort.signal, readFailed);
         if (!valid(generation))
           return;
         dispatch({ type: "page", page, initial: true });
@@ -323,9 +315,10 @@ export function useActorConversation(actorId: string | null, options: Conversati
           }).catch(() => {});
         }
         setLoading(false);
+        setError(null);
         // Ancillary history loads must not prevent the live subscription.
         void (async () => {
-          const approvalPage = await api.listApprovals(actorId!, { limit: 30, signal: abort.signal });
+          const approvalPage = await recoverRead(() => api.listApprovals(actorId!, { limit: 30, signal: abort.signal }), abort.signal);
           if (!valid(generation))
             return;
           for (const approval of approvalPage.items)
@@ -334,9 +327,9 @@ export function useActorConversation(actorId: string | null, options: Conversati
           const visible = [...new Map([...page.items, ...(page.active ? [page.active] : [])].map(message => [message.id, message])).values()];
           for (let start = 0; start < visible.length; start += 4)
             await Promise.all(visible.slice(start, start + 4).map(async (message) => {
-              const refs = await api.listToolSummaries(actorId!, message.id, { limit: 30, signal: abort.signal });
+              const refs = await recoverRead(() => api.listToolSummaries(actorId!, message.id, { limit: 30, signal: abort.signal }), abort.signal);
               if (valid(generation))
-                dispatch({ type: "tools", actorId: actorId!, messageId: message.id, nextCursor: refs.next_cursor, tools: refs.items });
+                dispatch({ type: "tools", actorId: actorId!, tools: refs.items });
             }));
         })().catch(failure => { if (valid(generation) && !abort.signal.aborted)
           setError(errorText(failure)); });
@@ -418,7 +411,6 @@ export function useActorConversation(actorId: string | null, options: Conversati
       dispatch({ type: "actor", actor });
     return actor;
   }, [actorId, valid]);
-  const refresh = useCallback(async () => { setReload(value => value + 1); }, []);
   const send = useCallback(async (content?: string, attachmentIds?: string[], onAccepted?: (message: api.MessageRecord) => void) => {
     if (!acceptsInput || !actorId || sending || !enabled || stateRef.current.actorId !== actorId)
       return;
@@ -482,23 +474,11 @@ export function useActorConversation(actorId: string | null, options: Conversati
     }
   }, [actorId, enabled, draftEntry, draftKey, valid, acceptsInput]);
   const removeAttachment = useCallback((id: string) => { const entry = draftEntry(); entry.attachments = entry.attachments.filter(item => item.id !== id); setAttachments([...entry.attachments]); notifyDraft(draftKey); }, [draftEntry, draftKey]);
-  const loadToolDetails = useCallback(async (resultId: string) => {
-    if (!actorId)
-      return;
-    if (toolDetails[resultId])
-      return toolDetails[resultId];
-    const generation = epoch.current;
-    const detail = await api.getToolResult(actorId, resultId, { signal: controller.current?.signal });
-    if (valid(generation))
-      setToolDetails(previous => ({ ...previous, [resultId]: detail }));
-    return detail;
-  }, [actorId, toolDetails, valid]);
   const live = useMemo(() => new Map(Object.entries(state.generations)), [state.generations]);
   const current = state.actorId === actorId && enabled;
   return { ...(current ? state : initialConversation(actorId)), live: current ? live : new Map<string, GenerationDraft>(),
     skills: current ? skills : acceptsInput ? draftEntry().skills || [] : [], setSkills,
     draft: current ? draft : acceptsInput ? draftEntry().text : "", setDraft, attachments: current ? attachments : acceptsInput ? draftEntry().attachments : [], uploading, addAttachments, removeAttachment,
-    loading: loading || Boolean(actorId && enabled && !current), loadingOlder, hasMore: current && state.nextCursor !== null, more: current && state.nextCursor !== null, loadOlder, loadMore: loadOlder,
-    sending, send, error, streamStatus, connected: streamStatus === "connected", refresh, refreshActor,
-    loadTools, loadMoreTools, loadToolDetails, fetchResult: loadToolDetails, toolDetails: current ? toolDetails : {} };
+    loading: loading || Boolean(actorId && enabled && !current), loadingOlder, hasMore: current && state.nextCursor !== null, loadOlder,
+    sending, send, error, streamStatus, refreshActor, loadTools };
 }

@@ -3,6 +3,7 @@ mod bootstrap;
 pub mod configuration;
 pub mod login_error;
 pub mod network;
+mod oauth;
 pub mod public_connection;
 mod relay;
 mod store;

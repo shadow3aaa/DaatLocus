@@ -19,16 +19,8 @@ export function mockPreviewPlugin(): Plugin {
     },
     resolveId(id,importer) {
       const normalized=id.replaceAll("\\", "/").replace(/\.ts$/, "");
-      if (id === "@/lib/transport" || id === "./transport" && importer?.replaceAll("\\", "/").includes("/src/lib/")) return path.resolve(import.meta.dirname,"transport.ts");
-      if (id === "@/lib/desktop-account" || id === "./desktop-account" && importer?.replaceAll("\\", "/").includes("/src/lib/")) return path.resolve(import.meta.dirname,"desktop-account.ts");
-      if (id === "@/lib/browser-workspace" || normalized.endsWith("/src/lib/browser-workspace")) return path.resolve(import.meta.dirname, "browser-workspace.ts");
-      if (process.env.DAAT_LOCUS_MOCK_MACOS === "1" && (id === "@/lib/desktop-window" || id.replaceAll("\\", "/").endsWith("/src/lib/desktop-window"))) return path.resolve(import.meta.dirname, "desktop-window.ts");
-      if (process.env.DAAT_LOCUS_MOCK_MACOS === "1" && (id === "@/lib/macos-computer-use" || id.replaceAll("\\", "/").endsWith("/src/lib/macos-computer-use"))) return path.resolve(import.meta.dirname, "macos-computer-use.ts");
-      if (process.env.DAAT_LOCUS_MOCK_PHONE === "1") {
-        const normalized = id.replaceAll("\\", "/");
-        if (id === "@/lib/phone-use" || normalized.endsWith("/src/lib/phone-use")) return path.resolve(import.meta.dirname, "phone-use.ts");
-        if (id === "@/lib/mobile" || normalized.endsWith("/src/lib/mobile")) return path.resolve(import.meta.dirname, "mobile.ts");
-      }
+      const mocks = ["transport","desktop-account","browser-workspace",...(process.env.DAAT_LOCUS_MOCK_MACOS === "1" ? ["desktop-window","macos-computer-use"] : []),...(process.env.DAAT_LOCUS_MOCK_PHONE === "1" ? ["phone-use","mobile"] : [])];
+      for(const name of mocks)if(normalized === `@/lib/${name}` || normalized.endsWith(`/src/lib/${name}`) || normalized === `./${name}` && importer?.replaceAll("\\","/").includes("/src/lib/"))return path.resolve(import.meta.dirname,`${name}.ts`);
       if (id === "@/generated/account-pake/daat_locus_auth" ||
           id.replaceAll("\\", "/").endsWith("/src/generated/account-pake/daat_locus_auth")) {
         return path.resolve(import.meta.dirname, "account-pake.ts");

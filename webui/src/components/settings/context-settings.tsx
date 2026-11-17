@@ -1,7 +1,8 @@
-import { lazy, Suspense, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckIcon, PencilIcon, PlusIcon, SearchIcon, Trash2Icon } from "lucide-react";
-import { allInstructionLayers, allPromptFiles, displayPromptFiles, formatPromptTokens, instructionLayer, instructionLayers, layerColor, layerError, promptLayerWindow, LIBRARY_VISIBLE_LAYERS as VISIBLE_LAYERS, promptContent, promptFileKey, replacePromptLayers, saveInstructionLayer, subscribePromptChanges, type InstructionLayer, type InstructionLayerDetail, type PromptFile, type PromptRole, type PromptFiles } from "@/lib/system-prompt";
+import { allInstructionLayers, allPromptFiles, displayPromptFiles, formatPromptTokens, instructionLayer, instructionLayers, layerColor, layerError, promptLayerWindow, LIBRARY_VISIBLE_LAYERS as VISIBLE_LAYERS, promptContent, promptFileKey, replacePromptLayers, subscribePromptChanges, type InstructionLayer, type InstructionLayerDetail, type PromptFile, type PromptRole, type PromptFiles } from "@/lib/system-prompt";
+import type { InstructionDrafts } from "@/lib/instruction-drafts";
 import { ActorApiError } from "@/lib/actor-api";
 import { t } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
@@ -14,13 +15,13 @@ import { InstructionEditor } from "./instruction-editor";
 
 const PromptScene = lazy(() => import("./prompt-scene"));
 
-export function ContextSettings() {
+export function ContextSettings({drafts}: {drafts: InstructionDrafts}) {
   useTranslation();
   const [role, setRole] = useState<PromptRole>("core");
-  return <PromptWorkspace key={role} role={role} onRoleChange={setRole} />;
+  return <PromptWorkspace key={role} role={role} onRoleChange={setRole} drafts={drafts} />;
 }
 
-function PromptWorkspace({ role, onRoleChange }: { role: PromptRole; onRoleChange(role: PromptRole): void }) {
+function PromptWorkspace({ role, onRoleChange, drafts }: { role: PromptRole; onRoleChange(role: PromptRole): void; drafts: InstructionDrafts }) {
   const target = useRef<HTMLSpanElement>(null), assemblyLine = useRef<SVGPathElement>(null), libraryLine = useRef<SVGPathElement>(null);
   const removal = useRef<SVGPathElement>(null), removeTarget = useRef<HTMLButtonElement>(null);
   const creation = useRef<SVGPathElement>(null), createTarget = useRef<HTMLButtonElement>(null);
@@ -46,9 +47,7 @@ function PromptWorkspace({ role, onRoleChange }: { role: PromptRole; onRoleChang
   const [detail, setDetail] = useState<InstructionLayerDetail>();
   const [loading, setLoading] = useState(false), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const [noWebGL, setNoWebGL] = useState(false);
-  const [editing, setEditing] = useState(false), [editingFile, setEditingFile] = useState<InstructionLayerDetail | null>(null);
-  const [draft, setDraft] = useState({ name: "", content: "" });
-  const revealLibrary = useRef<string | undefined>(undefined);
+  const {open:editing} = useSyncExternalStore(drafts.subscribe,drafts.getSnapshot);
   useEffect(() => {
     const controller = new AbortController();
     void subscribePromptChanges({ signal: controller.signal, onCursor: () => { setReload(value => value + 1); setLibraryReload(value => value + 1); } });
@@ -62,8 +61,8 @@ function PromptWorkspace({ role, onRoleChange }: { role: PromptRole; onRoleChang
   useEffect(() => {
     if (!data?.editable_layers) return;
     const controller = new AbortController(); setLibraryLoading(true);
-    const request = revealLibrary.current || library.length > 50 ? allInstructionLayers(search, { signal: controller.signal }) : instructionLayers(search, 0, { signal: controller.signal });
-    void request.then(page => { const selected = revealLibrary.current ?? libraryKey; const index = Math.max(0, page.items.findIndex(file => file.id === selected)); setLibrary(page.items); setNext(page.next_cursor); setStart(index); setLibraryKey(page.items[index]?.id); revealLibrary.current = undefined; })
+    const request = library.length > 50 ? allInstructionLayers(search, { signal: controller.signal }) : instructionLayers(search, 0, { signal: controller.signal });
+    void request.then(page => { const index = Math.max(0, page.items.findIndex(file => file.id === libraryKey)); setLibrary(page.items); setNext(page.next_cursor); setStart(index); setLibraryKey(page.items[index]?.id); })
       .catch(error => { if (!controller.signal.aborted) setError(layerError(error)); })
       .finally(() => { if (!controller.signal.aborted) setLibraryLoading(false); });
     return () => controller.abort();
@@ -128,27 +127,7 @@ function PromptWorkspace({ role, onRoleChange }: { role: PromptRole; onRoleChang
     finally { setBusy(false); }
   }
   function create() {
-    setEditingFile(null); setDraft({ name: "", content: "" }); setSource("library"); setEditing(true); setError("");
-  }
-  async function save(value: { name: string; content: string }) {
-    if (busy || !value.name.trim() || !value.content.trim() || /[/\\]/.test(value.name)) return;
-    setBusy(true); setError("");
-    try {
-      const saved = await saveInstructionLayer(value, editingFile ?? undefined);
-      setEditingFile(saved);
-      await refresh();
-      const result = await allInstructionLayers("");
-      revealLibrary.current = search ? saved.id : undefined;
-      setQuery(""); setLibrary(result.items); setNext(result.next_cursor);
-      setLibraryKey(saved.id); setStart(Math.max(0, result.items.findIndex(file => file.id === saved.id)));
-      setEditing(false);
-    } catch (error) {
-      if (error instanceof ActorApiError && error.status === 409 && editingFile) {
-        try { setEditingFile(await instructionLayer(editingFile.id)); } catch { /* Preserve the draft if the connection is unavailable. */ }
-      }
-      setError(layerError(error));
-    }
-    finally { setBusy(false); }
+    drafts.edit(); setSource("library"); setError("");
   }
   const pageBusy = useRef(false);
   async function step(direction: number) {
@@ -214,12 +193,12 @@ function PromptWorkspace({ role, onRoleChange }: { role: PromptRole; onRoleChang
         <header className="dl-prompt-detail-heading">
           {file && <span className="dl-prompt-file-swatch" aria-hidden="true" style={{ background: layerColor(file.tokens, lockedSource ? assemblyFiles : libraryFiles) }} />}
           <h3>{file?.name ?? t("context_composition.select_layer")}</h3>{file && <span className="dl-prompt-count">{formatPromptTokens(file.tokens)}</span>}
-          {!lockedSource && detail && <><Button variant="ghost" size="icon-sm" disabled={busy} aria-label={t("context_composition.edit_layer")} onClick={() => { setDraft({ name: detail.name, content: detail.content }); setEditingFile(detail); setEditing(true); }}><PencilIcon /></Button><Button variant="outline" disabled={busy || !!included} onClick={() => void changeMembership(detail.id, true)}>{included ? <CheckIcon data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}{t(included ? "context_composition.inserted" : "context_composition.insert")}</Button></>}
+           {!lockedSource && detail && <><Button variant="ghost" size="icon-sm" disabled={busy} aria-label={t("context_composition.edit_layer")} onClick={() => drafts.edit(detail)}><PencilIcon /></Button><Button variant="outline" disabled={busy || !!included} onClick={() => void changeMembership(detail.id, true)}>{included ? <CheckIcon data-icon="inline-start" /> : <PlusIcon data-icon="inline-start" />}{t(included ? "context_composition.inserted" : "context_composition.insert")}</Button></>}
         </header>
         <aside className="dl-prompt-content" tabIndex={0} aria-label={file?.name ?? t("context_composition.select_layer")} aria-busy={loading}>{loading ? <Spinner /> : content?.key === fileKey && content ? <Markdown className="dl-prompt-text" content={content.text} /> : null}</aside>
       </div>
       {!noWebGL && <svg className="dl-prompt-connector" aria-hidden="true">{lockedSource ? <path ref={assemblyLine} data-connection="content" /> : libraryIndex >= 0 && <path ref={libraryLine} data-connection="content" />}{removable && <path ref={removal} data-connection="remove" />}{data.editable_layers && <path ref={creation} data-connection="add" />}</svg>}
     </div>}
-    {editing && <InstructionEditor initial={draft} busy={busy} error={error} onSave={value => void save(value)} onClose={() => { setEditing(false); setError(""); }} />}
+    {editing && <InstructionEditor drafts={drafts} />}
   </div>;
 }

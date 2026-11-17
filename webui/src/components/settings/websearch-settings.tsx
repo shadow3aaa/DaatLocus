@@ -13,9 +13,8 @@ export function WebSearchSettings({preferences}: {preferences: WebSearchPreferen
   return <>
     <StatusNote text={error} error />
     <p className="dl-settings-caption">{t("websearch.native_priority")}</p>
-    {error&&<Button variant="outline" disabled={pending} onClick={()=>void preferences.retry()}>{t("app.retry")}</Button>}
     <SettingsGroup>
-      <Picker id="dl-websearch-provider" label={t("websearch.provider")} value={provider??""} disabled={!settings||pending||Boolean(error)} options={Object.entries(searchProviderNames).map(([value,label])=>({value,label}))} onChange={value=>{preferences.editKey(""); void preferences.save({provider:value as SearchProvider});}} />
+      <Picker id="dl-websearch-provider" label={t("websearch.provider")} value={provider??""} disabled={!settings||pending} options={Object.entries(searchProviderNames).map(([value,label])=>({value,label}))} onChange={value=>{preferences.editKey(""); void preferences.save({provider:value as SearchProvider});}} />
       {provider==="opencode"?<p className="dl-tool-note">{t("websearch.console_login")}</p>:provider&&<>
         <TextField id="dl-websearch-key" label={t("provider_editor.api_key")} type="password" autoComplete="off" value={key} disabled={pending} placeholder={configured?t("websearch.key_saved"):""} onChange={event=>preferences.editKey(event.target.value)} onBlur={()=>{if(key)void preferences.save({provider,api_key:key});}} />
         {configured&&<Button variant="outline" disabled={pending} onPointerDown={event=>event.preventDefault()} onClick={()=>{preferences.editKey(""); void preferences.save({provider,api_key:""});}}>{t("websearch.clear_key")}</Button>}

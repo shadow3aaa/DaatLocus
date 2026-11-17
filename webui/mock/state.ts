@@ -107,8 +107,7 @@ export function defaultConfig(): SetupConfigRequest {
         kind: "openai_compatible",
         name: "mock",
         base_url: `http://127.0.0.1:${MOCK_PORT}/v1/mock-llm`,
-        api_key: null,
-        credential_configured: true,
+        api_key: "mock-private-credential",
       },
     ] satisfies ProviderConfig[],
     models: [

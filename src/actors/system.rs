@@ -850,7 +850,7 @@ impl ActorSystem {
     }
     pub async fn delete_session(&self, id: &str) -> Result<()> {
         let _lifecycle = self.inner.lifecycle.lock().await;
-        self.store().delete_session(id)?;
+        self.store().delete_session_members(id, None)?;
         let _ = crate::stage::session::flush(self).await;
         if let Ok(runtime) = self.device_runtime() {
             runtime.wake_sessions();
@@ -2292,12 +2292,6 @@ impl ActorSystem {
         saved?;
         Ok(actor)
     }
-    pub fn validate_config_update(&self, config: &Config) -> Result<()> {
-        config
-            .validate_settings()
-            .map_err(|_| invalid("Provider configuration is not ready"))?;
-        Ok(())
-    }
     pub async fn update_config(&self, config: Config) -> Result<()> {
         self.update_config_with(config, std::future::ready(Ok(())))
             .await
@@ -2310,9 +2304,21 @@ impl ActorSystem {
         config: Config,
         persist: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
+        self.update_config_using(|_| Ok(config), |_| persist)
+            .await
+            .map(|_| ())
+    }
+    pub async fn update_config_using<F: std::future::Future<Output = Result<()>>>(
+        &self,
+        prepare: impl FnOnce(Config) -> Result<Config>,
+        persist: impl FnOnce(Config) -> F,
+    ) -> Result<Config> {
         let _lifecycle = self.inner.lifecycle.lock().await;
+        let config = prepare(self.config())?;
         let pause = Reconfiguration::begin(&self.inner.reconfiguring, &self.inner.metadata);
-        self.validate_config_update(&config)?;
+        config
+            .validate_settings()
+            .map_err(|_| invalid("Provider configuration is not ready"))?;
         let removed_models = self
             .store()
             .actor_models()?
@@ -2327,14 +2333,14 @@ impl ActorSystem {
         for (id, worker) in workers {
             self.stop_actor_worker(&id, worker).await?;
         }
-        let persisted = persist.await;
+        let persisted = persist(config.clone()).await;
         if persisted.is_ok() {
             self.store().reset_model_preferences(&removed_models)?;
-            *self.inner.config.write() = config;
+            *self.inner.config.write() = config.clone();
         }
         drop(pause);
         self.start_queued_workers()?;
-        persisted
+        persisted.map(|_| config)
     }
     async fn stop_actor_worker(&self, id: &str, worker: Worker) -> Result<()> {
         worker.control.stop.store(true, Ordering::Release);

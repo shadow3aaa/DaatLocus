@@ -8,6 +8,36 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+fn join_account(source: &Fixture, target: &Fixture, can_enroll: bool) {
+    let request = target.stage.host.initialize(false).unwrap();
+    target
+        .stage
+        .host
+        .join(
+            fixture_enrollment(&source.stage.host, &request, can_enroll, Default::default())
+                .unwrap(),
+            &source.stage.host.account_id().unwrap(),
+        )
+        .unwrap();
+    daat_locus::stage::ledger::StageLedger::attach(target.system.store(), target.stage.host.local)
+        .import_peer(
+            source.stage.host.enrollment().unwrap(),
+            Default::default(),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+}
+
+async fn start_relay(relay: &crate::support::relay::Relay, fixtures: [&Fixture; 2]) {
+    for fixture in fixtures {
+        let mut settings = fixture.stage.host.settings();
+        settings.mode = daat_locus::stage::host::Connectivity::Relay;
+        settings.relay_origin = Some(relay.endpoint.clone());
+        fixture.stage.host.save_settings(settings).unwrap();
+        fixture.stage.start().await.unwrap();
+    }
+}
+
 async fn wait_for_account_configuration(
     source: &Fixture,
     target: &Fixture,
@@ -68,36 +98,195 @@ async fn wait_for_account_configuration(
 // Match the service runtime so one device's synchronous storage does not stall
 // both devices' transport and heartbeat tasks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_credentials_sync_privately_and_follow_token_rotation() {
+    use daat_locus::providers::{
+        CodexOAuthTokens, OpenCodeOAuthTokens, write_codex_oauth_tokens,
+        write_opencode_oauth_tokens,
+    };
+    let source = Fixture::new().await;
+    let target = Fixture::with_config_and_account(Config::default(), false).await;
+    let codex_path = source._temp.path().join("source-codex.json");
+    let opencode_path = source._temp.path().join("source-console.json");
+    let codex = CodexOAuthTokens {
+        id_token: "fixture-id".into(),
+        access_token: "fixture-codex-access".into(),
+        refresh_token: "fixture-codex-refresh".into(),
+        account_id: Some("fixture-account".into()),
+        last_refresh_at_ms: 1,
+    };
+    let mut console = OpenCodeOAuthTokens {
+        access_token: "fixture-console-access".into(),
+        refresh_token: "fixture-console-refresh".into(),
+        expires_at_ms: 4_102_444_800_000,
+        server: Some("https://fixture.invalid".into()),
+        org_id: Some("fixture-org".into()),
+    };
+    write_codex_oauth_tokens(&codex_path, &codex).await.unwrap();
+    write_opencode_oauth_tokens(&opencode_path, &console)
+        .await
+        .unwrap();
+    let mut config = source.system.config();
+    config.providers.insert(
+        "codex".into(),
+        ProviderConfig::Codex {
+            api_key: None,
+            base_url: None,
+            auth_file: codex_path.to_string_lossy().into_owned(),
+        },
+    );
+    config.providers.insert(
+        "github".into(),
+        ProviderConfig::GithubCopilot {
+            github_token: "fixture-github-oauth".into(),
+        },
+    );
+    for (name, kind) in [
+        ("console", "open-code-console-oauth"),
+        ("go", "open-code-go-oauth"),
+    ] {
+        config.providers.insert(
+            name.into(),
+            serde_json::from_value(json!({"type":kind,"auth_file":opencode_path})).unwrap(),
+        );
+    }
+    source.system.update_config(config).await.unwrap();
+    join_account(&source, &target, true);
+    let relay = crate::support::relay::Relay::new().await;
+    for fixture in [&source, &target] {
+        let mut settings = fixture.stage.host.settings();
+        settings.mode = daat_locus::stage::host::Connectivity::Relay;
+        settings.relay_origin = Some(relay.endpoint.clone());
+        fixture.stage.reconfigure(settings).await.unwrap();
+    }
+    wait_for_account_configuration(&source, &target, "OAuth import", |config| {
+        config.providers.contains_key("go")
+    })
+    .await;
+    target.login_cookie().await;
+    let imported = target.system.config();
+    assert!(
+        matches!(&imported.providers["github"],ProviderConfig::GithubCopilot {github_token} if github_token == "fixture-github-oauth")
+    );
+    let path = |provider: &ProviderConfig| match provider {
+        ProviderConfig::Codex { auth_file, .. }
+        | ProviderConfig::OpenCodeConsoleOauth { auth_file, .. }
+        | ProviderConfig::OpenCodeGoOauth { auth_file, .. } => std::path::PathBuf::from(auth_file),
+        _ => panic!("OAuth provider"),
+    };
+    let target_codex = path(&imported.providers["codex"]);
+    let target_console = path(&imported.providers["console"]);
+    assert!(
+        target_codex
+            .canonicalize()
+            .unwrap()
+            .starts_with(target._temp.path().canonicalize().unwrap())
+    );
+    assert!(
+        target_console
+            .canonicalize()
+            .unwrap()
+            .starts_with(target._temp.path().canonicalize().unwrap())
+    );
+    assert_eq!(target_console, path(&imported.providers["go"]));
+    assert_eq!(
+        serde_json::from_slice::<CodexOAuthTokens>(&std::fs::read(&target_codex).unwrap()).unwrap(),
+        codex
+    );
+    assert_eq!(
+        serde_json::from_slice::<OpenCodeOAuthTokens>(&std::fs::read(&target_console).unwrap())
+            .unwrap(),
+        console
+    );
+    assert!(daat_locus::config_setup::readiness_for_config(&imported).is_complete());
+    let record = source.stage.host.configurations.current().unwrap().unwrap();
+    assert!(!format!("{record:?}").contains("fixture-console-access"));
+    use base64::Engine;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&record.proof.payload)
+        .unwrap();
+    let payload = String::from_utf8(payload).unwrap();
+    assert!(!payload.contains("source-console.json"));
+    assert!(!payload.contains("source-codex.json"));
+    let revision = source
+        .stage
+        .host
+        .configurations
+        .revision(&source.stage.host)
+        .unwrap();
+    console.access_token = "rotated-console-access".into();
+    console.refresh_token = "rotated-console-refresh".into();
+    write_opencode_oauth_tokens(&opencode_path, &console)
+        .await
+        .unwrap();
+    crate::support::relay::wait(|| {
+        source
+            .stage
+            .host
+            .configurations
+            .revision(&source.stage.host)
+            .unwrap()
+            != revision
+    })
+    .await
+    .unwrap();
+    wait_for_account_configuration(&source, &target, "OAuth token rotation", |_| true).await;
+    crate::support::relay::wait(|| {
+        std::fs::read(&target_console)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<OpenCodeOAuthTokens>(&bytes).ok())
+            .is_some_and(|tokens| tokens == console)
+    })
+    .await
+    .unwrap();
+    let response: Value = target
+        .owner(reqwest::Method::GET, "/v1/config")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!response.to_string().contains("rotated-console-access"));
+    let saved = target
+        .owner(reqwest::Method::PUT, "/v1/config")
+        .json(&response)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(
+        path(&target.system.config().providers["console"]),
+        target_console
+    );
+    source.stage.stop().await;
+    target.stage.stop().await;
+    let saved = target.stage.host.configurations.current().unwrap().unwrap();
+    std::fs::remove_file(&target_console).unwrap();
+    target
+        .stage
+        .host
+        .configurations
+        .restore(&target.stage.host, &saved)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<OpenCodeOAuthTokens>(&std::fs::read(&target_console).unwrap())
+            .unwrap(),
+        console
+    );
+    source.system.shutdown().await;
+    target.system.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_model_definitions_sync_privately_without_replacing_device_preferences() {
     let relay = crate::support::relay::Relay::new().await;
-    use daat_locus::stage::ledger::StageLedger;
     let a = Fixture::new().await;
     let mut local = Config::default();
     local.daemon.port = 45990;
     let b = Fixture::with_config_and_account(local, false).await;
-    let request = b.stage.host.initialize(false).unwrap();
-    b.stage
-        .host
-        .join(
-            fixture_enrollment(&a.stage.host, &request, true, Default::default()).unwrap(),
-            &a.stage.host.account_id().unwrap(),
-        )
-        .unwrap();
-    StageLedger::attach(b.system.store(), b.stage.host.local)
-        .import_peer(
-            a.stage.host.enrollment().unwrap(),
-            Default::default(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .unwrap();
-    for fixture in [&a, &b] {
-        let mut settings = fixture.stage.host.settings();
-
-        settings.mode = daat_locus::stage::host::Connectivity::Relay;
-        settings.relay_origin = Some(relay.endpoint.clone());
-        fixture.stage.host.save_settings(settings).unwrap();
-        fixture.stage.start().await.unwrap();
-    }
+    join_account(&a, &b, true);
+    start_relay(&relay, [&a, &b]).await;
     crate::support::relay::wait(|| b.stage.handle(a.stage.host.local).is_ok())
         .await
         .unwrap();
@@ -224,31 +413,11 @@ async fn account_model_definitions_sync_privately_without_replacing_device_prefe
 #[tokio::test]
 async fn a_paired_device_without_enrollment_authority_cannot_import_login_credentials() {
     let relay = crate::support::relay::Relay::new().await;
-    use daat_locus::stage::{ledger::StageLedger, protocol::Body};
+    use daat_locus::stage::protocol::Body;
     let a = Fixture::new().await;
     let b = Fixture::with_config_and_account(a.system.config(), false).await;
-    let request = b.stage.host.initialize(false).unwrap();
-    let enrollment =
-        fixture_enrollment(&a.stage.host, &request, false, Default::default()).unwrap();
-    b.stage
-        .host
-        .join(enrollment, &a.stage.host.account_id().unwrap())
-        .unwrap();
-    StageLedger::attach(b.system.store(), b.stage.host.local)
-        .import_peer(
-            a.stage.host.enrollment().unwrap(),
-            Default::default(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .unwrap();
-    for fixture in [&a, &b] {
-        let mut settings = fixture.stage.host.settings();
-
-        settings.mode = daat_locus::stage::host::Connectivity::Relay;
-        settings.relay_origin = Some(relay.endpoint.clone());
-        fixture.stage.host.save_settings(settings).unwrap();
-        fixture.stage.start().await.unwrap();
-    }
+    join_account(&a, &b, false);
+    start_relay(&relay, [&a, &b]).await;
     crate::support::relay::wait(|| b.stage.handle(a.stage.host.local).is_ok())
         .await
         .unwrap();
@@ -285,11 +454,9 @@ async fn a_paired_device_without_enrollment_authority_cannot_import_login_creden
 #[tokio::test]
 async fn remote_actor_http_removes_owner_input_and_enforces_source_account_grants() {
     let relay = crate::support::relay::Relay::new().await;
-    use daat_locus::stage::ledger::StageLedger;
     let a = Fixture::new().await;
     let b = Fixture::with_config_and_account(a.system.config(), false).await;
     a.stage.host.initialize(true).unwrap();
-    let request = b.stage.host.initialize(false).unwrap();
     let target = a.child("remote-source").await;
     let secret = a.child("private-source").await;
     // A recorded foreign account is never adopted during legacy-tree migration.
@@ -300,26 +467,8 @@ async fn remote_actor_http_removes_owner_input_and_enforces_source_account_grant
             [&secret],
         )
         .unwrap();
-    let enrollment = fixture_enrollment(&a.stage.host, &request, true, Default::default()).unwrap();
-    b.stage
-        .host
-        .join(enrollment, &a.stage.host.account_id().unwrap())
-        .unwrap();
-    StageLedger::attach(b.system.store(), b.stage.host.local)
-        .import_peer(
-            a.stage.host.enrollment().unwrap(),
-            Default::default(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .unwrap();
-    for fixture in [&a, &b] {
-        let mut settings = fixture.stage.host.settings();
-
-        settings.mode = daat_locus::stage::host::Connectivity::Relay;
-        settings.relay_origin = Some(relay.endpoint.clone());
-        fixture.stage.host.save_settings(settings).unwrap();
-        fixture.stage.start().await.unwrap();
-    }
+    join_account(&a, &b, true);
+    start_relay(&relay, [&a, &b]).await;
     crate::support::relay::wait(|| b.stage.handle(a.stage.host.local).is_ok())
         .await
         .unwrap();
@@ -555,35 +704,15 @@ async fn retired_shared_core_recovery_routes_are_not_exposed() {
 #[tokio::test]
 async fn joining_devices_keep_sessions_local_and_offline_peers_do_not_block_creation() {
     let relay = crate::support::relay::Relay::new().await;
-    use daat_locus::stage::ledger::StageLedger;
     let desktop = Fixture::new().await;
     let phone = Fixture::with_config_and_account(desktop.system.config(), false).await;
-    let request = phone.stage.host.initialize(false).unwrap();
-    phone
-        .stage
-        .host
-        .join(
-            fixture_enrollment(&desktop.stage.host, &request, true, Default::default()).unwrap(),
-            &desktop.stage.host.account_id().unwrap(),
-        )
-        .unwrap();
-    StageLedger::attach(phone.system.store(), phone.stage.host.local)
-        .import_peer(
-            desktop.stage.host.enrollment().unwrap(),
-            Default::default(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .unwrap();
-    for fixture in [&desktop, &phone] {
-        let mut settings = fixture.stage.host.settings();
-        settings.mode = daat_locus::stage::host::Connectivity::Relay;
-        settings.relay_origin = Some(relay.endpoint.clone());
-        fixture.stage.host.save_settings(settings).unwrap();
-        fixture.stage.start().await.unwrap();
-    }
+    join_account(&desktop, &phone, true);
+    start_relay(&relay, [&desktop, &phone]).await;
     crate::support::relay::wait(|| phone.stage.handle(desktop.stage.host.local).is_ok())
         .await
         .unwrap();
+    wait_for_account_configuration(&desktop, &phone, "device login", |_| true).await;
+    phone.login_cookie().await;
     let phone_session = phone
         .system
         .create_session(None, None, Some("phone-local"))
@@ -596,7 +725,19 @@ async fn joining_devices_keep_sessions_local_and_offline_peers_do_not_block_crea
         .unwrap();
     assert!(desktop.system.actor(&phone_session.id).is_err());
     assert!(phone.system.actor(&desktop_session.id).is_err());
-    phone.stage.stop().await;
+    let changed = phone
+        .owner(reqwest::Method::PATCH, "/v1/stage/settings")
+        .json(&json!({"mode":"local"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    assert_eq!(
+        phone.stage.host.settings().mode,
+        daat_locus::stage::host::Connectivity::Local
+    );
+    assert!(phone.stage.handle(desktop.stage.host.local).is_err());
+    assert!(phone.system.actor(&phone_session.id).is_ok());
     tokio::time::timeout(Duration::from_secs(5), async {
         while desktop.stage.state(phone.stage.host.local).status
             == daat_locus::stage::connection::ConnectionStatus::Online
@@ -639,9 +780,79 @@ async fn joining_devices_keep_sessions_local_and_offline_peers_do_not_block_crea
         .unwrap();
     assert!(desktop.system.actor(&created.id).is_ok());
     assert!(desktop.system.actor(&desktop_session.id).is_ok());
+    let changed = phone
+        .owner(reqwest::Method::PATCH, "/v1/stage/settings")
+        .json(&json!({"mode":"relay"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(changed.status(), StatusCode::OK);
+    crate::support::relay::wait(|| phone.stage.handle(desktop.stage.host.local).is_ok())
+        .await
+        .unwrap();
     desktop.stage.stop().await;
+    phone.stage.stop().await;
     desktop.system.shutdown().await;
     phone.system.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_local_does_not_wait_for_an_unresponsive_relay() {
+    let fixture = Fixture::new().await;
+    let peer = Fixture::new().await;
+    fixture
+        .stage
+        .host
+        .discover_member(
+            fixture_enrollment(
+                &fixture.stage.host,
+                &peer.stage.host.initialize(false).unwrap(),
+                true,
+                Default::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = fixture.stage.host.settings();
+    settings.mode = daat_locus::stage::host::Connectivity::Relay;
+    settings.relay_origin = Some(format!("ws://{}", listener.local_addr().unwrap()));
+    let (connected, accepted) = tokio::sync::oneshot::channel();
+    let stalled = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        connected.send(()).unwrap();
+        std::future::pending::<()>().await;
+        drop(stream);
+    });
+    fixture.stage.reconfigure(settings).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), accepted)
+        .await
+        .unwrap()
+        .unwrap();
+    let account = fixture.stage.host.account_id();
+    let response = fixture
+        .owner(reqwest::Method::PATCH, "/v1/stage/settings")
+        .json(&json!({"mode":"local"}))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.stage.host.account_id(), account);
+    assert_eq!(
+        fixture.stage.host.settings().mode,
+        daat_locus::stage::host::Connectivity::Local
+    );
+    assert_eq!(
+        fixture.stage.public_login_status().await.state,
+        daat_locus::accounts::public_connection::PublicationState::NotConfigured
+    );
+    assert!(fixture.stage.handle(peer.stage.host.local).is_err());
+    fixture.stage.stop().await;
+    fixture.system.shutdown().await;
+    peer.system.shutdown().await;
+    stalled.abort();
+    let _ = stalled.await;
 }
 
 #[tokio::test]
@@ -689,7 +900,7 @@ async fn session_input_requires_a_model_not_shared_core_synchronization() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_session_conversation_pages_and_live_updates_do_not_replicate_execution() {
-    use daat_locus::{actors::MessageStatus, stage::ledger::StageLedger};
+    use daat_locus::actors::MessageStatus;
     use reqwest::Method;
     let relay = crate::support::relay::Relay::new().await;
     let a = Fixture::new_with_factory(std::sync::Arc::new(CoreViewModel)).await;
@@ -716,29 +927,8 @@ async fn remote_session_conversation_pages_and_live_updates_do_not_replicate_exe
             .unwrap();
         expected.push(record.id);
     }
-    let request = b.stage.host.initialize(false).unwrap();
-    let account = a.stage.host.account_id().unwrap();
-    b.stage
-        .host
-        .join(
-            fixture_enrollment(&a.stage.host, &request, true, Default::default()).unwrap(),
-            &account,
-        )
-        .unwrap();
-    StageLedger::attach(b.system.store(), b.stage.host.local)
-        .import_peer(
-            a.stage.host.enrollment().unwrap(),
-            Default::default(),
-            chrono::Utc::now().timestamp_millis(),
-        )
-        .unwrap();
-    for fixture in [&a, &b] {
-        let mut settings = fixture.stage.host.settings();
-        settings.mode = daat_locus::stage::host::Connectivity::Relay;
-        settings.relay_origin = Some(relay.endpoint.clone());
-        fixture.stage.host.save_settings(settings).unwrap();
-        fixture.stage.start().await.unwrap();
-    }
+    join_account(&a, &b, true);
+    start_relay(&relay, [&a, &b]).await;
     a.system.resume_execution().await.unwrap();
     crate::support::relay::wait(|| b.stage.handle(a.stage.host.local).is_ok())
         .await

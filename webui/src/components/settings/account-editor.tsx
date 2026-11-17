@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
-import { Button } from "@/components/ui/button";
+import { recoverRead } from "@/lib/read-recovery";
 import { SettingsSection, SettingsGroup, SettingsRow } from "./structure";
 import { Choices, TextField, StatusNote, errorText } from "./controls";
 import { AutoSave } from "@/lib/auto-save";
@@ -20,7 +20,6 @@ export function AccountEditor({ onChanged }: {onChanged: () => void}) {
   const [deviceCursor,setDeviceCursor]=useState<string|null>(null);
   const [deviceError,setDeviceError]=useState<string|null>(null);
   const [validation,setValidation]=useState<string|null>(null);
-  const [retry,setRetry]=useState(0);
   const [settings,setSettings]=useState<api.DeviceSettings|null>(null);const [error,setError]=useState<string|null>(null);
   const notify=useRef(onChanged);notify.current=onChanged;
   const mounted=useRef(true);const pending=useRef<api.DevicePreferences>({});
@@ -28,9 +27,9 @@ export function AccountEditor({ onChanged }: {onChanged: () => void}) {
   if (!saver.current) saver.current=new AutoSave(async patch=>{const saved=await api.saveDeviceSettings(patch);if(mounted.current)setInfo(current=>current?{...current,settings:saved}:current);if(pending.current===patch)pending.current={};},cause=>{if(mounted.current)setError(errorText(cause));},()=>{if(mounted.current)setError(null);notify.current();});
   useEffect(()=>{
     mounted.current=true;const controller=new AbortController();
-    void api.getStage({signal:controller.signal}).then(value=>{if(controller.signal.aborted)return;setInfo(value);setSettings(value.settings);setPublication(value.public_login ?? null);}).catch(cause=>{if(!controller.signal.aborted)setError(errorText(cause));});
+    void recoverRead(()=>api.getStage({signal:controller.signal}),controller.signal,cause=>setError(errorText(cause))).then(value=>{setInfo(value);setSettings(value.settings);setPublication(value.public_login ?? null);setError(null);}).catch(()=>{});
     return()=>{mounted.current=false;controller.abort();void saver.current?.flush();};
-  },[retry]);
+  },[]);
   useEffect(()=>{
     const controller=new AbortController();
     let timer:ReturnType<typeof setTimeout>|undefined;
@@ -84,7 +83,6 @@ export function AccountEditor({ onChanged }: {onChanged: () => void}) {
     save({mode});
   }
   return <div className="dl-account-settings"><StatusNote text={error} error/>
-    {error&&<Button variant="outline" onClick={()=>{setError(null);if(!info)setRetry(value=>value+1);else void saver.current?.flush();}}>{t("app.retry")}</Button>}
     {info?.name&&<SettingsSection title={t("app.account")}><SettingsGroup><SettingsRow label={t("access_gate.account_name")}><span>{info.name}</span></SettingsRow></SettingsGroup></SettingsSection>}
     {settings?.mode==="relay"&&<DeviceList local={info?{id:info.stage_id,name:info.settings.label||info.stage_id.slice(0,8)}:null} devices={devices} loading={devicesLoading} error={deviceError} cursor={deviceCursor} onMore={moreDevices}/>}
     {settings&&<SettingsSection title={t("account_editor.this_device")}><SettingsGroup>

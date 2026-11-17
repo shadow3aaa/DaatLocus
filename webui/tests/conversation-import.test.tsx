@@ -8,7 +8,7 @@ import type { MessageRecord } from "../src/lib/actor-api";
 
 test("import cards show source identity without displaying Core instructions", () => {
   const message: MessageRecord = {seq:1,id:"import",actor_id:"core",source:{kind:"user"},reply_to:{kind:"user"},kind:"request",in_reply_to:null,content:"INTERNAL_IMPORT_INSTRUCTIONS",attachments:[{id:"source",name:"My <conversation> 🔵",media_type:CODEX_IMPORT_MEDIA_TYPE,size_bytes:100,uri:"/v1/actors/core/resources/source"}],status:"queued",cancel_requested:false,reply:null,error:null,created_at_ms:1,updated_at_ms:1};
-  const chat = {messages:[],tools:[],approvals:[],events:[],generations:{},toolNext:{}} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
+  const chat = {messages:[],tools:[],approvals:[],events:[],generations:{}} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
   const turn = renderToStaticMarkup(<TooltipProvider><PrimaryTurn message={message} chat={chat} access={{kind:"owner",manage:true}} onActor={()=>{}} /></TooltipProvider>);
   for (const html of [turn]) {
     expect(html).toContain("My &lt;conversation&gt; 🔵");

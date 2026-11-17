@@ -141,7 +141,7 @@ impl ActorStore {
                 .map_err(|_| ActorError::Invalid("Invalid session cursor".into()))?;
             let db = self.db.lock();
             let mut query = sql(db.prepare("WITH catalog AS (
-                SELECT a.id,COALESCE((SELECT max(json_extract(m.record,'$.updated_at_ms')) FROM messages m JOIN actors w ON w.id=m.actor_id WHERE json_extract(w.record,'$.session_id')=a.id),json_extract(a.record,'$.created_at_ms')) activity
+                SELECT a.id,max(COALESCE((SELECT max(json_extract(m.record,'$.updated_at_ms')) FROM messages m JOIN actors w ON w.id=m.actor_id WHERE json_extract(w.record,'$.session_id')=a.id),json_extract(a.record,'$.created_at_ms')),COALESCE((SELECT max(json_extract(record,'$.updated_at_ms')) FROM session_member_facts WHERE session=a.id),json_extract(a.record,'$.created_at_ms'))) activity
                 FROM actors a WHERE json_extract(a.record,'$.role')='session' AND (json_extract(a.record,'$.status')='archived')=?1)
                 SELECT id FROM catalog WHERE ?2 IS NULL OR (activity,id)<(?2,?3) ORDER BY activity DESC,id DESC LIMIT ?4"))?;
             let ids = sql(query.query_map(
@@ -308,9 +308,6 @@ impl ActorStore {
         })
     }
 
-    pub(crate) fn delete_session(&self, id: &str) -> Result<Vec<String>> {
-        self.delete_session_members(id, None)
-    }
     pub(crate) fn delete_session_members(
         &self,
         id: &str,

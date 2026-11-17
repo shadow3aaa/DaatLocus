@@ -10,6 +10,7 @@ import {
   Trash2Icon,
 } from "lucide-react";
 import { t } from "@/lib/i18n";
+import { recoverRead } from "@/lib/read-recovery";
 import { ActorApiError } from "@/lib/actor-api";
 import {
   getApp,
@@ -222,18 +223,20 @@ export function AppsPage({
       const revision = ++epoch.current;
       if (!after) { setLoading(true); setCursor(null); setError(""); }
       try {
-        const page = await listApps({
+        const read = () => listApps({
           after,
           signal,
           search,
           enabled: filter === "enabled" ? true : undefined,
         });
+        const page = signal ? await recoverRead(read, signal, err => { if (!after) setError(failure(err)); }) : await read();
         if (revision !== epoch.current || signal?.aborted) return;
         setApps((previous) =>
           after ? [...previous, ...page.items] : page.items,
         );
         setCursor(page.next_cursor);
         setStdio(page.stdio_supported);
+        setError("");
       } catch (err) {
         if (signal?.aborted || revision !== epoch.current) return;
         if (after && !(err instanceof ActorApiError && err.status === 401)) throw err;
@@ -333,9 +336,6 @@ export function AppsPage({
         {error ? (
           <div className="dl-apps-error" role="alert">
             <span>{error}</span>
-            <Button variant="outline" onClick={() => void load()}>
-              {t("common.retry")}
-            </Button>
           </div>
         ) : (
           <>
@@ -846,8 +846,7 @@ function AppDetailDialog({
   const [app, setApp] = useState<AppDetail | null>(null),
     [error, setError] = useState(""),
     [pending, setPending] = useState(false),
-    [loading, setLoading] = useState(false),
-    [retry, setRetry] = useState(0);
+    [loading, setLoading] = useState(false);
   const selected = useRef(id);
   selected.current = id;
   useEffect(() => {
@@ -857,10 +856,11 @@ function AppDetailDialog({
     if (!id) return;
     const controller = new AbortController();
     setLoading(true);
-    void getApp(id, { signal: controller.signal })
+    void recoverRead(() => getApp(id, { signal: controller.signal }), controller.signal, err => setError(failure(err)))
       .then((next) => {
         if (!controller.signal.aborted) {
           setApp(next);
+          setError("");
           onChanged(next);
         }
       })
@@ -874,7 +874,7 @@ function AppDetailDialog({
         if (!controller.signal.aborted) setLoading(false);
       });
     return () => controller.abort();
-  }, [id, retry, onAccessRevoked, onChanged]);
+  }, [id, onAccessRevoked, onChanged]);
   async function toggle() {
     if (!app) return;
     setPending(true);
@@ -969,12 +969,6 @@ function AppDetailDialog({
         {error && (
           <div className="dl-apps-error" role="alert">
             <span>{error}</span>
-            <Button
-              variant="outline"
-              onClick={() => setRetry((value) => value + 1)}
-            >
-              {t("common.retry")}
-            </Button>
           </div>
         )}
       </DialogContent>

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { t } from "@/lib/i18n";
-import { Button } from "@/components/ui/button";
+import { recoverRead } from "@/lib/read-recovery";
 import { Spinner } from "@/components/ui/spinner";
 
 // Mount only inside visible content. Each visible boundary consumes one
@@ -17,30 +16,36 @@ export function LazyPage({ cursor, onLoad, errorMessage, scrollRoot, enabled = t
   load.current = onLoad;
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
+  const [visibilityVersion, setVisibilityVersion] = useState(0);
   useEffect(() => {
     const node = boundary.current;
     if (!node || !enabled) return;
     const controller = new AbortController();
     let requested = false;
+    let visible = false;
+    let attempt: AbortController | undefined;
     setLoading(false);
     setFailed(false);
-    const observer = new IntersectionObserver(entries => {
-      if (requested || !entries.some(entry => entry.isIntersecting) || controller.signal.aborted) return;
-      requested = true;
-      observer.disconnect();
+    function start() {
+      if (!visible || requested || attempt || controller.signal.aborted) return;
+      attempt = new AbortController();
+      const signal = AbortSignal.any([controller.signal, attempt.signal]);
       setLoading(true);
-      void load.current(controller.signal).catch(() => {
-        if (!controller.signal.aborted) setFailed(true);
-      }).finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+      void recoverRead(() => load.current(signal), signal, () => setFailed(true)).then(() => { requested = true; setFailed(false); observer.disconnect(); }).catch(() => { if (!signal.aborted) requested = true; }).finally(() => {
+        attempt = undefined;
+        if (!controller.signal.aborted) { setLoading(false); if(signal.aborted&&visible)setVisibilityVersion(value=>value+1); }
       });
+    }
+    const observer = new IntersectionObserver(entries => {
+      visible = entries.some(entry => entry.isIntersecting);
+      if (!visible) attempt?.abort();
+      else start();
     }, { root: scrollRoot?.current ?? pageScrollRoot(node), rootMargin: "160px 0px" });
     observer.observe(node);
     return () => { observer.disconnect(); controller.abort(); };
-  }, [cursor, retry, scrollRoot, enabled]);
+  }, [cursor, scrollRoot, enabled, visibilityVersion]);
   return <div ref={boundary} data-lazy-page className="min-h-px" aria-busy={loading}>
     {loading && <div className="flex justify-center py-2"><Spinner /></div>}
-    {failed && <div className="dl-client-error" role="alert"><span>{errorMessage}</span><Button variant="ghost" size="sm" onClick={() => setRetry(value => value + 1)}>{t("app.retry")}</Button></div>}
+    {failed && <div className="dl-client-error" role="alert">{errorMessage}</div>}
   </div>;
 }

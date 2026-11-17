@@ -233,6 +233,7 @@ async fn layer(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WriteLayer {
+    id: Option<uuid::Uuid>,
     name: String,
     content: String,
     revision: Option<String>,
@@ -244,14 +245,15 @@ async fn write_layer(
     request: WriteLayer,
 ) -> ApiResult<Json<Value>> {
     manage(state, headers).await?;
-    if id.is_none() && request.revision.is_some() {
+    if (id.is_some() && request.id.is_some()) || id.is_some() != request.revision.is_some() {
         return Err(ApiError::invalid());
     }
+    let creation_id = request.id.map(|id| id.to_string());
     let file = state
         .system
         .instructions()
         .save(
-            id,
+            id.or(creation_id.as_deref()),
             request.revision.as_deref(),
             &request.name,
             request.content,

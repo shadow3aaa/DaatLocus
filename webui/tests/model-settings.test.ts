@@ -25,8 +25,8 @@ test("deleting the last provider or model produces a savable unconfigured select
 
 describe("model directory selections", () => {
   test("a newly selected ID gets its own capacities and resets prior reasoning without losing request preferences", () => {
-    const model = selectDiscoveredModel({name: "old", model_id: "old", capabilities: "Animation specialist", provider_name: "gateway", supports_vision: false, thinking_budget: "high", context_window_tokens: 10, request_timeout_secs: 75}, {id: "new", context_window_tokens: 128000, max_completion_tokens: 8192, supports_vision: true, thinking_budgets: ["low", "high"]});
-    expect(model).toMatchObject({name: "new", model_id: "new", provider_name: "gateway", supports_vision: true, context_window_tokens: 128000, max_completion_tokens: 8192, thinking_budget: null, request_timeout_secs: 75});
+    const model = selectDiscoveredModel({name: "old", model_id: "old", capabilities: "Animation specialist", provider_name: "gateway", supports_vision: false, thinking_budget: "high", context_window_tokens: 10, response_header_timeout_secs: 75,number_text:{context_window_tokens:"-",max_completion_tokens:"42",temperature:"0.7"}}, {id: "new", context_window_tokens: 128000, max_completion_tokens: 8192, supports_vision: true, thinking_budgets: ["low", "high"]});
+    expect(model).toMatchObject({name: "new", model_id: "new", provider_name: "gateway", supports_vision: true, context_window_tokens: 128000, max_completion_tokens: 8192, thinking_budget: null, response_header_timeout_secs: 75,number_text:{temperature:"0.7"}});
     expect(selectDiscoveredModel({...model, name: "personal alias"}, {id: "other", thinking_budgets: []}).name).toBe("personal alias");
     expect(model.capabilities).toBe("");
     expect(selectDiscoveredModel({...model, capabilities: "Low-cost research"}, {id: "new", thinking_budgets: []}).capabilities).toBe("Low-cost research");

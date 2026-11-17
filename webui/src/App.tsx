@@ -4,6 +4,7 @@ import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDownIcon, MessagesSquareIcon, PanelLeftIcon, SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { NavigationDrawer, NavigationRail, type NavigationPage } from "@/components/app-navigation";
@@ -50,7 +51,7 @@ export default function App() {
   /** The open session's address; null is the new-session page. */
   const [session, setSession] = useState<string | null>(null);
   const [actorStack, setActorStack] = useState<string[]>([]);
-  const [route, setRoute] = useState<{ address: string; failed: boolean } | null>(null);
+  const [route, setRoute] = useState<{ address: string; failed: boolean; retryable?: boolean } | null>(null);
   const [models, setModels] = useState<ComposerModel[]>([]);
   const [ready, setReady] = useState(false);
   const [virtualDisplaysSupported, setVirtualDisplaysSupported] = useState(false);
@@ -59,6 +60,7 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>(() => settingsTabFromPath(location.pathname) ?? "general");
   const [mobile, setMobile] = useState(() => matchMedia("(max-width: 767px)").matches);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(() => location.pathname === "/sessions" || !matchMedia("(max-width: 767px)").matches);
   const settingsPage = useRef<SettingsPageHandle>(null);
   const settingsReturnPath = useRef("/");
   const [searching, setSearching] = useState(false);
@@ -108,7 +110,7 @@ export default function App() {
     }
     void refreshModels();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [access, Boolean(stage), stage?.model_ready]);
+  }, [access, Boolean(stage), stage?.model_ready, stage?.configuration_revision]);
 
   /** Open a conversation link: sessions open in the main pane, workers over their session. */
   const resolveRoute = useCallback(async (address: string) => {
@@ -122,16 +124,22 @@ export default function App() {
     } catch (error) {
       if (epoch !== routeEpoch.current) return;
       if (error instanceof ActorApiError && [401, 403, 410].includes(error.status)) { revoked(); return; }
-      setRoute({ address, failed: true });
+      setRoute({ address, failed: true, retryable: !(error instanceof ActorApiError) || error.status === 0 || error.status >= 500 || [408,429].includes(error.status) });
     }
   }, [revoked]);
+  useEffect(() => {
+    if (!route?.failed || !route.retryable) return;
+    const timer = setTimeout(() => { void resolveRoute(route.address); }, 2000);
+    return () => clearTimeout(timer);
+  }, [route, resolveRoute]);
   const applyLocation = useCallback(() => {
     routeEpoch.current++;
     setPage(pageFromPath(location.pathname));
     const linked = actorIdFromUrl(location.href, location.href);
     if (linked && localActorId(linked) !== sessionRef.current) { void resolveRoute(localActorId(linked)); return; }
     setRoute(null); setActorStack([]);
-    if (location.pathname === "/") setSession(null);
+    if (location.pathname === "/" || location.pathname === "/sessions") setSession(null);
+    if (location.pathname === "/sessions") setSessionsOpen(true);
   }, [resolveRoute]);
 
   const configure = useCallback(async (signal?: AbortSignal) => {
@@ -181,7 +189,7 @@ export default function App() {
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", resume); window.removeEventListener("online", resume); };
   }, [access, revoked]);
   useEffect(() => { function pop() { const tab = settingsTabFromPath(location.pathname); if (tab) {setSettingsTab(tab);setSettings(true);return;} if (settings) {history.pushState(null, "", settingsPath(settingsTab));settingsPage.current?.close();return;} applyLocation(); } window.addEventListener("popstate", pop); return () => window.removeEventListener("popstate", pop); }, [settings, settingsTab, applyLocation]);
-  const conversationVisible = Boolean(access) && !settings && !page && !route && Boolean(session);
+   const conversationVisible = Boolean(access) && !settings && (!page || page === "sessions") && !route && Boolean(session);
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       const key = event.key.toLowerCase();
@@ -215,10 +223,16 @@ export default function App() {
     const path = sessionPath(address);
     if (settings) { sessionRef.current = address; setSession(address); leaveSettings(path); return; }
     routeEpoch.current++; setRoute(null); setPage(null); setActorStack([]); setSearching(false); setSidebarOpen(false); setSession(address);
+    if (mobile) setSessionsOpen(false);
     if (replace) history.replaceState(null, "", path); else history.pushState(null, "", path);
   }
   function openPage(next: Exclude<Page, null>) {
+    if (next === "sessions" && !settings) {
+      setSessionsOpen(page && page !== "sessions" ? true : !sessionsOpen);
+      routeEpoch.current++;setRoute(null);setPage(null); setSidebarOpen(false); history.pushState(null, "", sessionPath(session)); return;
+    }
     if (settings) { leaveSettings(PAGE_PATHS[next]); return; }
+    routeEpoch.current++;setRoute(null);
     setPage(next); setSearching(false); setActorStack([]); setSidebarOpen(false); history.pushState(null, "", PAGE_PATHS[next]);
   }
   function loadedDialogActor(address: string, actor: ActorDetail) {
@@ -241,31 +255,33 @@ export default function App() {
     }
   }
   async function logout() { setLogoutError(false); try { await logoutSession(); revoked(); history.replaceState(null, "", "/"); } catch { setLogoutError(true); } }
-  const current: NavigationPage = settings ? "settings" : page ?? (session || route ? "session" : "new");
-  const inactive = settings || Boolean(page);
+  const current: NavigationPage = settings ? "settings" : page ?? "sessions";
+  const inactive = settings || Boolean(page && page !== "sessions");
   const navigation = { access: access!, browserSupported: browserSupported(), onBrowser: () => openPage("browser"), virtualDisplaysSupported, onVirtualDisplays: () => openPage("virtual-displays"), onNewSession: () => openSession(null), onSessions: () => openPage("sessions"), onApps: () => openPage("apps"), onSettings: () => openSettings("general"), onLogout: () => void logout() };
-  const sessionMenu = work.session && access?.kind === "owner" && session && <SessionActions address={session} session={work.session} onChanged={work.update} onDeleted={() => openPage("sessions")}
+  const sessionMenu = work.session && access?.kind === "owner" && session && <SessionActions key={session} address={session} session={work.session} onChanged={work.update} onDeleted={() => openPage("sessions")}
     trigger={<Button variant="ghost" size="sm" className="dl-main-title"><span>{sessionTitle(work.session)}</span><ChevronDownIcon data-icon="inline-end" /></Button>} />;
+  const sessionList = <SessionsPage active={!inactive && !peek && sessionsOpen} selected={session} onClose={() => setSessionsOpen(false)} onNewSession={() => openSession(null)} onSession={address => openSession(localActorId(address))} onAccessRevoked={revoked} />;
   return <TooltipProvider delayDuration={250}><main className="dl-app">
     <DesktopTitlebar />
     <NativeResourcePreview />
-    {access && logoutError && <div className="dl-action-error" role="alert"><span>{t("app.could_not_sign_out_try_again")}</span><Button variant="ghost" size="sm" onClick={() => { void logout(); }}>{t("app.retry")}</Button></div>}
-    {checking ? <div className="dl-app-loading" role="status"><span className="dl-loading-orbit" />{t("app.connecting")}</div> : !access && startupError ? <div className="dl-app-loading" role="status"><AccountError code={startupError} /><Button variant="outline" onClick={() => setStartupAttempt(value => value + 1)}>{t("app.retry")}</Button></div> : !access ? <AccessGate onAuthenticated={() => setStartupAttempt(value => value + 1)} /> : <>
+    {access && logoutError && <div className="dl-action-error" role="alert">{t("app.could_not_sign_out_try_again")}</div>}
+    {checking ? <div className="dl-app-loading" role="status"><span className="dl-loading-orbit" />{t("app.connecting")}</div> : !access && startupError ? <div className="dl-app-loading" role="status"><AccountError code={startupError} /></div> : !access ? <AccessGate onAuthenticated={() => setStartupAttempt(value => value + 1)} /> : <>
       <div className="dl-app-shell"><NavigationRail {...navigation} page={current} /><div className="dl-shell-body">
       {/* Keep the session pane laid out so other pages do not reset its reading position. */}
       <div className="dl-home-layout" data-inactive={inactive} aria-hidden={inactive || undefined} inert={inactive || undefined}>
+      {!mobile && sessionsOpen && sessionList}
       <div className="dl-main-view"><header className="dl-main-heading" data-window-drag-region>{mobile && <Button variant="ghost" size="icon-sm" className="dl-open-sidebar" aria-label={t("navigation.open_sidebar")} onClick={() => setSidebarOpen(true)}><PanelLeftIcon /></Button>}
         {route ? null : session ? sessionMenu || <span className="dl-main-title">{work.session ? sessionTitle(work.session) : ""}</span> : <span className="dl-main-title">{t("navigation.new_session")}</span>}
         {session && !route && !work.missing && <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="dl-main-search" aria-label={t("app.search_conversation")} aria-keyshortcuts="Control+f Meta+f Control+k Meta+k" onClick={search}><SearchIcon /></Button></TooltipTrigger><TooltipContent>{t("app.search_conversation_shortcut")}</TooltipContent></Tooltip>}</header>
-      {route ? <div className="dl-app-loading" role="status">{route.failed ? <><span>{t("sessions.open_failed")}</span><Button variant="outline" onClick={() => { void resolveRoute(route.address); }}>{t("app.retry")}</Button></> : <span className="dl-loading-orbit" />}</div>
+      {route ? <div className="dl-app-loading" role="status">{route.failed ? <span>{t("sessions.open_failed")}</span> : <span className="dl-loading-orbit" />}</div>
         : session && work.missing ? <Empty className="dl-session-missing"><EmptyHeader><EmptyMedia variant="icon"><MessagesSquareIcon /></EmptyMedia><EmptyTitle>{t("sessions.missing")}</EmptyTitle></EmptyHeader><Button variant="outline" onClick={() => openPage("sessions")}>{t("sessions.title")}</Button></Empty>
         : session ? <ConversationPane key={session} actorId={session} access={access} onActor={openActor} onAccessRevoked={revoked} models={models} ready={ready} refreshVersion={refreshVersion} searchOpen={searching} onSearchOpenChange={setSearching} onConfigureModels={() => openSettings("models")} activeActors={work.actors} onActivity={work.refresh} />
         : <NewSession access={access} models={models} ready={ready} onCreated={id => openSession(id, true)} onConfigureModels={() => openSettings("models")} />}
       </div></div>
-      {page === "sessions" && !settings && <SessionsPage active={!peek} onNavigation={() => setSidebarOpen(true)} onNewSession={() => openSession(null)} onSession={address => openSession(localActorId(address))} onAccessRevoked={revoked} />}
+      {mobile && <Dialog open={sessionsOpen && !inactive} onOpenChange={setSessionsOpen}><DialogContent className="dl-sessions-drawer" showCloseButton={false} aria-describedby={undefined}><DialogTitle className="sr-only">{t("sessions.title")}</DialogTitle>{sessionList}</DialogContent></Dialog>}
       {page === "apps" && !settings && <AppsPage onNavigation={() => setSidebarOpen(true)} onAccessRevoked={revoked} />}
       {page === "virtual-displays" && !settings && <VirtualDisplaysPage onNavigation={() => setSidebarOpen(true)} onAccessRevoked={revoked} />}
-      {page === "browser" && !settings && <BrowserPage onNavigation={() => setSidebarOpen(true)} />}
+      {browserSupported() && <BrowserPage active={page === "browser" && !settings} onNavigation={() => setSidebarOpen(true)} />}
       {mobile && <NavigationDrawer {...navigation} open={sidebarOpen && !settings} onOpenChange={setSidebarOpen} />}
       <SettingsPage onViewSession={id => openSession(localActorId(id))} ref={settingsPage} open={settings} onOpenChange={closeSettings} initialTab={settingsTab} onTabChange={tab => {setSettingsTab(tab);history.replaceState(null, "", settingsPath(tab));}} preferences={preferences} onPreferencesChanged={setPreferences} onActorChanged={id => { void changed(id); }} canManage={access.kind === "owner"} />
       </div></div>

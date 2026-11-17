@@ -79,14 +79,18 @@ export async function systemPromptRoute(req: Request, url: URL): Promise<Respons
   if (layer && req.method === "GET") return json({ ...layerMeta(layer), content: layer.content });
   if ((url.pathname === "/v1/instruction-layers" && req.method === "POST") || (layer && req.method === "PATCH")) {
     const body = await req.json().catch(() => null);
-    if (!body || typeof body.name !== "string" || typeof body.content !== "string" || !body.name.trim() || !body.content.trim() || /[/\\]/.test(body.name)) return error(422, "invalid_request");
+    if (!body || typeof body.name !== "string" || typeof body.content !== "string" || !body.name.trim() || !body.content.trim() || new TextEncoder().encode(body.name.trim()).length > 240 || /[\x00-\x1f\x7f-\x9f/\\:*?"<>|]/.test(body.name.trim()) || [".", "..", ".md"].includes(body.name.trim())) return error(422, "invalid_request");
+    if (layer ? body.id !== undefined || typeof body.revision !== "string" : body.revision !== undefined || body.id !== undefined && (typeof body.id !== "string" || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id))) return error(422, "invalid_request");
     if (layer && body.revision !== layerMeta(layer).revision) return error(409, "conflict");
     const name = body.name.trim().endsWith(".md") ? body.name.trim() : `${body.name.trim()}.md`;
-    if (layers.some(other => other.id !== layer?.id && other.name === name)) return error(409, "conflict");
-    const saved = layer ?? { id: crypto.randomUUID(), name, content: body.content };
+    const existing = !layer && layers.find(other => other.id === body.id);
+    if (existing) return existing.name === name && existing.content === body.content ? json({...layerMeta(existing), content: existing.content}, 201) : error(409, "conflict");
+    if (layers.some(other => other.id !== layer?.id && other.name.toLowerCase() === name.toLowerCase())) return error(409, "conflict");
+    const saved = layer ?? { id: body.id ?? crypto.randomUUID(), name, content: body.content };
+    const modified = !layer || saved.name !== name || saved.content !== body.content;
     Object.assign(saved, { name, content: body.content });
     if (!layer) layers.push(saved);
-    changed();
+    if (modified) changed();
     return json({ ...layerMeta(saved), content: saved.content }, layer ? 200 : 201);
   }
   const role = url.searchParams.get("role") || "core";

@@ -25,7 +25,7 @@ pub fn normalize_provider_base_url(base_url: &str) -> String {
 
 pub fn resolve_env_reference(value: &str) -> String {
     let trimmed = value.trim();
-    env_ref_name(trimmed).map_or_else(
+    parse_env_ref(trimmed).map_or_else(
         || trimmed.to_string(),
         |name| std::env::var(name).unwrap_or_else(|_| trimmed.to_string()),
     )
@@ -39,10 +39,6 @@ pub fn redact_secret_text(text: &str, secret: &str) -> String {
         text.replace(secret, "[redacted]")
     }
 }
-
-// ---------------------------------------------------------------------------
-// Provider credentials
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -97,10 +93,6 @@ pub enum ProviderConfig {
         keep_alive: Option<String>,
     },
 }
-
-// ---------------------------------------------------------------------------
-// Model capabilities
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
@@ -240,9 +232,6 @@ impl ModelConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Top-level config
-// ---------------------------------------------------------------------------
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Config {
@@ -318,50 +307,18 @@ impl Config {
     }
 }
 
-/// Parsed environment-variable reference from a credential string.
-///
-/// Forms: `${NAME}` ([`EnvRef::Brace`]), `$NAME` ([`EnvRef::Dollar`]),
-/// and `env:NAME` ([`EnvRef::EnvPrefix`]). Names must match
-/// `[A-Za-z_][A-Za-z0-9_]*`. Empty names, whitespace-only names, and a `$`
-/// form that is actually `${...}` are rejected.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EnvRef {
-    Brace(String),
-    Dollar(String),
-    EnvPrefix(String),
-}
-
-impl EnvRef {
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Brace(name) | Self::Dollar(name) | Self::EnvPrefix(name) => name,
-        }
-    }
-}
-
-/// Parse one complete credential string as an environment reference.
-///
-/// Leading and trailing whitespace around the whole value is ignored. The
-/// name itself must not contain whitespace. `${` is never treated as `$` plus
-/// a name, even when the brace form is incomplete.
-pub(crate) fn parse_env_ref(value: &str) -> Option<EnvRef> {
+/// Accept `${NAME}`, `$NAME` and `env:NAME` with ASCII environment names.
+pub(crate) fn parse_env_ref(value: &str) -> Option<&str> {
     let trimmed = value.trim();
     if let Some(rest) = trimmed.strip_prefix("${") {
         let inner = rest.strip_suffix('}')?;
-        let name = valid_env_ref_name(inner)?;
-        return Some(EnvRef::Brace(name.to_string()));
+        return valid_env_ref_name(inner);
     }
     if let Some(inner) = trimmed.strip_prefix("env:") {
-        let name = valid_env_ref_name(inner)?;
-        return Some(EnvRef::EnvPrefix(name.to_string()));
+        return valid_env_ref_name(inner);
     }
     if let Some(inner) = trimmed.strip_prefix('$') {
-        // `$` must not consume a form that starts as `${`.
-        if inner.starts_with('{') {
-            return None;
-        }
-        let name = valid_env_ref_name(inner)?;
-        return Some(EnvRef::Dollar(name.to_string()));
+        return valid_env_ref_name(inner);
     }
     None
 }
@@ -379,14 +336,6 @@ fn valid_env_ref_name(name: &str) -> Option<&str> {
     }
 }
 
-fn env_ref_name(value: &str) -> Option<String> {
-    parse_env_ref(value).map(|env_ref| env_ref.name().to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Other sub-configs
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct DaemonConfig {
@@ -399,10 +348,6 @@ impl Default for DaemonConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Errors and loading
-// ---------------------------------------------------------------------------
-
 #[derive(Error, Debug, Diagnostic)]
 pub enum ConfigError {
     #[error("failed to read config file: {0}")]
@@ -413,41 +358,6 @@ pub enum ConfigError {
     #[error("config validation failed: {0}")]
     #[diagnostic(code(config::validation_error))]
     Validation(String),
-}
-
-/// Return whether config.toml exists.
-pub async fn config_file_exists() -> bool {
-    PersistenceStore::runtime()
-        .await
-        .config_file(CONFIG_FILE_NAME)
-        .exists()
-}
-
-/// Serialize Config and write it to config.toml.
-pub async fn write_config(config: &Config) -> Result<(), ConfigError> {
-    let store = PersistenceStore::runtime().await;
-    let config_path = store.config_file(CONFIG_FILE_NAME);
-    write_config_to_path(&config_path, config).await
-}
-
-async fn write_config_to_path(config_path: &Path, config: &Config) -> Result<(), ConfigError> {
-    let toml_str =
-        toml::to_string_pretty(config).map_err(|e| ConfigError::Syntax(e.to_string()))?;
-    write_bytes_atomic(
-        config_path.to_path_buf(),
-        toml_str.into_bytes(),
-        PersistenceFileMode::Private,
-    )
-    .await
-    .map_err(ConfigError::IO)?;
-    if config_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == CONFIG_FILE_NAME)
-    {
-        write_config_backup(config_path).await?;
-    }
-    Ok(())
 }
 
 /// Load config.toml. Missing files return an IO error; defaults are not auto-created.
@@ -597,54 +507,27 @@ model_id = "gpt-5.5"
 
     #[test]
     fn thinking_budget_preserves_configured_string() {
-        let config: Config = toml::from_str(
-            r#"
+        for budget in ["max", "xhigh"] {
+            let config: Config = toml::from_str(&format!(
+                r#"
 main_model = "default"
-
 [providers.openai]
 type = "openai"
 api_key = "test"
-
 [models.default]
 provider = "openai"
 model_id = "gpt-4.1"
-thinking_budget = "max"
-"#,
-        )
-        .expect("parse config");
-
-        assert_eq!(
-            config.models["default"]
-                .thinking_budget()
-                .map(ThinkingBudget::as_str),
-            Some("max")
-        );
-    }
-
-    #[test]
-    fn thinking_budget_accepts_custom_values() {
-        let config: Config = toml::from_str(
-            r#"
-main_model = "default"
-
-[providers.openai]
-type = "openai"
-api_key = "test"
-
-[models.default]
-provider = "openai"
-model_id = "gpt-4.1"
-thinking_budget = "xhigh"
-"#,
-        )
-        .expect("parse config");
-
-        assert_eq!(
-            config.models["default"]
-                .thinking_budget()
-                .map(ThinkingBudget::as_str),
-            Some("xhigh")
-        );
+thinking_budget = "{budget}"
+"#
+            ))
+            .expect("parse config");
+            assert_eq!(
+                config.models["default"]
+                    .thinking_budget()
+                    .map(ThinkingBudget::as_str),
+                Some(budget)
+            );
+        }
     }
 
     #[test]
@@ -689,25 +572,5 @@ thinking_budget = "xhigh"
         assert!(!saved.contains("request_timeout_secs"));
         let unlimited: ModelConfig = toml::from_str("response_header_timeout_secs = 0").unwrap();
         assert_eq!(unlimited.response_header_timeout(), None);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn write_config_sets_private_permissions_on_unix() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tempdir = tempfile::tempdir().expect("tempdir");
-        let path = tempdir.path().join("config.toml");
-
-        super::write_config_to_path(&path, &Config::default())
-            .await
-            .expect("write config");
-
-        let mode = std::fs::metadata(&path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
     }
 }

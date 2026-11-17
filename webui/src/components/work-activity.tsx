@@ -2,12 +2,12 @@ import { t } from "@/lib/i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { EventRecord, MessageRecord } from "@/lib/actor-api";
 import { listMessageActivity } from "@/lib/actor-api";
+import { recoverRead } from "@/lib/read-recovery";
 import { activityRecords, activityTools, extendActivityHistory, mergeActivity, workActivityTimeline, type ActivityRange } from "@/lib/work-timeline";
 import type { ToolRef } from "@/hooks/use-actor-conversation";
 import { Activities, CopyMessage } from "@/components/conversation-content";
 import { Markdown } from "@/components/markdown";
 import { SentActorMessage } from "@/components/actor-message-bubble";
-import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { LazyPage } from "@/components/lazy-page";
 import { MessageBubbleRow } from "@/components/message-bubble-row";
@@ -20,24 +20,24 @@ function useActivityHistory(message: MessageRecord, events: EventRecord[]) {
   const paging=useRef(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
   const lifetime = useRef<AbortController | null>(null);
   useEffect(() => {
     const abort = new AbortController();
     lifetime.current = abort;
     return () => abort.abort();
-  }, [message.actor_id, message.id, retry]);
+  }, [message.actor_id, message.id]);
   useEffect(() => {
     if (cursor !== undefined) return;
     const abort = new AbortController(); setLoading(true); setError("");
-    void listMessageActivity(message.actor_id, message.id, { limit: 100, signal: abort.signal }).then(page => {
+    void recoverRead(() => listMessageActivity(message.actor_id, message.id, { limit: 100, signal: abort.signal }), abort.signal, () => setError(t("work_activity.could_not_load_activity"))).then(page => {
       if (abort.signal.aborted) return;
       setHistory(old => mergeActivity(old, page.items, message.actor_id, message.id));
       through.current = page.next_cursor ?? Math.max(page.event_cursor ?? 0, ...page.items.map(record => record.seq));
       setCursor(page.next_cursor);
+      setError("");
     }).catch(() => { if (!abort.signal.aborted) setError(t("work_activity.could_not_load_activity")); }).finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [cursor, message.actor_id, message.id, retry]);
+  }, [cursor, message.actor_id, message.id]);
   useEffect(() => {
     if (cursor !== null) return;
     const next = extendActivityHistory(history, events, message.actor_id, message.id, through.current);
@@ -48,8 +48,9 @@ function useActivityHistory(message: MessageRecord, events: EventRecord[]) {
     }
   }, [cursor, history, events, message.actor_id, message.id]);
   const more = useCallback(async (caller: AbortSignal) => {
-    const signal = lifetime.current?.signal;
-    if (caller.aborted || !signal || signal.aborted || loading || cursor == null || paging.current) return;
+    const lifecycle = lifetime.current?.signal;
+    if (caller.aborted || !lifecycle || lifecycle.aborted || loading || cursor == null || paging.current) return;
+    const signal = AbortSignal.any([caller, lifecycle]);
     paging.current=true;
     try {
       const page = await listMessageActivity(message.actor_id, message.id, { after: cursor, limit: 100, signal });
@@ -57,13 +58,13 @@ function useActivityHistory(message: MessageRecord, events: EventRecord[]) {
       setHistory(old => mergeActivity(old, page.items, message.actor_id, message.id));
       through.current = page.next_cursor ?? Math.max(through.current, page.event_cursor ?? 0, ...page.items.map(record => record.seq));
       setCursor(page.next_cursor);
+      setError("");
     } catch (error) {
       if (!signal.aborted) setError(t("work_activity.could_not_load_activity"));
       throw error;
     } finally {paging.current=false;}
   }, [loading, cursor, message.actor_id, message.id]);
-  const reload = useCallback(() => { setError(""); setCursor(undefined); setRetry(value => value + 1); }, []);
-  return useMemo(() => ({history,cursor,loading,error,more,reload}), [history,cursor,loading,error,more,reload]);
+  return useMemo(() => ({history,cursor,loading,error,more}), [history,cursor,loading,error,more]);
 }
 
 export type ActivityHistory = ReturnType<typeof useActivityHistory>;
@@ -93,6 +94,6 @@ export function WorkActivity({ message, avatarActorId = message.actor_id, avatar
       <div data-message-id={message.id} data-generation={segment.generation} className="dl-work-final dl-work-actor-reply" key={segment.seq}><MessageBubbleRow seed={actorAvatarSeed(avatarActorId)} actorId={avatarActorId} name={avatarActorName} own><div className="dl-bubble dl-bubble-actor"><Markdown content={segment.content} onActor={onActor} /></div><CopyMessage content={segment.content} /></MessageBubbleRow></div> :
       <Activities key={segment.seq} actorId={message.actor_id} tools={activity.filter(tool => segment.callIds.includes(tool.call_id))} thinking={segment.thinking} onActor={onActor} />)}
     {!complete && cursor != null && <LazyPage cursor={cursor} onLoad={data.more} errorMessage={t("work_activity.could_not_load_more_activity")} />}
-    {data.error && <div className="dl-client-error" role="alert"><span>{data.error}</span><Button variant="ghost" size="sm" disabled={data.loading} onClick={data.reload}>{t("app.retry")}</Button></div>}
+    {data.error && <div className="dl-client-error" role="alert">{data.error}</div>}
   </>;
 }

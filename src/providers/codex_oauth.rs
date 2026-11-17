@@ -118,6 +118,8 @@ struct StoredCodexAuth {
     tokens: CodexOAuthTokens,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imported_from: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_refresh: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -909,7 +911,9 @@ pub async fn write_codex_oauth_tokens(auth_file: &Path, tokens: &CodexOAuthToken
                 "write OpenAI Codex tokens {} failed: {err}",
                 auth_file.display()
             )
-        })
+        })?;
+    crate::accounts::configuration::oauth_changed().notify_waiters();
+    Ok(())
 }
 
 pub async fn codex_oauth_access_from_file(auth_file: &Path) -> Result<CodexOAuthAccess> {
@@ -939,12 +943,14 @@ pub async fn import_codex_cli_oauth_file(auth_file: &Path) -> Result<PathBuf> {
     let stored = StoredCodexAuth {
         tokens,
         imported_from: Some(auth_file),
+        external_refresh: true,
     };
     let bytes = serde_json::to_vec_pretty(&stored)
         .map_err(|err| miette!("serialize imported Codex auth failed: {err}"))?;
     write_bytes_atomic(destination.clone(), bytes, PersistenceFileMode::Private)
         .await
         .map_err(|err| miette!("write imported Codex auth failed: {err}"))?;
+    crate::accounts::configuration::oauth_changed().notify_waiters();
     Ok(destination)
 }
 
@@ -996,6 +1002,9 @@ async fn codex_oauth_access_with_refresh_endpoint(
     if let Some(source) = stored.imported_from.as_deref() {
         return imported_codex_access(&stored.tokens, source).await;
     }
+    if stored.external_refresh && codex_oauth_tokens_need_refresh(&stored.tokens) {
+        return Err(codex_authentication_error("Imported Codex access token expired; renew the login in its source client and synchronize it again".into()));
+    }
     let mut tokens = stored.tokens;
     if codex_oauth_tokens_need_refresh(&tokens) {
         let refresh_lock = refresh_lock_for_auth_file(auth_file);
@@ -1007,6 +1016,9 @@ async fn codex_oauth_access_with_refresh_endpoint(
         tokens = stored.tokens;
         if !codex_oauth_tokens_need_refresh(&tokens) {
             return Ok(codex_oauth_access_from_tokens(&tokens));
+        }
+        if stored.external_refresh {
+            return Err(codex_authentication_error("Imported Codex access token expired; renew the login in its source client and synchronize it again".into()));
         }
         tokens = refresh_codex_oauth_tokens(client, &tokens, endpoint).await?;
         write_codex_oauth_tokens(auth_file, &tokens).await?;
@@ -1028,6 +1040,58 @@ async fn read_codex_auth(auth_file: &Path) -> Result<StoredCodexAuth> {
         .map_err(|err| miette!("read {} failed: {err}", auth_file.display()))?;
     serde_json::from_slice(&bytes)
         .map_err(|err| miette!("parse {} failed: {err}", auth_file.display()))
+}
+
+pub(crate) fn codex_oauth_snapshot(bytes: &[u8]) -> Result<(CodexOAuthTokens, bool)> {
+    let stored: StoredCodexAuth =
+        serde_json::from_slice(bytes).map_err(|_| miette!("Invalid Codex OAuth credentials"))?;
+    if let Some(source) = stored.imported_from {
+        let bytes = match std::fs::read(source) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((stored.tokens, true));
+            }
+            Err(_) => return Err(miette!("Cannot read imported Codex source")),
+        };
+        let mut current = parse_codex_cli_oauth_tokens(&bytes)
+            .map_err(|_| miette!("Invalid imported Codex source"))?;
+        if !same_codex_identity(&stored.tokens, &current) {
+            return Err(miette!("Imported Codex source changed account"));
+        }
+        current.last_refresh_at_ms = stored.tokens.last_refresh_at_ms;
+        return Ok((current, true));
+    }
+    Ok((stored.tokens, stored.external_refresh))
+}
+
+pub(crate) fn codex_oauth_storage(
+    tokens: &CodexOAuthTokens,
+    external_refresh: bool,
+    destination: &Path,
+) -> Result<Value> {
+    let imported_from = if external_refresh {
+        match std::fs::read(destination) {
+            Ok(bytes) => {
+                let stored: StoredCodexAuth = serde_json::from_slice(&bytes)
+                    .map_err(|_| miette!("Invalid stored Codex OAuth credentials"))?;
+                if same_codex_identity(&stored.tokens, tokens) {
+                    stored.imported_from
+                } else {
+                    None
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(miette!("Cannot read stored Codex OAuth credentials")),
+        }
+    } else {
+        None
+    };
+    serde_json::to_value(StoredCodexAuth {
+        tokens: tokens.clone(),
+        imported_from,
+        external_refresh,
+    })
+    .map_err(|_| miette!("Cannot encode OAuth credentials"))
 }
 
 fn codex_authentication_error(detail: String) -> miette::Report {

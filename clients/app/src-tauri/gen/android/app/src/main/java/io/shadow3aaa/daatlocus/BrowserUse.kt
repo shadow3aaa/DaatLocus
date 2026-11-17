@@ -388,12 +388,20 @@ internal object BrowserUse {
         if(uri.scheme !in listOf("http","https")||uri.host.isNullOrEmpty()||uri.rawUserInfo!=null)throw IllegalArgumentException("Invalid bookmark URL")
         val url=if(uri.rawPath.isNullOrEmpty()&&uri.rawQuery==null&&uri.rawFragment==null)"$raw/" else raw
         val title=input.optString("title").trim().ifEmpty{uri.host}
-        if(title.length>4096)throw IllegalArgumentException("Bookmark name is too long")
-        if(id!=null&&bookmarks.none{it.optString("id")==id})throw IllegalArgumentException("Bookmark no longer exists")
-        if(id!=null&&bookmarks.any{it.optString("url")==url&&it.optString("id")!=id})throw IllegalArgumentException("This page is already bookmarked")
-        val old=bookmarks.find{if(id!=null)it.optString("id")==id else it.optString("url")==url}
+        if(title.toByteArray(Charsets.UTF_8).size>4096)throw IllegalArgumentException("Bookmark name is too long")
+        val creation=input.optString("create_id").takeUnless{it.isEmpty()||it=="null"}
+        require((id!=null)!=(creation!=null)){"Specify a bookmark or creation identity"}
+        val target=id ?: creation!!
+        val old=bookmarks.find{it.optString("id")==target}
+        if(creation!=null){
+          require(java.util.UUID.fromString(creation).toString()==creation){"Invalid bookmark creation identity"}
+          old?.let{if(it.optString("url")==url&&it.optString("title")==title)return it;throw IllegalArgumentException("Bookmark changed")}
+        }
+        if(id!=null&&old==null)throw IllegalArgumentException("Bookmark no longer exists")
+        if(bookmarks.any{it.optString("url")==url&&it.optString("id")!=target})throw IllegalArgumentException("This page is already bookmarked")
+        if(id!=null){val expected=input.optJSONObject("expected");require(expected!=null&&listOf("id","url","title","time","favicon").all{(expected.opt(it) ?: JSONObject.NULL)==(old?.opt(it) ?: JSONObject.NULL)}){"Bookmark changed"}}
         val icon=input.optString("favicon").takeIf{it.startsWith("data:image/png;base64,")&&it.length<48000} ?: old?.takeIf{runCatching{val previous=java.net.URI(it.getString("url"));previous.scheme==uri.scheme&&previous.rawAuthority.equals(uri.rawAuthority,true)}.getOrDefault(false)}?.optString("favicon")
-        val entry=JSONObject().put("id",old?.getString("id") ?: java.util.UUID.randomUUID().toString().replace("-","")).put("title",title).put("url",url).put("time",System.currentTimeMillis()).put("favicon",icon ?: JSONObject.NULL)
+        val entry=JSONObject().put("id",target).put("title",title).put("url",url).put("time",System.currentTimeMillis()).put("favicon",icon ?: JSONObject.NULL)
         saveArray(owner,"bookmarks",JSONArray(bookmarks.filter{it.optString("id")!=entry.getString("id")}+entry));changed();return entry
       }
       "remove_bookmark"->saveArray(owner,"bookmarks",JSONArray(bookmarks.filter{it.optString("id")!=id}))

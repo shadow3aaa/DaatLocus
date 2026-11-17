@@ -239,6 +239,7 @@ export type EventRecord = {
 };
 export type ProviderKind = "openai" | "anthropic_compatible" | "openai_compatible" | "codex" | "open_code_console" | "open_code_go" | "github_copilot" | "ollama" | "ollama_cloud";
 export type ProviderConfig = {
+  draft_id?: string;
   kind: ProviderKind;
   name: string;
   api_key?: string | null;
@@ -252,6 +253,7 @@ export type ProviderConfig = {
   github_auth_method?: "device_login" | "manual_token" | "env_token" | null;
 };
 export type ModelConfig = {
+  number_text?: Record<string,string>;
   capabilities?: string | null;
   name: string;
   provider_name: string;
@@ -284,6 +286,7 @@ export type ConfigReadiness = {
   recovered: boolean;
   ready: boolean;
 };
+export type ConfigSnapshot = SetupConfigRequest & {revision: string};
 export type DiscoveredModel = {
   id: string;
   context_window_tokens?: number | null;
@@ -305,8 +308,11 @@ export type ProviderAuthResponse = {
   auth_file?: string | null;
   message: string;
 };
-const providerInput = ({ credential_configured: _configured, ...provider }: ProviderConfig) => provider;
-const configInput = (config: SetupConfigRequest) => ({ ...config, providers: config.providers.map(providerInput) });
+export type ProviderAuthProgress = {retry_after_ms:number} & (
+  {status:"pending"|"slow_down"|"failed"|"expired"|"uncertain"} | {status:"complete";result:ProviderAuthResponse}
+);
+const providerInput = ({ credential_configured: _configured, draft_id: _draft, ...provider }: ProviderConfig) => provider;
+const configInput = (config: SetupConfigRequest) => ({ ...config, providers: config.providers.map(providerInput), models:config.models.map(({number_text:_text,...model})=>model) });
 export class ActorApiError extends Error {
   constructor(message: string, public readonly status: number, public readonly code = "request_failed", public readonly retryAfterMs?: number) { super(message); this.name = "ActorApiError"; }
 }
@@ -430,16 +436,17 @@ export const uploadSessionAttachment = (session: string, file: File, options?: F
     return Promise.reject(new ActorApiError(apiErrorText("payload_too_large"), 413, "payload_too_large"));
   return request<Attachment>(`${sessionPath(session)}/attachments`, { ...options, method: "POST", raw: file, headers: { "X-File-Name": encodeURIComponent(file.name), "X-File-Name-Encoding": "utf-8-percent", "Content-Type": file.type || "application/octet-stream" } });
 };
-export const getConfig = (options?: FetchOptions) => request<SetupConfigRequest>("/v1/config", options);
+export const getConfig = (options?: FetchOptions) => request<ConfigSnapshot>("/v1/config", options);
 export const getConfigReadiness = (options?: FetchOptions) => request<ConfigReadiness>("/v1/config/readiness", options);
-export const saveConfig = (config: SetupConfigRequest, options?: FetchOptions) => request<ConfigReadiness>("/v1/config", { ...options, method: "PUT", body: configInput(config) });
-export const previewConfig = (config: SetupConfigRequest, options?: FetchOptions) => request<ConfigReadiness>("/v1/config/preview", { ...options, method: "POST", body: configInput(config) });
+export const saveConfig = (config: ConfigSnapshot, options?: FetchOptions) => request<ConfigSnapshot>("/v1/config", { ...options, method: "PUT", body: configInput(config) });
+export const previewConfig = (config: ConfigSnapshot, options?: FetchOptions) => request<{candidate_revision:string;provider_names:string[]}>("/v1/config/preview", { ...options, method: "POST", body: configInput(config) });
 export const discoverModels = (provider: ProviderConfig, options?: FetchOptions) => request<{
   models: DiscoveredModel[];
   source: "provider" | "catalog";
 }>("/v1/config/models/discover", { ...options, method: "POST", body: { provider: providerInput(provider) } });
 export const runProviderAuth = (provider: ProviderConfig, options?: FetchOptions) => request<ProviderAuthResponse>("/v1/config/auth/run", { ...options, method: "POST", body: { provider: providerInput(provider) } });
 export const startProviderAuth = (provider: ProviderConfig, options?: FetchOptions) => request<ProviderAuthStart>("/v1/config/auth/start", { ...options, method: "POST", body: { provider: providerInput(provider) } });
-export const completeProviderAuth = (provider: ProviderConfig, flowId: string, options?: FetchOptions) => request<ProviderAuthResponse>("/v1/config/auth/complete", { ...options, method: "POST", body: { provider: providerInput(provider), flow_id: flowId } });
+export const completeProviderAuth = (flowId: string, options?: FetchOptions) => request<ProviderAuthProgress>("/v1/config/auth/complete", { ...options, method: "POST", body: { flow_id: flowId } });
+export const getProviderAuth = (flowId:string,options?:FetchOptions) => request<ProviderAuthProgress>(`/v1/config/auth/${segment(flowId)}`,options);
 export const subscribeActorEvents = (actor: string, options: StreamOptions) => subscribe(`${actorPath(actor)}/event-stream`, options);
 export const subscribeCatalogEvents = (options: StreamOptions, stage?: string) => subscribe(stage ? `/v1/stages/${segment(stage)}/event-stream` : "/v1/event-stream", options);

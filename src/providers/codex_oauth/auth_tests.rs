@@ -105,7 +105,34 @@ async fn imported_auth_follows_source_rotation_even_while_client_access_is_cache
         assert_eq!(client.inner.lock().await.api_key, current.access_token);
         assert_eq!(tokio::fs::read(&source).await.unwrap(), original);
         assert_eq!(tokio::fs::read(&imported).await.unwrap(), initial_snapshot);
+        let (exported, external_refresh) = codex_oauth_snapshot(&initial_snapshot).unwrap();
+        assert!(external_refresh);
+        assert_eq!(exported.access_token, current.access_token);
+        assert_eq!(exported.refresh_token, current.refresh_token);
+        let stored = codex_oauth_storage(&exported, external_refresh, &imported).unwrap();
+        assert_eq!(
+            stored["imported_from"],
+            serde_json::to_value(source.canonicalize().unwrap()).unwrap()
+        );
     }
+}
+
+#[tokio::test]
+async fn synchronized_external_credentials_do_not_consume_the_source_refresh_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let auth_file = temp.path().join("synced.json");
+    let mut value = serde_json::to_value(tokens("owner", "account", true, "synced")).unwrap();
+    value["external_refresh"] = true.into();
+    tokio::fs::write(&auth_file, serde_json::to_vec(&value).unwrap())
+        .await
+        .unwrap();
+    let server = RefreshServer::rejecting().await;
+    let client = crate::http_client::builder().no_proxy().build().unwrap();
+    let error = codex_oauth_access_with_refresh_endpoint(&auth_file, &client, &server.endpoint)
+        .await
+        .unwrap_err();
+    assert_authentication_failure(&error);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

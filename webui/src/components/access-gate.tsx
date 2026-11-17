@@ -8,6 +8,7 @@ import { accountInfo, createAccount, loginAccount, saveAccountConnection, type A
 import { accountErrorCode } from "@/lib/account-errors";
 import { AccountError } from "@/components/account-error";
 import { AutoSave } from "@/lib/auto-save";
+import { recoverRead } from "@/lib/read-recovery";
 import { validConnection } from "@/lib/device-settings";
 
 export function AccessGate({ onAuthenticated }: { onAuthenticated(): void | Promise<void> }) {
@@ -20,7 +21,6 @@ export function AccessGate({ onAuthenticated }: { onAuthenticated(): void | Prom
   const [error, setError] = useState<string | null>(null);
   const [connection, setConnection] = useState("");
   const [connectionError, setConnectionError] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const mounted = useRef(true);
   const saveFailed = useRef(false);
   const saver = useRef<AutoSave<string | null> | null>(null);
@@ -34,15 +34,15 @@ export function AccessGate({ onAuthenticated }: { onAuthenticated(): void | Prom
     return () => { mounted.current = false; void saver.current?.flush(); };
   }, []);
   useEffect(() => {
-    let live = true;
+    const controller = new AbortController();
     setError(null);
-    void accountInfo().then(value => {
-      if (!live) return;
+    void recoverRead(accountInfo,controller.signal,cause=>setError(accountErrorCode(cause))).then(value => {
+      setError(null);
       setInfo(value); setConnection(value.relay_origin ?? "");
       if (value.name) setName(value.name);
-    }).catch(cause => { if (live) setError(accountErrorCode(cause)); });
-    return () => { live = false; };
-  }, [attempt]);
+    }).catch(()=>{});
+    return () => controller.abort();
+  }, []);
 
   async function connect(event: FormEvent) {
     event.preventDefault();
@@ -70,7 +70,7 @@ export function AccessGate({ onAuthenticated }: { onAuthenticated(): void | Prom
       <div className="dl-access-brand"><img src="/logo-mark.svg" alt="" className="dl-brand-mark" /><span>Daat Locus</span></div>
       <h1>{creating ? t("access_gate.create_account") : t("access_gate.sign_in")}</h1>
     </header>
-    {!info ? <div className="dl-access-status" role="status">{error ? <><p><AccountError code={error} /></p><Button variant="outline" onClick={() => setAttempt(value => value + 1)}>{t("app.retry")}</Button></> : <><Spinner />{t("app.connecting")}</>}</div> : <form onSubmit={connect} className="dl-access-form"><FieldGroup>
+    {!info ? <div className="dl-access-status" role="status">{error ? <p><AccountError code={error} /></p> : <><Spinner />{t("app.connecting")}</>}</div> : <form onSubmit={connect} className="dl-access-form"><FieldGroup>
       <Field data-disabled={pending}><FieldLabel htmlFor="dl-account-name">{t("access_gate.account_name")}</FieldLabel><Input id="dl-account-name" value={name} autoComplete="username" autoFocus={!name} disabled={pending} required maxLength={128} onChange={event => { setName(event.target.value); setError(null); }} /></Field>
       <Field data-disabled={pending}><FieldLabel htmlFor="dl-access-credential">{creating ? t("access_gate.new_password") : t("access_gate.password")}</FieldLabel><Input id="dl-access-credential" type="password" value={password} autoFocus={Boolean(name)} disabled={pending} required minLength={creating ? 12 : undefined} autoComplete={creating ? "new-password" : "current-password"} spellCheck={false} maxLength={1024} onChange={event => { setPassword(event.target.value); setError(null); }} /></Field>
       {creating && <Field data-invalid={Boolean(error)} data-disabled={pending}><FieldLabel htmlFor="dl-account-confirmation">{t("access_gate.confirm_password")}</FieldLabel><Input id="dl-account-confirmation" type="password" autoComplete="new-password" value={confirmation} disabled={pending} required maxLength={1024} aria-invalid={Boolean(error)} onChange={event => { setConfirmation(event.target.value); setError(null); }} /></Field>}

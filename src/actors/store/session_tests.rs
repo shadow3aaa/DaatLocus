@@ -118,8 +118,8 @@ fn session_scope_and_archive_fence_apply_inside_the_enqueue_transaction() {
         store.session_summary("a").unwrap().status,
         ActorStatus::Archived
     );
-    assert!(store.delete_session("b").is_err());
-    store.delete_session("a").unwrap();
+    assert!(store.delete_session_members("b", None).is_err());
+    store.delete_session_members("a", None).unwrap();
     assert!(store.actor("worker").is_err());
     assert!(store.actor("b").is_ok());
     assert!(
@@ -248,6 +248,29 @@ fn session_catalog_pages_by_activity_and_keeps_archive_filters_separate() {
     assert_eq!(first[0].id, "alpha");
     let (second, end) = store.session_page(false, cursor.as_deref(), 1).unwrap();
     assert_eq!(second[0].id, "beta");
+    assert!(end.is_none());
+    let stage = crate::stage::StageId(Uuid::new_v4());
+    let mut remote = record("remote", "beta", ActorRole::Worker).summary();
+    remote.updated_at_ms = 40;
+    store
+        .stage_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO session_members VALUES('beta','remote',?1,'remote','{}','{}')",
+                [stage.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .receive_session_member_fact(stage, "beta", 1, &remote)
+        .unwrap();
+    let (first, cursor) = store.session_page(false, None, 1).unwrap();
+    assert_eq!(
+        (first[0].id.as_str(), first[0].last_activity_at_ms),
+        ("beta", 40)
+    );
+    let (second, end) = store.session_page(false, cursor.as_deref(), 1).unwrap();
+    assert_eq!(second[0].id, "alpha");
     assert!(end.is_none());
     store.set_session_archived("alpha", true).unwrap();
     assert_eq!(store.session_page(false, None, 10).unwrap().0.len(), 1);

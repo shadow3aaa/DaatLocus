@@ -1,14 +1,15 @@
 import { changeProviderKind, isOpenCodeProvider } from "@/lib/model-settings";
 import { t } from "@/lib/i18n";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FieldGroup } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import {
-  completeProviderAuth, runProviderAuth, startProviderAuth,
+  runProviderAuth, startProviderAuth,
   type ProviderAuthStart, type ProviderConfig,
 } from "@/lib/actor-api";
+import {awaitProviderAuth} from "@/lib/provider-auth";
 import { Choices, errorText, Picker, StatusNote, TextField } from "./controls";
 
 const PROVIDER_KINDS: { value: ProviderConfig["kind"]; label: string }[] = [
@@ -28,7 +29,7 @@ export function providerKindLabel(kind: ProviderConfig["kind"]) {
 }
 
 export function ProviderEditor({ provider, onChange, disabled }: {
-  provider: ProviderConfig; onChange: (provider: ProviderConfig) => void;
+  provider: ProviderConfig; onChange: (change: Partial<ProviderConfig>, expected?:ProviderConfig) => void;
   disabled?: boolean;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
@@ -36,7 +37,9 @@ export function ProviderEditor({ provider, onChange, disabled }: {
   const [notice, setNotice] = useState<string | null>(null);
   const [flow, setFlow] = useState<ProviderAuthStart | null>(null);
   const [copied, setCopied] = useState(false);
-  const locked = disabled || Boolean(busy);
+  const operation = useRef<AbortController|null>(null);
+  useEffect(()=>()=>operation.current?.abort(),[]);
+  const locked = disabled || Boolean(busy && !flow);
   const codex = provider.kind === "codex";
   const github = provider.kind === "github_copilot";
   const opencode = isOpenCodeProvider(provider.kind);
@@ -58,25 +61,30 @@ export function ProviderEditor({ provider, onChange, disabled }: {
   ];
 
   function edit(change: Partial<ProviderConfig>) {
-    setFlow(null); setNotice(null); setError(null);
-    onChange({ ...provider, ...change });
+    operation.current?.abort();operation.current = null;setBusy(null);setFlow(null); setNotice(null); setError(null);
+    onChange(change);
   }
-  async function authorize(complete = false) {
+  async function authorize() {
+    const controller = new AbortController();operation.current?.abort();operation.current = controller;
+    const {signal} = controller;
     setBusy("auth"); setError(null); setNotice(null);
     try {
-      if (method === "device_login" && !complete) {
-        setFlow(await startProviderAuth(provider));
-      } else {
-        const result = complete && flow ? await completeProviderAuth(provider, flow.flow_id) : await runProviderAuth(provider);
-        onChange({ ...provider,
-          ...(result.api_key ? { api_key: result.api_key, credential_configured: true } : {}),
-          ...(opencode && result.auth_file ? { opencode_auth_method: "existing_auth_file" as const, credential_configured: true } : {}),
-          ...(codex && result.auth_file ? { codex_auth_file: result.auth_file, codex_auth_method: "existing_auth_file" } : {}),
-        });
-        setFlow(null); setNotice( t("provider_editor.authorized"));
-      }
-    } catch (cause) { setError(errorText(cause)); }
-    finally { setBusy(null); }
+      let result;
+      if (method === "device_login") {
+        const started = await startProviderAuth(provider,{signal});signal.throwIfAborted();setFlow(started);setCopied(false);
+        const status = await awaitProviderAuth(started.flow_id,signal,value=>setNotice(value.status === "pending" || value.status === "slow_down" ? t(`provider_editor.authorization_${value.status}`) : null));
+        if(status.status !== "complete") {setFlow(null);setError(t(`provider_editor.authorization_${status.status}`));return;}
+        result = status.result;
+      } else result = await runProviderAuth(provider,{signal});
+      signal.throwIfAborted();
+      onChange({
+        ...(result.api_key ? { api_key: result.api_key, credential_configured: true } : {}),
+        ...(opencode && result.auth_file ? { opencode_auth_method: "existing_auth_file" as const, credential_configured: true } : {}),
+        ...(codex && result.auth_file ? { codex_auth_file: result.auth_file, codex_auth_method: "existing_auth_file" } : {}),
+      },provider);
+      setFlow(null); setNotice(t("provider_editor.authorized"));
+    } catch (cause) { if(!signal.aborted){setFlow(null);setError(errorText(cause));} }
+    finally { if(operation.current === controller){operation.current = null;setBusy(null);} }
   }
   async function copyCode() {
     try { await navigator.clipboard.writeText(flow!.user_code); setCopied(true); }
@@ -99,12 +107,11 @@ export function ProviderEditor({ provider, onChange, disabled }: {
         onChange={(event) => edit({ api_key: event.target.value || null })} /> : null}
       {codex && ["import_auth_file", "existing_auth_file"].includes(method) ? <TextField id="dl-provider-auth-file" label={t("provider_editor.auth_file_path")} value={provider.codex_auth_file ?? ""} disabled={locked} onChange={(event) => edit({ codex_auth_file: event.target.value || null })} /> : null}
       {provider.kind === "ollama" ? <TextField id="dl-provider-keep-alive" label={t("provider_editor.keep_alive")} value={provider.keep_alive ?? ""} disabled={locked} onChange={(event) => edit({ keep_alive: event.target.value || null })} /> : null}
-      {(codex && method !== "api_key" || opencode || (github && method === "device_login")) ? <div className="dl-settings-actions"><Button type="button" variant="outline" disabled={locked} onClick={() => void authorize()}>{busy === "auth" ? <Spinner data-icon="inline-start" /> : <ExternalLinkIcon data-icon="inline-start" />}{method === "device_login" ? t("provider_editor.start_authorization") : method === "browser_login" ? t("provider_editor.sign_in_with_browser") : t("provider_editor.read_auth_file")}</Button></div> : null}
+      {!flow && (codex && method !== "api_key" || opencode || (github && method === "device_login")) ? <div className="dl-settings-actions"><Button type="button" variant="outline" disabled={disabled || Boolean(busy)} onClick={() => void authorize()}>{busy === "auth" ? <Spinner data-icon="inline-start" /> : <ExternalLinkIcon data-icon="inline-start" />}{method === "device_login" ? t("provider_editor.start_authorization") : method === "browser_login" ? t("provider_editor.sign_in_with_browser") : t("provider_editor.read_auth_file")}</Button></div> : null}
       <StatusNote text={error} error /><StatusNote text={notice} />
       {flow ? <div className="dl-settings-auth-flow">
         <div className="flex items-center gap-2"><code>{flow.user_code}</code><Button type="button" variant="ghost" size="icon-sm" aria-label={t("provider_editor.copy_device_code")} onClick={() => void copyCode()}>{copied ? <CheckIcon /> : <CopyIcon />}</Button></div>
-        <div className="flex flex-wrap gap-2"><Button asChild variant="outline"><a href={flow.verification_url} target="_blank" rel="noreferrer"><ExternalLinkIcon data-icon="inline-start" />{t("provider_editor.open_authorization_page")}</a></Button>
-          <Button type="button" disabled={locked || Date.now() >= flow.expires_at_ms} onClick={() => void authorize(true)}>{t("provider_editor.i_have_authorized")}</Button></div>
+        <Button asChild variant="outline"><a href={flow.verification_url} target="_blank" rel="noreferrer"><ExternalLinkIcon data-icon="inline-start" />{t("provider_editor.open_authorization_page")}</a></Button>
       </div> : null}
     </FieldGroup>
   </div>;

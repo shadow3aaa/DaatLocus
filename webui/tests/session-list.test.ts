@@ -24,6 +24,13 @@ describe("merged session list", () => {
     expect(nextSessionSource([local, failed])).toBeNull();
     expect(visibleSessions([local, failed]).map(entry => entry.session.id)).toEqual(["c", "a"]);
   });
+  test("initial remote discovery establishes the ordering boundary before exposing local rows",()=>{
+    const local=source(null,[session("local",80)],null);
+    const remote={...source("remote",[],null),loading:true};
+    expect(visibleSessions([local,remote])).toEqual([]);
+    expect(visibleSessions([local,{...remote,loading:false,items:[session("newer",90)]}]).map(item=>item.address)).toEqual(["remote~newer","local"]);
+    expect(visibleSessions([local,{...remote,failed:true}]).map(item=>item.address)).toEqual(["local"]);
+  });
 
   test("the next page comes from the source whose loaded range ends latest", () => {
     const early = source(null, [session("a", 90), session("b", 80)], "x");

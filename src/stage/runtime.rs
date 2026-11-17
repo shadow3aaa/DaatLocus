@@ -217,6 +217,8 @@ impl Runtime {
         self.host.identity()?;
         self.host.enrollment()?;
         super::reset::cleanup(&self.host.system)?;
+        let credentials = self.clone();
+        self.spawn(async move { credentials.synchronize_oauth().await });
         if settings.mode == super::host::Connectivity::Local {
             let account = self
                 .host
@@ -284,13 +286,20 @@ impl Runtime {
     pub async fn public_login_status(
         &self,
     ) -> crate::accounts::public_connection::PublicationStatus {
+        if self.host.settings().mode == super::host::Connectivity::Local {
+            return crate::accounts::public_connection::PublicationStatus::initial(
+                false,
+                self.host.account_id().is_some(),
+            );
+        }
         let network = self.account_network.lock().await;
         network
             .as_ref()
             .map(|network| network.publication_status())
             .unwrap_or_else(|| {
                 crate::accounts::public_connection::PublicationStatus::initial(
-                    self.host.settings().relay_origin.is_some(),
+                    self.host.settings().mode == super::host::Connectivity::Relay
+                        && self.host.settings().relay_origin.is_some(),
                     self.host.account_id().is_some(),
                 )
             })
@@ -539,6 +548,18 @@ impl Runtime {
             }
         }
     }
+    async fn synchronize_oauth(self: Arc<Self>) {
+        while !self.stopped.load(Ordering::Acquire) {
+            let oauth_changed = crate::accounts::configuration::oauth_changed().notified();
+            tokio::pin!(oauth_changed);
+            oauth_changed.as_mut().enable();
+            if let Err(error) = self.host.configurations.publish_oauth_changes(&self.host) {
+                tracing::debug!(reason=%error,"Provider credential synchronization deferred");
+            }
+            // External OAuth clients rotate their own files without our notification.
+            tokio::select! { _ = &mut oauth_changed => {}, _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {} }
+        }
+    }
     async fn supervise(self: Arc<Self>) {
         let changes = self.host.system.store().changed();
         while !self.stopped.load(Ordering::Acquire) {
@@ -717,19 +738,9 @@ impl Runtime {
             self.host.save_settings(settings)?;
             return Ok(());
         }
-        if old.mode == super::host::Connectivity::Relay
-            && settings.mode == super::host::Connectivity::Local
-            && self.host.account_id().is_some()
-        {
-            let peers = StageLedger::attach(self.host.system.store(), self.host.local)
-                .peers(chrono::Utc::now().timestamp_millis())?;
-            if !peers.is_empty() {
-                return Err(StageError::Conflict(
-                    "A multi-device account cannot become purely local",
-                ));
-            }
-        }
         self.host.prepare_settings(&settings)?;
+        // Closing our sockets is a unilateral departure, not a remote operation.
+        // Cleanup waits only for local tasks, never relay/peer acknowledgement.
         self.stop().await;
         self.host.publish_settings(settings);
         if let Err(error) = self.start().await {

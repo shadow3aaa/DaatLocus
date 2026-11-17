@@ -155,11 +155,18 @@ export async function browserSaved<T>(action:SavedAction,input:Record<string,unk
   if(action==="bookmarks"){const offset=Number(input.offset??0),items=bookmarks.slice().reverse().filter(match).slice(offset,offset+101);return structuredClone({items:items.slice(0,100),next_offset:items.length>100?offset+100:null}) as T;}
   if(action==="bookmark")return structuredClone({item:bookmarks.find(item=>item.id===input.id||item.url===input.url)??null}) as T;
   if(action==="save_bookmark"){
+    if(Boolean(input.id)===Boolean(input.create_id))throw Error("Specify a bookmark or creation identity");
     const url=new URL(String(input.url));if(!["http:","https:"].includes(url.protocol)||url.username||url.password)throw new Error("Invalid bookmark URL");
-    const old=bookmarks.find(item=>input.id?item.id===input.id:item.url===url.href);
+    const target=input.id??input.create_id,old=bookmarks.find(item=>item.id===target);
+    if(input.create_id){
+      if(typeof input.create_id!=="string"||!/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(input.create_id))throw Error("Invalid bookmark creation identity");
+      if(old){if(old.url===url.href&&old.title===(String(input.title??"").trim()||url.hostname))return structuredClone(old) as T;throw Error("Bookmark changed");}
+    }
     if(input.id&&!old)throw new Error("Bookmark no longer exists");
-    if(input.id&&bookmarks.some(item=>item.url===url.href&&item.id!==input.id))throw new Error("This page is already bookmarked");
-    const entry:BrowserBookmark={id:old?.id??crypto.randomUUID(),url:url.href,title:String(input.title??"").trim()||url.hostname,time:Date.now(),favicon:typeof input.favicon==="string"?input.favicon:old&&new URL(old.url).origin===url.origin?old.favicon:null};
+    if(input.id){const expected=input.expected as BrowserBookmark|undefined;if(!expected||expected.id!==old!.id||expected.url!==old!.url||expected.title!==old!.title||expected.time!==old!.time||(expected.favicon??null)!==(old!.favicon??null))throw Error("Bookmark changed");}
+    if(bookmarks.some(item=>item.url===url.href&&item.id!==target))throw new Error("This page is already bookmarked");
+    const title=String(input.title??"").trim()||url.hostname;if(new TextEncoder().encode(title).length>4096)throw Error("Bookmark name is too long");
+    const entry:BrowserBookmark={id:String(target),url:url.href,title,time:Date.now(),favicon:typeof input.favicon==="string"?input.favicon:old&&new URL(old.url).origin===url.origin?old.favicon:null};
     nextBookmarks=[...bookmarks.filter(item=>item.id!==entry.id),entry];result=entry;
   }
   if(action==="remove_bookmark")nextBookmarks=bookmarks.filter(item=>item.id!==input.id);

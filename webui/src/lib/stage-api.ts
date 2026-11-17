@@ -15,7 +15,7 @@ export const getDevices = (options: FetchOptions & { after?: string } = {}) => r
 );
 export const saveDeviceSettings = (preferences: DevicePreferences) => request<DeviceSettings>("/v1/stage/settings", {method:"PATCH",body:preferences});
 
-export type StageStatus = { public_login: PublicLoginStatus; work_generation?: WorkGeneration | null; model_ready: boolean };
+export type StageStatus = { public_login: PublicLoginStatus; work_generation?: WorkGeneration | null; configuration_revision?: string | null; model_ready: boolean };
 export const getStageStatus = (options?: FetchOptions) => request<StageStatus>("/v1/stage/status", options);
 export type ConversationConnectionMessage = "conversation_pane.reconnecting";
 

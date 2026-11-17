@@ -398,10 +398,14 @@ review/application path.
   Relay accounts discover/synchronize authenticated devices automatically through
   the configured public WSS endpoint. Never infer a mode switch from a transient
   outage or silently turn a relay account into an independent local account.
+  An explicit switch to local mode disconnects only this device without waiting
+  for relay or peer acknowledgement, retaining local account data and trust.
+  Provider OAuth credentials synchronize with account configuration over private
+  authenticated device channels; credential files and their paths stay device-local.
   Keep no LAN, SSH, STUN, direct-address or per-feature connection controls.
-  Default device labels come from OS APIs. Non-model settings auto-save through
-  serialized narrow patches; keep failed input and pending edits. Model/provider
-  edits retain Save. UI text states fields, actual status and actions, without
+  Default device labels come from OS APIs. Settings auto-save through serialized
+  narrow patches or version-checked updates, including models/providers; keep failed input
+  and pending edits without replaying uncertain effects. UI text states fields, actual status and actions, without
   descriptions of architecture, implementation features or redundant guidance.
 - Provider settings use list/detail pages within the same dialog. Adding a model
   automatically discovers it; keep no discovery button. Use models.dev metadata

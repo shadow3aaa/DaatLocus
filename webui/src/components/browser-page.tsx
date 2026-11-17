@@ -21,7 +21,8 @@ import { useBrowserPreferences, searchEngines } from "@/lib/browser-settings";
 import { BrowserSiteIcon } from "@/components/browser-site-icon";
 import { BrowserDownloads } from "@/components/browser-downloads";
 import { BrowserOmnibox } from "@/components/browser-omnibox";
-import { BrowserBookmarkButton, BrowserBookmarks } from "@/components/browser-bookmarks";
+import { BookmarkEditor, BrowserBookmarkButton, BrowserBookmarks } from "@/components/browser-bookmarks";
+import { BookmarkDrafts } from "@/lib/bookmark-drafts";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 
 const initial: BrowserWorkspace = { pages: [], selected: null };
@@ -39,7 +40,12 @@ function tintBrowserChrome(palette:ReturnType<typeof browserChrome>){
   root.style.setProperty("--dl-browser-hover",palette.hover);
   root.style.setProperty("--dl-browser-color-scheme",palette.scheme);
 }
-export function BrowserPage({ onNavigation }: { onNavigation(): void }) {
+export function BrowserPage({onNavigation,active}: {onNavigation():void;active:boolean}) {
+  const [drafts] = useState(()=>new BookmarkDrafts(undefined,450,2000,()=>window.dispatchEvent(new Event("dl-browser-saved-changed"))));
+  useEffect(()=>{drafts.start();return()=>drafts.dispose();},[drafts]);
+  return active ? <><BrowserView onNavigation={onNavigation} drafts={drafts}/><BookmarkEditor drafts={drafts}/></> : null;
+}
+function BrowserView({ onNavigation,drafts }: { onNavigation(): void;drafts:BookmarkDrafts }) {
   const {i18n}=useTranslation();
   const [workspace,setWorkspace]=useState(initial);
   const [library,setLibrary]=useState(emptyLibrary);
@@ -281,7 +287,7 @@ export function BrowserPage({ onNavigation }: { onNavigation(): void }) {
         <span className="dl-browser-toolbar-divider"/>
         <Button variant="ghost" size="icon" disabled={busy||home} aria-label={t(current?.loading?"browser_use.stop":"browser_use.reload")} onClick={()=>void control(current?.loading?"stop":"reload")}>{current?.loading?<XIcon/>:<RotateCwIcon/>}</Button>
       </div>
-      <BrowserOmnibox value={address} onChange={value=>{edited.current=true;setAddress(value);}} onNavigate={go} onSelectTab={tab=>void control("select",tab)} onReset={()=>{edited.current=false;setAddress(home?"":current?.url??"");}} input={input} engine={engine} pages={workspace.pages} current={current}><BrowserBookmarkButton page={current}/></BrowserOmnibox>
+      <BrowserOmnibox value={address} onChange={value=>{edited.current=true;setAddress(value);}} onNavigate={go} onSelectTab={tab=>void control("select",tab)} onReset={()=>{edited.current=false;setAddress(home?"":current?.url??"");}} input={input} engine={engine} pages={workspace.pages} current={current}><BrowserBookmarkButton page={current} drafts={drafts}/></BrowserOmnibox>
       <div className="dl-browser-actions">
         <Button variant="ghost" size="icon" aria-label={t("browser_use.history")} onClick={()=>showPanel(panel==="history"?null:"history")}><Clock3Icon/></Button>
         <Popover modal={false} open={downloadPopover} onOpenChange={open=>{if(wide)showPanel(open?"downloads":null);}}>
@@ -324,7 +330,7 @@ export function BrowserPage({ onNavigation }: { onNavigation(): void }) {
         </section>}
         {panel==="downloads" && <BrowserDownloads library={library} onAction={(action,value)=>void libraryAction(action,value)} onMore={signal=>refreshLibrary(library.next_offset!,signal)}/>}
         {panel==="settings" && <BrowserSettings/>}
-        {panel==="bookmarks" && <BrowserBookmarks onNavigate={go}/>}
+        {panel==="bookmarks" && <BrowserBookmarks onNavigate={go} drafts={drafts}/>}
       </main></div>}
     </div>
     <ClearBrowserDataDialog open={clear} onOpenChange={setClear}/>

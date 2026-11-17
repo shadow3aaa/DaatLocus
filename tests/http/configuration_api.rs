@@ -5,17 +5,16 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+async fn ok_json(request: reqwest::RequestBuilder) -> Value {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.json().await.unwrap()
+}
+
 #[tokio::test]
 async fn model_native_search_switch_roundtrips_through_owner_configuration() {
     let fixture = Fixture::new().await;
-    let mut config: Value = fixture
-        .owner(reqwest::Method::GET, "/v1/config")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mut config = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await;
     assert!(config["models"][0]["native_web_search"].is_null());
     let original = config["models"][0]["model_id"].clone();
     for setting in [false, true] {
@@ -30,14 +29,7 @@ async fn model_native_search_switch_roundtrips_through_owner_configuration() {
                 .status(),
             StatusCode::OK
         );
-        config = fixture
-            .owner(reqwest::Method::GET, "/v1/config")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        config = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await;
         assert_eq!(config["models"][0]["native_web_search"], setting);
         assert_eq!(config["models"][0]["model_id"], original);
         assert_eq!(
@@ -55,33 +47,99 @@ async fn model_native_search_switch_roundtrips_through_owner_configuration() {
 }
 
 #[tokio::test]
-async fn configuration_preview_accepts_provider_rename_without_disclosing_credentials() {
+async fn configuration_versions_confirm_exact_credentials_and_fence_concurrent_edits() {
     let fixture = Fixture::new().await;
-    let mut config: Value = fixture
-        .owner(reqwest::Method::GET, "/v1/config")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let original = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await;
+    let mut config = original.clone();
     assert_eq!(config["providers"][0]["api_key"], Value::Null);
     assert_eq!(config["providers"][0]["credential_name"], "mock");
     assert!(!config.to_string().contains("fixture-secret-key"));
-    config["providers"][0]["name"] = json!("renamed-provider");
-    config["models"][0]["provider_name"] = json!("renamed-provider");
-    let preview = fixture
-        .owner(reqwest::Method::POST, "/v1/config/preview")
-        .json(&config)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        preview.status(),
-        StatusCode::OK,
-        "{}",
-        preview.text().await.unwrap()
+    config["providers"][0]["name"] = json!("New Provider");
+    config["models"][0]["provider_name"] = json!("New Provider");
+    let preview = ok_json(
+        fixture
+            .owner(reqwest::Method::POST, "/v1/config/preview")
+            .json(&config),
+    )
+    .await;
+    assert_eq!(preview["provider_names"], json!(["New-Provider"]));
+    assert!(fixture.system.config().providers.contains_key("mock"));
+    config = ok_json(
+        fixture
+            .owner(reqwest::Method::PUT, "/v1/config")
+            .json(&config),
+    )
+    .await;
+    assert_eq!(config["revision"], preview["candidate_revision"]);
+    assert_eq!(config["providers"][0]["credential_name"], "New-Provider");
+    assert_eq!(config["providers"][0]["credential_configured"], true);
+    assert!(!config.to_string().contains("fixture-secret-key"));
+    for path in ["/v1/config", "/v1/config/preview"] {
+        let method = if path.ends_with("preview") {
+            reqwest::Method::POST
+        } else {
+            reqwest::Method::PUT
+        };
+        assert_eq!(
+            fixture
+                .owner(method, path)
+                .json(&original)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let redacted = config["providers"].clone();
+    let previous = config["revision"].clone();
+    config["providers"][0]["api_key"] = json!("replacement-secret");
+    let preview = ok_json(
+        fixture
+            .owner(reqwest::Method::POST, "/v1/config/preview")
+            .json(&config),
+    )
+    .await;
+    config = ok_json(
+        fixture
+            .owner(reqwest::Method::PUT, "/v1/config")
+            .json(&config),
+    )
+    .await;
+    assert_eq!(config["providers"], redacted);
+    assert_ne!(config["revision"], previous);
+    assert_eq!(config["revision"], preview["candidate_revision"]);
+    let mut competing = config.clone();
+    config["models"][0]["capabilities"] = json!("first candidate");
+    competing["models"][0]["capabilities"] = json!("second candidate");
+    let (a, b) = tokio::join!(
+        fixture
+            .owner(reqwest::Method::PUT, "/v1/config")
+            .json(&config)
+            .send(),
+        fixture
+            .owner(reqwest::Method::PUT, "/v1/config")
+            .json(&competing)
+            .send()
     );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(matches!(
+        (a.status(), b.status()),
+        (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+    ));
+    let winner = if a.status() == StatusCode::OK {
+        "first candidate"
+    } else {
+        "second candidate"
+    };
+    let current = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await;
+    assert_eq!(current["models"][0]["capabilities"], winner);
+    match &fixture.system.config().providers["New-Provider"] {
+        ProviderConfig::OpenaiCompatible { api_key, .. } => {
+            assert_eq!(api_key, "replacement-secret")
+        }
+        _ => panic!("provider kind changed"),
+    }
 }
 
 #[tokio::test]
@@ -116,14 +174,7 @@ async fn actor_usage_requires_owner_and_starts_with_no_input_tokens() {
             usage: actor.context.usage.clone(),
         });
     fixture.system.store().save_actor(&actor).unwrap();
-    let recorded: Value = fixture
-        .owner(reqwest::Method::GET, "/v1/actors/root/usage")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let recorded = ok_json(fixture.owner(reqwest::Method::GET, "/v1/actors/root/usage")).await;
     assert_eq!(recorded["models"][0]["model"], "former-model");
     assert_eq!(recorded["models"][0]["provider"], "former-provider");
     assert_eq!(recorded["models"][0]["model_id"], "original-v1");
@@ -288,6 +339,7 @@ async fn removing_a_model_resets_old_actor_preferences_and_persists_in_the_servi
     fixture.system.update_owned(&actor, config).await.unwrap();
     let scopes = fixture.system.store().sandbox_scopes().unwrap();
     let response = fixture.owner(reqwest::Method::PUT, "/v1/config").json(&json!({
+        "revision": ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await["revision"],
         "providers": [{"kind": "openai_compatible", "name": "mock", "api_key": "fixture-secret-key", "base_url": "http://model.invalid/v1"}],
         "models": [{"name": "mock", "provider_name": "mock", "model_id": "mock"}],
         "main_model": "mock", "approval_model": null,
@@ -338,14 +390,7 @@ async fn the_last_provider_can_be_removed_without_deleting_actors_or_queued_inpu
         .await
         .unwrap();
     let queued = fixture.delegate(&actor, "Keep this input");
-    let mut request: Value = fixture
-        .owner(reqwest::Method::GET, "/v1/config")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let mut request = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config")).await;
     // A caller can remove the provider alone; the backend cascades its old models.
     request["providers"] = json!([]);
     let response = fixture
@@ -371,14 +416,7 @@ async fn the_last_provider_can_be_removed_without_deleting_actors_or_queued_inpu
         fixture.system.actor(&actor).unwrap().config.name,
         "kept-project"
     );
-    let readiness: Value = fixture
-        .owner(reqwest::Method::GET, "/v1/config/readiness")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let readiness = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config/readiness")).await;
     assert_eq!(readiness["ready"], false);
     let record = fixture
         .stage
@@ -404,14 +442,7 @@ async fn readiness_reads_effective_service_configuration_without_global_file_rep
     let ready = Fixture::new().await;
     let empty = Fixture::with_config(Default::default()).await;
     for (fixture, expected) in [(&ready, true), (&empty, false)] {
-        let report: Value = fixture
-            .owner(reqwest::Method::GET, "/v1/config/readiness")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let report = ok_json(fixture.owner(reqwest::Method::GET, "/v1/config/readiness")).await;
         assert_eq!(report["ready"], expected);
         assert_eq!(report["recovered"], false);
     }
@@ -420,14 +451,7 @@ async fn readiness_reads_effective_service_configuration_without_global_file_rep
         .update_config(ready.system.config())
         .await
         .unwrap();
-    let report: Value = empty
-        .owner(reqwest::Method::GET, "/v1/config/readiness")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let report = ok_json(empty.owner(reqwest::Method::GET, "/v1/config/readiness")).await;
     assert_eq!(report["ready"], true);
     ready.system.shutdown().await;
     empty.system.shutdown().await;

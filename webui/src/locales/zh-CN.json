@@ -9,12 +9,8 @@
   "context_composition": {
     "title": "上下文组成",
     "role": "角色",
-    "diagram": "三维指令层叠图",
     "total": "合计",
     "files": "选择指令文件",
-    "failed": "无法读取上下文。",
-    "loading": "正在读取上下文",
-    "empty": "没有指令文件。",
     "library": "指令库",
     "assembly": "当前指令",
     "file_label": "{{kind}}：{{name}}",
@@ -23,8 +19,6 @@
     "file_name": "文件名",
     "name_placeholder": "例如：项目约定.md",
     "instructions": "指令内容",
-    "save": "保存",
-    "cancel": "取消",
     "search_layers": "搜索指令层",
     "no_layers": "没有匹配的指令层",
     "remove_named": "移出 {{name}}",
@@ -32,7 +26,11 @@
     "select_layer": "选择一层查看内容",
     "insert": "添加到组成",
     "inserted": "已添加",
-    "conflict": "文件已被修改，你的编辑仍保留。请确认内容后保存。",
+    "conflict": "文件已被修改，已保留你的草稿。",
+    "invalid_file": "请输入有效的文件名和非空内容。",
+    "remote_version": "当前版本",
+    "use_remote": "使用当前版本",
+    "keep_local": "保留我的版本",
     "save_failed": "操作未完成，请重试。",
     "undo": "撤销",
     "redo": "重做",
@@ -61,8 +59,6 @@
     "resetting": "正在重置…"
   },
   "access_gate": {
-    "passwords_do_not_match": "两次密码不一致。",
-    "incorrect_account_name_or_password": "账号或密码不正确。",
     "create_account": "创建账号",
     "sign_in": "登录",
     "account_name": "账号名",
@@ -71,7 +67,6 @@
     "public_connection_service": "中转服务地址",
     "signing_in": "正在登录…",
     "back_to_sign_in": "返回登录",
-    "service_unavailable": "无法连接到服务。",
     "new_password": "密码（至少 12 个字符）",
     "creating_account": "正在创建账号…"
   },
@@ -92,9 +87,6 @@
       "skill_scope_user": "本地文件",
       "skill_scope_daat_locus_home": "本地文件",
 
-    "auto_approval": "自动批准",
-    "ask_for_approval": "请求批准",
-    "full_access": "完全访问",
     "message": "发送消息…",
     "remove_value0": "移除 {{value0}}",
     "uploading": "正在上传",
@@ -107,7 +99,6 @@
     "default_model": "默认模型",
     "models": "模型",
     "use_default_model": "跟随默认模型",
-    "manage_models_and_connections": "在设置中管理模型与连接",
     "stop_task": "停止当前任务",
     "send_message": "发送消息"
   },
@@ -116,28 +107,7 @@
     "sent_to": "发送给 {{name}}",
     "recipient_caption": "发送给 <recipient/>",
     "interrupted": "已中断",
-    "thinking": "正在思考",
-    "reasoning": "思考过程",
     "could_not_load_details_try_again": "详细结果暂时无法加载，请重试。",
-    "failed": "失败",
-    "could_not_load_earlier_actions": "更早的操作暂时无法加载。",
-    "loading": "正在加载…",
-    "review_the_action_and_requested_access": "请确认下面的操作与访问范围。",
-    "waiting_for_the_owner_to_approve": "这项操作正在等待拥有者确认。",
-    "this_action_was_approved": "本次操作已获批准。",
-    "this_action_was_denied": "本次操作已被拒绝。",
-    "this_action_was_cancelled": "本次操作已取消。",
-    "reviewing_this_action": "正在审查本次操作。",
-    "approval_status_changed_refresh_and_try_again": "审批状态已变化，刷新后再试。",
-    "waiting_for_your_approval": "等待你的批准",
-    "reviewing": "自动审查中",
-    "approved": "已批准",
-    "action_denied": "操作被拒绝",
-    "approval_cancelled": "审批已取消",
-    "view_action_and_requested_access": "查看操作与访问范围",
-    "deny": "拒绝",
-    "approve_action": "批准本次操作",
-    "only_the_owner_can_approve_this_action": "只有拥有者可以批准此操作。",
     "copy_message": "复制消息",
     "copy_failed": "复制失败，请重试"
   },
@@ -178,14 +148,12 @@
     "task_stopped_completed_actions_are_retained": "任务已停止，已经完成的操作会保留。",
     "delivered": "已送达",
     "working": "正在处理",
-    "delegate_task": "委派任务",
     "delivered_time": "已送达 {{time}}"
   },
   "file_change": {
     "copy_changes": "复制变更",
     "changes_to_value0": "{{value0}} 的实际变更",
-    "no_text_changes": "没有文本行差异。",
-    "lines": "行"
+    "no_text_changes": "没有文本行差异。"
   },
   "markdown": {
     "code": "代码",
@@ -223,7 +191,6 @@
     "public_login_reconnecting": "正在重连",
     "online": "在线",
     "connecting": "连接中",
-    "reconnecting": "重连中",
     "offline": "离线",
     "unnamed_device": "未命名设备",
     "device_connection_timeout": "设备连接超时",
@@ -308,9 +275,14 @@
     "read_auth_file": "读取授权文件",
     "copy_device_code": "复制设备码",
     "open_authorization_page": "打开授权页面",
-    "i_have_authorized": "我已完成授权"
+    "authorization_pending": "等待授权…",
+    "authorization_slow_down": "正在等待下一次授权检查…",
+    "authorization_failed": "授权已被拒绝。",
+    "authorization_expired": "授权已过期，请重新发起登录。",
+    "authorization_uncertain": "无法确认授权结果，请重新发起登录。"
   },
   "providers_settings": {
+    "conflict": "设置已更改或更新结果无法确认。你的草稿已保留。",
     "available_models": "可用模型",
     "back_to_providers": "返回提供商",
     "add_provider": "添加提供商",
@@ -325,10 +297,9 @@
     "light_model": "轻量模型",
     "no_providers": "连接模型提供商",
     "add_provider_to_start": "添加提供商，再选择你要使用的模型。",
-    "model_required": "添加至少一个模型后即可保存。"
+    "model_required": "尚未添加模型。"
   },
   "settings_dialog": {
-    "saved": "已保存",
     "settings_categories": "设置分类",
     "configuration": "账号与设备",
     "appearance": "外观",
@@ -336,11 +307,7 @@
     "system": "系统",
     "light": "浅色",
     "dark": "深色",
-    "loading_configuration": "加载配置…",
-    "discard_changes": "放弃未保存的更改？",
-    "keep_editing": "继续编辑",
-    "discard": "放弃更改",
-    "unsaved_changes": "未保存的更改"
+    "loading_configuration": "加载配置…"
   },
   "computer_use": {
     "observation": "GUI 画面",
@@ -360,14 +327,6 @@
     "give_window": "将窗口交给你",
     "release_window": "归还窗口",
     "close_window": "关闭窗口",
-    "window_image": "窗口截图",
-    "observed": "已观察窗口",
-    "dispatched": "已发送输入",
-    "outcome_unknown": "需要重新观察结果",
-    "handoff_pending": "输入已停止，窗口尚未交还完成",
-    "given_to_user": "窗口已归还给你，Agent 控制已结束",
-    "controlled": "位于 Agent 工作区",
-    "not_controlled": "未接管",
     "set_text": "替换文本"
   },
   "tool_details": {
@@ -430,10 +389,6 @@
   },
   "use_actor_conversation": {
     "some_attachments_are_unavailable_your_draft_is_retained_attach_t": "部分附件已不可用，草稿已保留，请重新添加附件。"
-  },
-  "account_api": {
-    "sign_in_failed": "登录失败。",
-    "password_must_contain_at_least_12_characters": "密码至少需要 12 个字符。"
   },
   "folder_attachment": {
     "choose_a_nonempty_folder": "请选择非空文件夹。",
@@ -589,10 +544,7 @@
     "instructions": "指令",
     "url": "网址",
     "refresh": "重新读取",
-    "page": "页面",
-    "page_element": "页面元素",
     "value": "填写内容",
-    "wait_state": "等待状态",
     "terminal": "终端",
     "wait_time_ms": "等待时间（毫秒）",
     "output_character_limit": "输出字符上限",
@@ -615,26 +567,17 @@
     "handled_collaboration": "处理了协作任务",
     "value0_actions": "{{value0}} 项操作",
     "running": "正在运行",
-    "command_failed": "运行失败",
     "ran": "已运行",
-    "editing": "正在编辑",
-    "edit_failed": "编辑失败",
     "edited": "已编辑",
-    "report_progress": "汇报进度",
-    "reading": "正在读取",
     "read": "已读取",
-    "edited_file_details": "已编辑的文件",
-    "command_ran": "已运行命令",
     "running_2": "正在执行…"
   },
   "common": {
     "close": "关闭",
     "language": "语言",
-    "browser_language": "跟随浏览器",
     "chinese": "简体中文",
     "english": "English",
     "loading": "加载中",
-    "retry": "重试",
     "cancel": "取消"
   },
   "errors": {
@@ -689,16 +632,13 @@
     "max": "最高"
   },
   "app": {
-    "save": "保存",
     "none": "无",
     "low": "低",
     "medium": "中",
     "high": "高",
     "extra_high": "极高",
     "could_not_sign_out_try_again": "退出暂时未完成，请重试。",
-    "retry": "重试",
     "connecting": "正在连接…",
-    "configuration_and_settings": "配置与设置",
     "account": "账号",
     "signed_in": "已登录账号",
     "back_to_main_conversation": "回到主对话",
@@ -819,7 +759,6 @@
     "app_details": "应用详情",
     "loading": "正在加载…",
     "enable": "启用",
-    "more": "更多选项",
     "close": "停用应用",
     "tools": "工具",
     "changed": "应用已发生变化，请重新加载后重试。",
@@ -853,7 +792,6 @@
     "codex_conversations": "Codex 会话",
     "back": "返回导入",
     "search": "搜索会话",
-    "refresh": "刷新列表",
     "archived": "已归档",
     "loading": "正在读取会话…",
     "loading_sessions": "正在加载会话…",
@@ -865,13 +803,12 @@
     "title": "GUI 操作",
     "enable": "启用 GUI 操作",
     "scope": "允许在独立桌面会话中操作 GUI 应用",
-    "advanced": "高级",
-    "apply": "应用"
+    "advanced": "高级"
   },
   "computer_use_settings": {
     "resolution": "分辨率（像素）",
     "unavailable": "GUI 桌面不可用",
-    "display_effect": "应用新分辨率会重新创建虚拟显示器，其中未保存的内容可能丢失。"
+    "display_effect": "修改分辨率会重新创建虚拟显示器，其中未保存的内容可能丢失。"
   },
   "phone_use": {
     "method": "授权方式",
@@ -881,14 +818,13 @@
     "ready": "可用",
     "unsupported": "需要 Android 15 或更高版本",
     "unavailable": "授权或连接不可用",
-    "reconnect": "授权 / 重新连接",
     "disable_effect": "关闭后，正在操作的应用中未保存的内容可能丢失。",
     "authorize": "启用 GUI 操作",
     "choose_method": "选择一个授权方式",
     "width": "宽度（像素）",
     "height": "高度（像素）",
     "density": "显示密度（DPI）",
-    "display_effect": "点击应用后调整虚拟屏幕。",
+    "display_effect": "有效修改会自动调整虚拟屏幕。",
     "display_invalid": "宽、高须为 256–4096 的整数，总像素不超过 800 万；DPI 须为 80–640 的整数。",
     "methods": {
       "shizuku": "Shizuku",

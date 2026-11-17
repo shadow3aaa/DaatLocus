@@ -370,12 +370,12 @@ async fn serve(
             }
             if let Some(definitions) = stage.host.configurations.current()? {
                 // Verified account definitions override the local exported model
-                // registry; device listener/locale and OAuth file paths stay local.
-                let candidate = daat_locus::accounts::configuration::ConfigurationStore::candidate(
-                    &stage.host,
-                    &definitions,
-                )?;
-                system.update_config(candidate).await?;
+                // registry; credentials use private device-local files.
+                stage
+                    .host
+                    .configurations
+                    .restore(&stage.host, &definitions)
+                    .await?;
             }
             system.activate_account_workers().await?;
         }

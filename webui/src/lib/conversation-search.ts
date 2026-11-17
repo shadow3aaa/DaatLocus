@@ -1,5 +1,6 @@
 import { searchMessages, type MessageRecord, type Page } from "./actor-api";
 import { messageDisplayText } from "./conversation-import";
+import { recoverRead } from "./read-recovery";
 
 export function matchesConversationText(text: string, query: string) {
   return text.toLowerCase().includes(query.trim().toLowerCase());
@@ -33,11 +34,9 @@ export class ConversationSearch {
     this.publish({query, items: [], next: null, pending: Boolean(query), failed: false});
     if (!query) return;
     try {
-      const page = await this.request(this.actor, query, {signal});
+      const page = await recoverRead(() => this.request(this.actor, query, {signal}), signal, () => this.publish({...this.state, pending:false, failed:true}));
       if (epoch === this.epoch) this.publish({query, items: page.items, next: page.next_cursor, pending: false, failed: false});
-    } catch {
-      if (epoch === this.epoch && !signal.aborted) this.publish({...this.state, pending: false, failed: true});
-    }
+    } catch { if (epoch === this.epoch && !signal.aborted) this.publish({...this.state, pending:false, failed:true}); }
   }
   async more(signal: AbortSignal) {
     if (this.paging || this.controller.signal.aborted || this.state.pending || this.state.next === null) return;

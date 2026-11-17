@@ -48,10 +48,10 @@ test("older matches are fetched once per cursor, deduplicated and kept chronolog
   expect(requests).toHaveLength(2);
 });
 
-test("failed pagination retains its cursor for retry; a failed query can also be retried", async () => {
+test("failed pagination retains its cursor; a rejected query retains its error", async () => {
   const {search, requests} = fixture();
   const failed = search.search("needle");
-  requests[0].reject(new Error("unavailable")); await failed;
+  requests[0].reject(Object.assign(new Error("invalid query"),{status:400})); await failed;
   expect(search.getSnapshot().failed).toBe(true);
   const retry = search.search("needle");
   requests[1].resolve({items:[message(9,"needle")],next_cursor:9}); await retry;

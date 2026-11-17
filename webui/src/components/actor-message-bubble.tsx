@@ -5,12 +5,12 @@ import { getMessage, getToolResult, type MessageRecord } from "@/lib/actor-api";
 import { actorIdFromUrl } from "@/lib/conversation-links";
 import { asObject, asText } from "@/lib/tool-presentation";
 import { t } from "@/lib/i18n";
+import { recoverRead } from "@/lib/read-recovery";
 import { cn } from "@/lib/utils";
 import { Markdown } from "@/components/markdown";
 import { CopyMessage } from "@/components/conversation-content";
 import { MessageContextMenu } from "@/components/message-context-menu";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Button } from "@/components/ui/button";
 import { MessageBubbleRow } from "@/components/message-bubble-row";
 import { actorAvatarSeed, conversationActorId } from "@/lib/conversation-avatars";
 import { GeneratedAvatar } from "@/components/generated-avatar";
@@ -76,18 +76,17 @@ export function ActorMessageBubble({ message, messages, direction, ...props }: {
 export function SentActorMessage({ actorId, avatarActorId = actorId, avatarActorName, resultId, onActor }: { actorId: string; avatarActorId?: string; avatarActorName?: string; resultId: string; onActor(id: string): void }) {
   const [message, setMessage] = useState<{content: string; actor: string} | null>(null);
   const [failed, setFailed] = useState(false);
-  const [retry, setRetry] = useState(0);
   useEffect(() => {
     const abort = new AbortController();
     setMessage(null); setFailed(false);
-    void getToolResult(actorId, resultId, {signal:abort.signal}).then(result => {
+    void recoverRead(() => getToolResult(actorId, resultId, {signal:abort.signal}), abort.signal, () => setFailed(true)).then(result => {
       const sent = asObject(asObject(result.payload).sent_message);
       const target = actorIdFromUrl(asText(sent.conversation_url), typeof location === "undefined" ? undefined : location.href);
       if (!target || typeof sent.content !== "string") throw new Error("Invalid communication");
       if (!abort.signal.aborted) setMessage({content:sent.content,actor:target});
     }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
     return () => abort.abort();
-  }, [actorId, resultId, retry]);
-  if (!message) return failed ? <div className="dl-client-error" role="alert"><span>{t("conversation_content.could_not_load_details_try_again")}</span><Button variant="ghost" size="sm" onClick={() => setRetry(value => value+1)}>{t("app.retry")}</Button></div> : <Skeleton className="h-20 w-64 max-w-full rounded-2xl" />;
+  }, [actorId, resultId]);
+  if (!message) return failed ? <div className="dl-client-error" role="alert">{t("conversation_content.could_not_load_details_try_again")}</div> : <Skeleton className="h-20 w-64 max-w-full rounded-2xl" />;
   return <MessageContextMenu content={message.content}><div data-result-id={resultId} className="dl-work-final dl-work-actor-reply"><MessageBubbleRow seed={actorAvatarSeed(avatarActorId)} actorId={avatarActorId} name={avatarActorName} own><CommunicationBubble actorId={message.actor} conversationId={avatarActorId} direction="outgoing" className="dl-bubble-actor" onActor={onActor}><Markdown content={message.content} onActor={onActor} /></CommunicationBubble><CopyMessage content={message.content} /></MessageBubbleRow></div></MessageContextMenu>;
 }

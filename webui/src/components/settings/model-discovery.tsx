@@ -7,9 +7,9 @@ import { Spinner } from "@/components/ui/spinner";
 import { LazyPage } from "@/components/lazy-page";
 import { discoverModels, type DiscoveredModel, type ProviderConfig } from "@/lib/actor-api";
 import { errorText, StatusNote } from "./controls";
+import { recoverRead } from "@/lib/read-recovery";
 
 export function useModelDiscovery(provider?: ProviderConfig) {
-  const [attempt, setAttempt] = useState(0);
   const [state, setState] = useState<{provider?: ProviderConfig; models: DiscoveredModel[]; loading: boolean; error: string | null; source?: string}>({models: [], loading: false, error: null});
   useEffect(() => {
     if (!provider) return;
@@ -22,14 +22,14 @@ export function useModelDiscovery(provider?: ProviderConfig) {
       return;
     }
     setState({provider, models: [], loading: true, error: null});
-    void discoverModels(provider, {signal: controller.signal}).then(result => {
+    void recoverRead(() => discoverModels(provider, {signal: controller.signal}), controller.signal, cause => setState({provider, models: [], loading: false, error: errorText(cause)})).then(result => {
       if (!controller.signal.aborted) setState({provider, ...result, loading: false, error: null});
     }).catch(cause => {
       if (!controller.signal.aborted) setState({provider, models: [], loading: false, error: errorText(cause)});
     });
     return () => controller.abort();
-  }, [provider, attempt]);
-  return {...(state.provider === provider ? state : {models: [], loading: Boolean(provider), error: null, source: undefined}), retry: () => setAttempt(value => value + 1)};
+  }, [provider]);
+  return state.provider === provider ? state : {models: [], loading: Boolean(provider), error: null, source: undefined};
 }
 
 export function ModelDiscovery({state, onSelect, onCustom, disabled}: {
@@ -42,7 +42,6 @@ export function ModelDiscovery({state, onSelect, onCustom, disabled}: {
     <Input aria-label={t("model_discovery.search_models")} placeholder={t("model_discovery.search_models")} value={query} onChange={event => {setQuery(event.target.value); setLimit(15);}} />
     {state.loading ? <div className="dl-settings-loading" role="status"><Spinner />{t("model_discovery.loading_models")}</div> : null}
     <StatusNote text={state.error} error />
-    {state.error && <Button variant="outline" disabled={disabled || state.loading} onClick={state.retry}>{t("app.retry")}</Button>}
     {state.source === "catalog" ? <p className="dl-settings-caption">{t("model_discovery.catalog_models")}</p> : null}
     <div className="dl-settings-discovery">
       {filtered.slice(0, limit).map(model => <Button key={model.id} variant="ghost" disabled={disabled} onClick={() => onSelect(model)}><span className="truncate">{model.id}</span><ChevronRightIcon data-icon="inline-end" /></Button>)}

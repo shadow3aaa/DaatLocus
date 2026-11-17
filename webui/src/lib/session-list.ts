@@ -7,6 +7,7 @@ export type SessionSource = {
   items: SessionSummary[];
   next: string | null;
   failed: boolean;
+  loading?: boolean;
 };
 export type SessionEntry = { address: string; session: SessionSummary; source: SessionSource };
 
@@ -47,7 +48,7 @@ export function nextSessionSource(sources: SessionSource[]): SessionSource | nul
 }
 
 export function visibleSessions(sources: SessionSource[]): SessionEntry[] {
-  if (sources.some(source => pending(source) && !source.items.length)) return [];
+  if (sources.some(source => !source.failed && (source.loading || pending(source) && !source.items.length))) return [];
   const boundary = sessionBoundary(sources);
   const entries: SessionEntry[] = [];
   for (const source of sources) for (const session of source.items) {

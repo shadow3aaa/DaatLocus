@@ -91,6 +91,7 @@ async fn status(State(state): State<ServiceState>, headers: HeaderMap) -> ApiRes
     let public_login = runtime.public_login_status().await;
     Ok(Json(
         json!({"model_ready":state.system.config().validate().is_ok(),"public_login": public_login,
+        "configuration_revision": runtime.host.configurations.revision(&runtime.host).map_err(ApiError::from_report)?,
         "work_generation": crate::stage::reset::generation(&runtime.host).map_err(failure)?}),
     ))
 }

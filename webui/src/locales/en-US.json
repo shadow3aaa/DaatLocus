@@ -9,12 +9,8 @@
   "context_composition": {
     "title": "Context composition",
     "role": "Role",
-    "diagram": "3D instruction layers",
     "total": "Total:",
     "files": "Select an instruction file",
-    "failed": "Context is unavailable.",
-    "loading": "Loading context",
-    "empty": "No instruction files.",
     "library": "Library",
     "assembly": "Current instructions",
     "file_label": "{{kind}}: {{name}}",
@@ -23,8 +19,6 @@
     "file_name": "File name",
     "name_placeholder": "e.g. project-guidelines.md",
     "instructions": "Instructions",
-    "save": "Save",
-    "cancel": "Cancel",
     "search_layers": "Search instruction layers",
     "no_layers": "No matching instruction layers",
     "remove_named": "Remove {{name}}",
@@ -32,7 +26,11 @@
     "select_layer": "Select a layer to read it",
     "insert": "Add to composition",
     "inserted": "Added",
-    "conflict": "The file was modified. Your edits are retained. Review the content before saving.",
+    "conflict": "The file was modified. Your draft is retained.",
+    "invalid_file": "Enter a valid file name and nonempty content.",
+    "remote_version": "Current version",
+    "use_remote": "Use current version",
+    "keep_local": "Keep my version",
     "save_failed": "Could not complete this action. Try again.",
     "undo": "Undo",
     "redo": "Redo",
@@ -61,8 +59,6 @@
     "resetting": "Resetting…"
   },
   "access_gate": {
-    "passwords_do_not_match": "Passwords do not match.",
-    "incorrect_account_name_or_password": "Incorrect account name or password.",
     "create_account": "Create account",
     "sign_in": "Sign in",
     "account_name": "Account name",
@@ -71,7 +67,6 @@
     "public_connection_service": "Relay address",
     "signing_in": "Signing in…",
     "back_to_sign_in": "Back to sign in",
-    "service_unavailable": "Cannot connect to the service.",
     "new_password": "Password (at least 12 characters)",
     "creating_account": "Creating account…"
   },
@@ -92,9 +87,6 @@
       "skill_scope_user": "Local file",
       "skill_scope_daat_locus_home": "Local file",
 
-    "auto_approval": "Auto approval",
-    "ask_for_approval": "Ask for approval",
-    "full_access": "Full access",
     "message": "Message…",
     "remove_value0": "Remove {{value0}}",
     "uploading": "Uploading",
@@ -107,7 +99,6 @@
     "default_model": "Default model",
     "models": "Models",
     "use_default_model": "Use default model",
-    "manage_models_and_connections": "Manage models and connections",
     "stop_task": "Stop task",
     "send_message": "Send message"
   },
@@ -116,28 +107,7 @@
     "sent_to": "Sent to {{name}}",
     "recipient_caption": "Sent to <recipient/>",
     "interrupted": "Interrupted",
-    "thinking": "Thinking",
-    "reasoning": "Reasoning",
     "could_not_load_details_try_again": "Could not load details. Try again.",
-    "failed": "Failed",
-    "could_not_load_earlier_actions": "Could not load earlier actions.",
-    "loading": "Loading…",
-    "review_the_action_and_requested_access": "Review the action and requested access.",
-    "waiting_for_the_owner_to_approve": "Waiting for the owner to approve.",
-    "this_action_was_approved": "This action was approved.",
-    "this_action_was_denied": "This action was denied.",
-    "this_action_was_cancelled": "This action was cancelled.",
-    "reviewing_this_action": "Reviewing this action.",
-    "approval_status_changed_refresh_and_try_again": "Approval status changed. Refresh and try again.",
-    "waiting_for_your_approval": "Waiting for your approval",
-    "reviewing": "Reviewing",
-    "approved": "Approved",
-    "action_denied": "Action denied",
-    "approval_cancelled": "Approval cancelled",
-    "view_action_and_requested_access": "View action and requested access",
-    "deny": "Deny",
-    "approve_action": "Approve action",
-    "only_the_owner_can_approve_this_action": "Only the owner can approve this action.",
     "copy_message": "Copy message",
     "copy_failed": "Could not copy. Try again."
   },
@@ -178,14 +148,12 @@
     "task_stopped_completed_actions_are_retained": "Task stopped. Completed actions are retained.",
     "delivered": "Delivered",
     "working": "Working",
-    "delegate_task": "Delegate task",
     "delivered_time": "Delivered {{time}}"
   },
   "file_change": {
     "copy_changes": "Copy changes",
     "changes_to_value0": "Changes to {{value0}}",
-    "no_text_changes": "No text changes.",
-    "lines": "lines"
+    "no_text_changes": "No text changes."
   },
   "markdown": {
     "code": "Code",
@@ -223,7 +191,6 @@
     "public_login_reconnecting": "Reconnecting",
     "online": "Online",
     "connecting": "Connecting",
-    "reconnecting": "Reconnecting",
     "offline": "Offline",
     "unnamed_device": "Unnamed device",
     "device_connection_timeout": "Device connection timed out",
@@ -308,9 +275,14 @@
     "read_auth_file": "Read auth file",
     "copy_device_code": "Copy device code",
     "open_authorization_page": "Open authorization page",
-    "i_have_authorized": "I have authorized"
+    "authorization_pending": "Waiting for authorization…",
+    "authorization_slow_down": "Waiting before checking authorization again…",
+    "authorization_failed": "Authorization was denied.",
+    "authorization_expired": "Authorization expired. Start a new sign-in.",
+    "authorization_uncertain": "Authorization could not be confirmed. Start a new sign-in."
   },
   "providers_settings": {
+    "conflict": "Settings changed or the update could not be confirmed. Your draft is retained.",
     "available_models": "Available models",
     "back_to_providers": "Back to providers",
     "add_provider": "Add provider",
@@ -325,10 +297,9 @@
     "light_model": "Lightweight model",
     "no_providers": "Connect a model provider",
     "add_provider_to_start": "Add a provider, then choose a model.",
-    "model_required": "Add at least one model to save."
+    "model_required": "No models added."
   },
   "settings_dialog": {
-    "saved": "Saved",
     "settings_categories": "Settings categories",
     "configuration": "Account & devices",
     "appearance": "Appearance",
@@ -336,11 +307,7 @@
     "system": "System",
     "light": "Light",
     "dark": "Dark",
-    "loading_configuration": "Loading configuration…",
-    "discard_changes": "Discard unsaved changes?",
-    "keep_editing": "Keep editing",
-    "discard": "Discard changes",
-    "unsaved_changes": "Unsaved changes"
+    "loading_configuration": "Loading configuration…"
   },
   "computer_use": {
     "observation": "GUI view",
@@ -360,14 +327,6 @@
     "give_window": "Give window to you",
     "release_window": "Return window",
     "close_window": "Close window",
-    "window_image": "Window screenshot",
-    "observed": "Window observed",
-    "dispatched": "Input sent",
-    "outcome_unknown": "Result needs another observation",
-    "handoff_pending": "Input stopped; window handoff is incomplete",
-    "given_to_user": "Window returned to you; Agent control ended",
-    "controlled": "In the Agent workspace",
-    "not_controlled": "Not controlled",
     "set_text": "Replace text"
   },
   "tool_details": {
@@ -430,10 +389,6 @@
   },
   "use_actor_conversation": {
     "some_attachments_are_unavailable_your_draft_is_retained_attach_t": "Some attachments are unavailable. Your draft is retained. Attach the files again."
-  },
-  "account_api": {
-    "sign_in_failed": "Sign in failed.",
-    "password_must_contain_at_least_12_characters": "Password must contain at least 12 characters."
   },
   "folder_attachment": {
     "choose_a_nonempty_folder": "Choose a nonempty folder.",
@@ -589,10 +544,7 @@
     "instructions": "Instructions",
     "url": "URL",
     "refresh": "Refresh",
-    "page": "Page",
-    "page_element": "Page element",
     "value": "Value",
-    "wait_state": "Wait state",
     "terminal": "Terminal",
     "wait_time_ms": "Wait time (ms)",
     "output_character_limit": "Output character limit",
@@ -615,26 +567,17 @@
     "handled_collaboration": "Handled collaboration",
     "value0_actions": "{{value0}} actions",
     "running": "Running",
-    "command_failed": "Command failed",
     "ran": "Ran",
-    "editing": "Editing",
-    "edit_failed": "Edit failed",
     "edited": "Edited",
-    "report_progress": "Reported progress",
-    "reading": "Reading",
     "read": "Read",
-    "edited_file_details": "Edited files",
-    "command_ran": "Ran command",
     "running_2": "Running…"
   },
   "common": {
     "close": "Close",
     "language": "Language",
-    "browser_language": "Browser default",
     "chinese": "简体中文",
     "english": "English",
     "loading": "Loading",
-    "retry": "Retry",
     "cancel": "Cancel"
   },
   "errors": {
@@ -689,16 +632,13 @@
     "max": "Maximum"
   },
   "app": {
-    "save": "Save",
     "none": "None",
     "low": "Low",
     "medium": "Medium",
     "high": "High",
     "extra_high": "Extra high",
     "could_not_sign_out_try_again": "Could not sign out. Try again.",
-    "retry": "Retry",
     "connecting": "Connecting…",
-    "configuration_and_settings": "Configuration and settings",
     "account": "Account",
     "signed_in": "Signed in",
     "back_to_main_conversation": "Back to main conversation",
@@ -819,7 +759,6 @@
     "app_details": "App details",
     "loading": "Loading…",
     "enable": "Enable",
-    "more": "More options",
     "close": "Disable app",
     "tools": "Tools",
     "changed": "This app has changed. Reload and try again.",
@@ -853,7 +792,6 @@
     "codex_conversations": "Codex conversations",
     "back": "Back to import",
     "search": "Search conversations",
-    "refresh": "Refresh list",
     "archived": "Archived",
     "loading": "Loading conversations…",
     "loading_sessions": "Loading sessions…",
@@ -865,13 +803,12 @@
     "title": "GUI Operation",
     "enable": "Enable GUI operation",
     "scope": "Allow GUI apps to be operated in a separate desktop session",
-    "advanced": "Advanced",
-    "apply": "Apply"
+    "advanced": "Advanced"
   },
   "computer_use_settings": {
     "resolution": "Resolution (pixels)",
     "unavailable": "GUI desktop unavailable",
-    "display_effect": "Applying a new resolution recreates the virtual display; unsaved work there may be lost."
+    "display_effect": "Changing the resolution recreates the virtual display; unsaved work there may be lost."
   },
   "phone_use": {
     "method": "Authorization method",
@@ -881,14 +818,13 @@
     "ready": "Available",
     "unsupported": "Requires Android 15 or later",
     "unavailable": "Authorization or connection unavailable",
-    "reconnect": "Authorize / reconnect",
     "disable_effect": "Turning this off can discard unsaved content in apps being operated.",
     "authorize": "Enable GUI operation",
     "choose_method": "Choose an authorization method",
     "width": "Width (pixels)",
     "height": "Height (pixels)",
     "density": "Display density (DPI)",
-    "display_effect": "Apply changes to resize the virtual displays.",
+    "display_effect": "Valid changes resize the virtual displays automatically.",
     "display_invalid": "Width and height must be integers from 256 to 4096, with at most 8 million pixels. DPI must be an integer from 80 to 640.",
     "methods": {
       "shizuku": "Shizuku",

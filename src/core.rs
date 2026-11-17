@@ -169,23 +169,6 @@ impl TokenUsageInfo {
         self.last_token_usage = last;
     }
 
-    pub fn merged_with_process_usage(&self, process: &Self) -> Self {
-        let mut merged = self.clone();
-        merged
-            .total_token_usage
-            .add_assign(&process.total_token_usage);
-        if let Some(window) = process.model_context_window {
-            merged.model_context_window = Some(window);
-        }
-        if !process.last_token_usage.is_zero() {
-            merged.last_token_usage = process.last_token_usage.clone();
-        }
-        for day in &process.daily_token_usage {
-            merged.append_daily_usage_for_date(&day.date, &day.usage);
-        }
-        merged
-    }
-
     fn append_daily_usage(&mut self, usage: &TokenUsage) {
         let date = Local::now().date_naive().to_string();
         self.append_daily_usage_for_date(&date, usage);
@@ -405,23 +388,6 @@ pub type AgentTurnAttemptFailedObserver<'a> =
 pub struct AgentTurnRetryObserver<'a> {
     pub on_attempt_started: Option<&'a AgentTurnAttemptStartedObserver<'a>>,
     pub on_attempt_failed: Option<&'a AgentTurnAttemptFailedObserver<'a>>,
-}
-
-pub async fn complete_agent_turn_with_retry_with_observer(
-    provider: &(dyn ModelProvider + Send + Sync),
-    request: AgentTurnRequest,
-    options: ModelRequestOptions,
-    observer: AgentTurnRetryObserver<'_>,
-) -> std::result::Result<AgentTurnRetrySuccess, AgentTurnRetryFailure> {
-    complete_agent_turn_with_retry_using_policy_cancellable_with_observer(
-        provider,
-        request,
-        options,
-        AgentTurnRetryPolicy::default(),
-        || false,
-        observer,
-    )
-    .await
 }
 
 pub async fn complete_agent_turn_with_retry_using_policy_cancellable_with_observer<F>(

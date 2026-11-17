@@ -1,10 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { handle } from "../mock/routes";
 import { activateScenario, previewState, scenarios } from "../mock/scenarios";
-import { ROOT_ACTOR_ID, store } from "../mock/state";
+import { ROOT_ACTOR_ID, configHolder, store } from "../mock/state";
 
 const request=(path:string,init?:RequestInit)=>handle(new Request(`http://127.0.0.1${path}`,init));
 describe("standalone WebUI preview",()=>{
+  test("configuration previews and writes preserve private credentials and reject competing revisions",async()=>{
+    activateScenario("conversation");
+    const config = await (await request("/v1/config")).json();
+    expect(config.providers[0]).toMatchObject({api_key:null,credential_configured:true,credential_name:"mock"});
+    config.providers[0].name = "New Provider";for(const model of config.models)model.provider_name = "New Provider";
+    const update = (method:string,path:string,value:unknown)=>request(path,{method,headers:{"content-type":"application/json"},body:JSON.stringify(value)});
+    const preview = await (await update("POST","/v1/config/preview",config)).json();
+    expect(preview.provider_names).toEqual(["New-Provider"]);
+    const response = await update("PUT","/v1/config",config);expect(response.status).toBe(200);
+    const saved = await response.json();expect(saved.revision).toBe(preview.candidate_revision);expect(saved.providers[0].api_key).toBeNull();
+    expect(configHolder.current.providers[0].api_key).toBe("mock-private-credential");
+    const [a,b] = await Promise.all([update("PUT","/v1/config",{...saved,approval_model:saved.models[1].name}),update("PUT","/v1/config",{...saved,main_model:saved.models[1].name})]);
+    expect([a.status,b.status].sort()).toEqual([200,409]);
+  });
   test("account reset preview preserves model and device settings and rejects stale confirmation",async()=>{
     activateScenario("work");
     const before = await (await request("/v1/account/reset")).json();
@@ -35,11 +49,6 @@ describe("standalone WebUI preview",()=>{
         for(const message of actor.messages)expect(["user","remote_user"].includes(message.source.kind)).toBe(false);
       }
     }
-  });
-  test("completed exchanges attach their reply and activity to the request",()=>{
-    activateScenario("work");const actor=store.actors.get("research")!;
-    expect(actor.messages).toHaveLength(1);expect(actor.messages[0].reply).toContain("conversation area");
-    expect(actor.tools.every(tool=>tool.result.message_id===actor.messages[0].id)).toBe(true);
   });
   test("motion preview covers sends, thinking and reply arrival through normal message facts",async()=>{
     activateScenario("core-motion");

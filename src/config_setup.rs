@@ -1,6 +1,5 @@
 use base64::Engine;
 use sha2::Digest;
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::{
     collections::HashMap,
@@ -16,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     config::{
         Config, DaemonConfig, ModelConfig, ProviderConfig, ThinkingBudget, load_config,
-        normalize_provider_base_url, parse_env_ref, write_config,
+        normalize_provider_base_url, parse_env_ref, resolve_env_reference,
     },
     daat_locus_paths::daat_locus_paths,
     i18n::Locale,
@@ -59,8 +58,6 @@ pub enum ConfigReadinessKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigReadinessReport {
     pub kind: ConfigReadinessKind,
-    pub config_path: String,
-    pub backup_path: String,
     pub port: u16,
     pub message: String,
     pub recovery_note: Option<String>,
@@ -96,8 +93,6 @@ pub fn readiness_for_config(config: &Config) -> ConfigReadinessReport {
     };
     ConfigReadinessReport {
         kind: parts.kind,
-        config_path: String::new(),
-        backup_path: String::new(),
         port: parts.port,
         message: parts.message,
         recovery_note: None,
@@ -256,8 +251,8 @@ pub struct SetupProviderAuthStartResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetupProviderAuthCompleteRequest {
-    pub provider: SetupProviderRequest,
     pub flow_id: String,
 }
 
@@ -270,49 +265,35 @@ pub struct SetupProviderAuthResponse {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
-// Every variant is an OAuth device-authorization flow, so the shared `Device`
-// suffix is intentional.
-#[allow(clippy::enum_variant_names)]
-pub enum PendingSetupProviderAuthFlow {
-    GithubDevice {
-        flow_id: String,
+pub enum DeviceAuthMethod {
+    Github {
         device_code: String,
-        expires_at_ms: i64,
+        token_url: String,
     },
-    CodexDevice {
-        flow_id: String,
+    Codex {
         device_auth_id: String,
         user_code: String,
-        expires_at_ms: i64,
+        issuer: String,
     },
-    OpenCodeDevice {
-        flow_id: String,
+    OpenCode {
         device_code: String,
         server: String,
-        expires_at_ms: i64,
+        auth_file: PathBuf,
     },
 }
-
-impl PendingSetupProviderAuthFlow {
-    pub fn flow_id(&self) -> &str {
-        match self {
-            Self::GithubDevice { flow_id, .. }
-            | Self::CodexDevice { flow_id, .. }
-            | Self::OpenCodeDevice { flow_id, .. } => flow_id,
-        }
-    }
-
-    pub const fn expires_at_ms(&self) -> i64 {
-        match self {
-            Self::GithubDevice { expires_at_ms, .. }
-            | Self::CodexDevice { expires_at_ms, .. }
-            | Self::OpenCodeDevice { expires_at_ms, .. } => *expires_at_ms,
-        }
-    }
-
-    pub fn is_expired(&self) -> bool {
-        chrono::Utc::now().timestamp_millis() >= self.expires_at_ms()
+#[derive(Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeviceAuthOutcome {
+    Pending,
+    SlowDown,
+    Complete { result: SetupProviderAuthResponse },
+    Failed,
+    Expired,
+    Uncertain,
+}
+impl DeviceAuthOutcome {
+    pub fn pending(&self) -> bool {
+        matches!(self, Self::Pending | Self::SlowDown)
     }
 }
 
@@ -381,7 +362,7 @@ pub async fn ensure_config_readiness() -> ConfigReadinessReport {
             if let Err(err) = update_config_backup(&config_path, &backup_path).await {
                 tracing::warn!("failed to update config backup: {err}");
             }
-            report(parts, &config_path, &backup_path, None)
+            report(parts, None)
         }
         ConfigReadOutcome::Missing => {
             let note = match write_setup_safe_default_config(&config_path, default_port).await {
@@ -403,8 +384,6 @@ pub async fn ensure_config_readiness() -> ConfigReadinessReport {
                     port: default_port,
                     message: "configuration has not been initialized".to_string(),
                 },
-                &config_path,
-                &backup_path,
                 note,
             )
         }
@@ -428,12 +407,6 @@ pub async fn load_complete_config() -> Result<Config> {
     load_config()
         .await
         .map_err(|err| miette!("failed to load complete config: {err}"))
-}
-
-/// Prepare a complete candidate without changing the live config file.
-pub async fn prepare_setup_config(request: &SetupConfigRequest) -> Result<Config> {
-    let base_config = load_config().await.unwrap_or_else(|_| Config::default());
-    prepare_setup_config_with_base(request, base_config)
 }
 
 pub fn prepare_setup_config_with_base(
@@ -460,62 +433,19 @@ fn validate_complete_candidate(config: &Config) -> Result<()> {
     }
 }
 
-/// Persist exactly the prevalidated candidate, rather than rebuilding against a
-/// different base after another owner update wins the lifecycle lock.
-pub async fn write_prepared_setup_config(config: &Config) -> Result<ConfigReadinessReport> {
-    config
-        .validate_settings()
-        .map_err(|_| miette!("Invalid setup configuration"))?;
-    validate_complete_candidate(config)?;
-    write_config(config)
-        .await
-        .map_err(|err| miette!("failed to write setup config: {err}"))?;
-    Ok(ensure_config_readiness().await)
-}
-
-pub async fn write_setup_config(request: SetupConfigRequest) -> Result<ConfigReadinessReport> {
-    let candidate = prepare_setup_config(&request).await?;
-    write_prepared_setup_config(&candidate).await
-}
-
-pub async fn read_setup_config() -> Result<SetupConfigRequest> {
-    let config = load_config()
-        .await
-        .map_err(|err| miette!("failed to load setup config: {err}"))?;
-    Ok(setup_config_from_config(&config))
-}
-
-pub async fn preview_setup_config(request: SetupConfigRequest) -> Result<ConfigReadinessReport> {
-    let config = config_from_setup_request(&request)?;
-    let text = toml::to_string_pretty(&config)
-        .map_err(|err| miette!("encode setup config failed: {err}"))?;
-    let parts = match read_config_readiness_from_str(&text) {
-        ConfigReadOutcome::Parsed(parts) => parts,
-        ConfigReadOutcome::Missing => ReadinessParts {
-            kind: ConfigReadinessKind::Unconfigured,
-            port: config.daemon.port,
-            message: "setup preview produced no config".to_string(),
-        },
-        ConfigReadOutcome::Damaged { error, .. } => ReadinessParts {
-            kind: ConfigReadinessKind::Incomplete,
-            port: config.daemon.port,
-            message: error,
-        },
-    };
-    let paths = daat_locus_paths().await;
-    Ok(report(
-        parts,
-        &paths.config_file(CONFIG_FILE_NAME),
-        &paths.config_file(CONFIG_BACKUP_FILE_NAME),
-        None,
-    ))
-}
-
 pub async fn discover_setup_models(
     request: SetupDiscoverModelsRequest,
+    base: &Config,
 ) -> Result<SetupDiscoverModelsResponse> {
     let name = required_name(&request.provider.name, "provider.name")?;
-    let provider = provider_from_setup_provider(&request.provider)?;
+    let mut provider = provider_from_setup_provider(&request.provider)?;
+    if let ProviderConfig::OpenCodeConsoleOauth { auth_file, .. }
+    | ProviderConfig::OpenCodeGoOauth { auth_file, .. } = &mut provider
+    {
+        *auth_file = opencode_auth_file(&request.provider, base)
+            .to_string_lossy()
+            .into_owned();
+    }
     #[cfg(not(test))]
     let (_, discovery) = tokio::join!(
         crate::model_catalog::refresh_models_dev_cache_if_stale(),
@@ -542,6 +472,7 @@ pub async fn discover_setup_models(
 
 pub async fn run_setup_provider_auth(
     request: SetupProviderAuthRunRequest,
+    base: &Config,
 ) -> Result<SetupProviderAuthResponse> {
     match request.provider.kind {
         SetupProviderKind::Codex => run_codex_setup_provider_auth(&request.provider).await,
@@ -549,7 +480,11 @@ pub async fn run_setup_provider_auth(
             "GitHub Copilot device login must be started before it can be completed"
         )),
         SetupProviderKind::OpenCodeConsole | SetupProviderKind::OpenCodeGo => {
-            run_opencode_setup_provider_auth(&request.provider).await
+            run_opencode_setup_provider_auth(
+                &request.provider,
+                &opencode_auth_file(&request.provider, base),
+            )
+            .await
         }
         SetupProviderKind::Openai
         | SetupProviderKind::AnthropicCompatible
@@ -582,7 +517,8 @@ pub async fn run_setup_provider_auth(
 
 pub async fn start_setup_provider_auth(
     request: SetupProviderAuthStartRequest,
-) -> Result<(SetupProviderAuthStartResponse, PendingSetupProviderAuthFlow)> {
+    base: &Config,
+) -> Result<(SetupProviderAuthStartResponse, DeviceAuthMethod)> {
     match request.provider.kind {
         SetupProviderKind::Codex
             if !matches!(
@@ -594,7 +530,7 @@ pub async fn start_setup_provider_auth(
         }
         SetupProviderKind::GithubCopilot => start_github_device_auth().await,
         kind @ (SetupProviderKind::OpenCodeConsole | SetupProviderKind::OpenCodeGo) => {
-            start_opencode_device_auth(kind).await
+            start_opencode_device_auth(kind, opencode_auth_file(&request.provider, base)).await
         }
         _ => Err(miette!(
             "selected provider type does not support device authentication"
@@ -602,47 +538,22 @@ pub async fn start_setup_provider_auth(
     }
 }
 
-pub async fn complete_setup_provider_auth(
-    request: SetupProviderAuthCompleteRequest,
-    flow: PendingSetupProviderAuthFlow,
-) -> Result<SetupProviderAuthResponse> {
-    if request.flow_id != flow.flow_id() {
-        return Err(miette!("setup authentication flow id mismatch"));
-    }
-    if flow.is_expired() {
-        return Err(miette!("setup authentication flow expired"));
-    }
-
-    match (request.provider.kind, flow) {
-        (
-            SetupProviderKind::GithubCopilot,
-            PendingSetupProviderAuthFlow::GithubDevice { device_code, .. },
-        ) => complete_github_device_auth(device_code).await,
-        (
-            SetupProviderKind::Codex,
-            PendingSetupProviderAuthFlow::CodexDevice {
-                device_auth_id,
-                user_code,
-                ..
-            },
-        ) if !matches!(
-            request.provider.codex_auth_method,
-            Some(SetupCodexAuthMethod::ApiKey)
-        ) =>
-        {
-            complete_codex_device_auth(&request.provider, device_auth_id, user_code).await
-        }
-        (
-            SetupProviderKind::OpenCodeConsole | SetupProviderKind::OpenCodeGo,
-            PendingSetupProviderAuthFlow::OpenCodeDevice {
-                device_code,
-                server,
-                ..
-            },
-        ) => complete_opencode_device_auth(&request.provider, &server, device_code).await,
-        _ => Err(miette!(
-            "setup authentication flow does not match the selected provider"
-        )),
+pub async fn complete_setup_provider_auth(method: &DeviceAuthMethod) -> Result<DeviceAuthOutcome> {
+    match method {
+        DeviceAuthMethod::Github {
+            device_code,
+            token_url,
+        } => complete_github_device_auth(device_code, token_url).await,
+        DeviceAuthMethod::Codex {
+            device_auth_id,
+            user_code,
+            issuer,
+        } => complete_codex_device_auth(device_auth_id, user_code, issuer).await,
+        DeviceAuthMethod::OpenCode {
+            device_code,
+            server,
+            auth_file,
+        } => complete_opencode_device_auth(auth_file, server, device_code).await,
     }
 }
 
@@ -672,34 +583,33 @@ pub(crate) fn setup_config_from_config(config: &Config) -> SetupConfigRequest {
 }
 
 fn setup_provider_from_config(name: &str, provider: &ProviderConfig) -> SetupProviderRequest {
+    let base = SetupProviderRequest {
+        kind: SetupProviderKind::Openai,
+        name: name.to_string(),
+        credential_name: Some(name.to_string()),
+        api_key: None,
+        base_url: None,
+        keep_alive: None,
+        codex_auth_method: None,
+        codex_auth_file: None,
+        opencode_auth_method: None,
+        github_auth_method: None,
+    };
     match provider {
         ProviderConfig::Openai { api_key, base_url } => SetupProviderRequest {
-            kind: SetupProviderKind::Openai,
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
             api_key: Some(api_key.clone()),
             base_url: base_url.clone(),
-            keep_alive: None,
-            codex_auth_method: None,
-            codex_auth_file: None,
-            opencode_auth_method: None,
-            github_auth_method: None,
+            ..base
         },
         ProviderConfig::GithubCopilot { github_token } => SetupProviderRequest {
             kind: SetupProviderKind::GithubCopilot,
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
             api_key: Some(github_token.clone()),
-            base_url: None,
-            keep_alive: None,
-            codex_auth_method: None,
-            codex_auth_file: None,
-            opencode_auth_method: None,
-            github_auth_method: Some(if looks_like_env_reference(github_token) {
+            github_auth_method: Some(if parse_env_ref(github_token).is_some() {
                 SetupGithubAuthMethod::EnvToken
             } else {
                 SetupGithubAuthMethod::ManualToken
             }),
+            ..base
         },
         ProviderConfig::Codex {
             base_url,
@@ -707,19 +617,15 @@ fn setup_provider_from_config(name: &str, provider: &ProviderConfig) -> SetupPro
             api_key,
         } => SetupProviderRequest {
             kind: SetupProviderKind::Codex,
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
             api_key: api_key.clone(),
             base_url: base_url.clone(),
-            keep_alive: None,
             codex_auth_method: Some(if api_key.is_some() {
                 SetupCodexAuthMethod::ApiKey
             } else {
                 SetupCodexAuthMethod::ExistingAuthFile
             }),
             codex_auth_file: (!auth_file.is_empty()).then(|| auth_file.clone()),
-            opencode_auth_method: None,
-            github_auth_method: None,
+            ..base
         },
         ProviderConfig::OpenCodeConsoleOauth { base_url, .. }
         | ProviderConfig::OpenCodeGoOauth { base_url, .. } => SetupProviderRequest {
@@ -728,43 +634,24 @@ fn setup_provider_from_config(name: &str, provider: &ProviderConfig) -> SetupPro
             } else {
                 SetupProviderKind::OpenCodeConsole
             },
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
-            api_key: None,
             base_url: base_url.clone(),
-            keep_alive: None,
-            codex_auth_method: None,
-            codex_auth_file: None,
             opencode_auth_method: Some(SetupOpencodeAuthMethod::ExistingAuthFile),
-            github_auth_method: None,
+            ..base
         },
         ProviderConfig::OpenaiCompatible {
             base_url, api_key, ..
-        } => SetupProviderRequest {
-            kind: SetupProviderKind::OpenaiCompatible,
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
-            api_key: Some(api_key.clone()),
-            base_url: Some(base_url.clone()),
-            keep_alive: None,
-            codex_auth_method: None,
-            codex_auth_file: None,
-            opencode_auth_method: None,
-            github_auth_method: None,
-        },
-        ProviderConfig::AnthropicCompatible {
+        }
+        | ProviderConfig::AnthropicCompatible {
             base_url, api_key, ..
         } => SetupProviderRequest {
-            kind: SetupProviderKind::AnthropicCompatible,
-            name: name.to_string(),
-            credential_name: Some(name.to_string()),
+            kind: if matches!(provider, ProviderConfig::OpenaiCompatible { .. }) {
+                SetupProviderKind::OpenaiCompatible
+            } else {
+                SetupProviderKind::AnthropicCompatible
+            },
             api_key: Some(api_key.clone()),
             base_url: Some(base_url.clone()),
-            keep_alive: None,
-            codex_auth_method: None,
-            codex_auth_file: None,
-            opencode_auth_method: None,
-            github_auth_method: None,
+            ..base
         },
         ProviderConfig::Ollama {
             host,
@@ -782,15 +669,10 @@ fn setup_provider_from_config(name: &str, provider: &ProviderConfig) -> SetupPro
                 } else {
                     SetupProviderKind::Ollama
                 },
-                name: name.to_string(),
-                credential_name: Some(name.to_string()),
                 api_key: api_key.clone(),
                 base_url: host.clone(),
                 keep_alive: keep_alive.clone(),
-                codex_auth_method: None,
-                codex_auth_file: None,
-                opencode_auth_method: None,
-                github_auth_method: None,
+                ..base
             }
         }
     }
@@ -820,63 +702,25 @@ fn setup_model_from_config(name: &str, model: &ModelConfig) -> SetupModelRequest
     }
 }
 
-fn looks_like_env_reference(value: &str) -> bool {
-    parse_env_ref(value).is_some()
-}
-
-fn config_from_setup_request(request: &SetupConfigRequest) -> Result<Config> {
-    config_from_setup_request_with_base(request, Config::default())
-}
-
 fn config_from_setup_request_with_base(
     request: &SetupConfigRequest,
     base: Config,
 ) -> Result<Config> {
-    let SetupConfigRegistryParts {
-        providers,
-        models,
-        main_model,
-    } = config_registries_from_setup_request(request, &base)?;
-    let daemon_port = request
-        .daemon_port
-        .filter(|port| *port > 0)
-        .unwrap_or(base.daemon.port);
-    let approval_model = request
-        .approval_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(|name| required_name(name, "approval_model"))
-        .transpose()?
-        .filter(|name| models.contains_key(name) || !base.models.contains_key(name));
-
-    Ok(Config {
-        providers,
-        models,
-        locale: request.locale.unwrap_or(base.locale),
-        main_model,
-        approval_model,
-        daemon: DaemonConfig { port: daemon_port },
-    })
-}
-
-struct SetupConfigRegistryParts {
-    providers: HashMap<String, ProviderConfig>,
-    models: HashMap<String, ModelConfig>,
-    main_model: String,
-}
-
-fn config_registries_from_setup_request(
-    request: &SetupConfigRequest,
-    base: &Config,
-) -> Result<SetupConfigRegistryParts> {
     let mut providers = HashMap::new();
     for provider in &request.providers {
         let name = required_name(&provider.name, "provider.name")?;
         if providers.contains_key(&name) {
             return Err(miette!("duplicate provider name '{name}'"));
         }
-        providers.insert(name, provider_from_setup_provider(provider)?);
+        let mut configured = provider_from_setup_provider(provider)?;
+        if let ProviderConfig::OpenCodeConsoleOauth { auth_file, .. }
+        | ProviderConfig::OpenCodeGoOauth { auth_file, .. } = &mut configured
+        {
+            *auth_file = opencode_auth_file(provider, &base)
+                .to_string_lossy()
+                .into_owned();
+        }
+        providers.insert(name, configured);
     }
     let mut models = HashMap::new();
     let mut first_model = None;
@@ -918,10 +762,25 @@ fn config_registries_from_setup_request(
     } else {
         required_name(selected, "main_model")?
     };
-    Ok(SetupConfigRegistryParts {
+    let daemon_port = request
+        .daemon_port
+        .filter(|port| *port > 0)
+        .unwrap_or(base.daemon.port);
+    let approval_model = request
+        .approval_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| required_name(name, "approval_model"))
+        .transpose()?
+        .filter(|name| models.contains_key(name) || !base.models.contains_key(name));
+    Ok(Config {
         providers,
         models,
         main_model,
+        locale: request.locale.unwrap_or(base.locale),
+        approval_model,
+        daemon: DaemonConfig { port: daemon_port },
     })
 }
 
@@ -1028,7 +887,7 @@ async fn run_codex_setup_provider_auth(
         }
         SetupCodexAuthMethod::BrowserLogin => {
             let tokens = run_codex_oauth_browser_flow().await?;
-            let auth_file = write_codex_tokens_for_provider(provider, &tokens).await?;
+            let auth_file = write_codex_tokens(&tokens).await?;
             Ok(SetupProviderAuthResponse {
                 api_key: None,
                 auth_file: Some(auth_file.display().to_string()),
@@ -1060,7 +919,7 @@ async fn run_codex_setup_provider_auth(
             })
         }
         SetupCodexAuthMethod::ExistingAuthFile => {
-            let auth_file = codex_auth_file_for_provider(provider)?;
+            let auth_file = PathBuf::from(required_codex_auth_file(provider)?);
             if !auth_file.exists() {
                 return Err(miette!(
                     "Codex OAuth auth file does not exist: {}",
@@ -1079,20 +938,16 @@ async fn run_codex_setup_provider_auth(
     }
 }
 
-async fn start_github_device_auth()
--> Result<(SetupProviderAuthStartResponse, PendingSetupProviderAuthFlow)> {
-    let http = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| miette!("GitHub HTTP client failed: {err}"))?;
+async fn start_github_device_auth() -> Result<(SetupProviderAuthStartResponse, DeviceAuthMethod)> {
+    let http = auth_http_client()?;
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([("client_id", GITHUB_CLIENT_ID), ("scope", "read:user")])
+        .finish();
     let response = http
         .post(GITHUB_DEVICE_CODE_URL)
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "client_id={}&scope=read%3Auser",
-            urlenc(GITHUB_CLIENT_ID)
-        ))
+        .body(body)
         .send()
         .await
         .map_err(|err| miette!("GitHub device code request failed: {err}"))?;
@@ -1126,75 +981,65 @@ async fn start_github_device_auth()
             expires_at_ms,
             interval_secs,
         },
-        PendingSetupProviderAuthFlow::GithubDevice {
-            flow_id,
+        DeviceAuthMethod::Github {
             device_code: device.device_code,
-            expires_at_ms,
+            token_url: GITHUB_ACCESS_TOKEN_URL.into(),
         },
     ))
 }
 
-async fn complete_github_device_auth(device_code: String) -> Result<SetupProviderAuthResponse> {
-    let http = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| miette!("GitHub HTTP client failed: {err}"))?;
+async fn complete_github_device_auth(
+    device_code: &str,
+    endpoint: &str,
+) -> Result<DeviceAuthOutcome> {
+    let http = auth_http_client()?;
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("client_id", GITHUB_CLIENT_ID),
+            ("device_code", device_code),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])
+        .finish();
     let response = http
-        .post(GITHUB_ACCESS_TOKEN_URL)
+        .post(endpoint)
         .header("Accept", "application/json")
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "client_id={}&device_code={}&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code",
-            urlenc(GITHUB_CLIENT_ID),
-            urlenc(&device_code),
-        ))
+        .body(body)
         .send()
         .await
         .map_err(|err| miette!("GitHub device token request failed: {err}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(miette!(
-            "GitHub device token request returned HTTP {status}: {body}"
-        ));
-    }
-
+    let success = response.status().is_success();
     let token: GithubDeviceTokenResponse = response
         .json()
         .await
         .map_err(|err| miette!("GitHub device token response parse failed: {err}"))?;
     if let Some(access_token) = token.access_token {
-        return Ok(SetupProviderAuthResponse {
-            api_key: Some(access_token),
-            auth_file: None,
-            message: "GitHub device login completed".to_string(),
+        if !success || access_token.trim().is_empty() {
+            return Err(miette!("Invalid GitHub token response"));
+        }
+        return Ok(DeviceAuthOutcome::Complete {
+            result: SetupProviderAuthResponse {
+                api_key: Some(access_token),
+                auth_file: None,
+                message: "GitHub device login completed".to_string(),
+            },
         });
     }
 
     match token.error.as_deref() {
-        Some("authorization_pending") => Err(miette!("GitHub authorization is still pending")),
-        Some("slow_down") => Err(miette!("GitHub asked to retry more slowly")),
-        Some("expired_token") => Err(miette!("GitHub device code expired")),
-        Some(error) => Err(miette!(
-            "GitHub device login failed: {}",
-            token
-                .error_description
-                .as_deref()
-                .filter(|description| !description.trim().is_empty())
-                .unwrap_or(error)
-        )),
+        Some("authorization_pending") => Ok(DeviceAuthOutcome::Pending),
+        Some("slow_down") => Ok(DeviceAuthOutcome::SlowDown),
+        Some("expired_token") => Ok(DeviceAuthOutcome::Expired),
+        Some("access_denied") => Ok(DeviceAuthOutcome::Failed),
+        Some(_) => Err(miette!("GitHub device login outcome is unknown")),
         None => Err(miette!(
             "GitHub device token response did not include a token"
         )),
     }
 }
 
-async fn start_codex_device_auth()
--> Result<(SetupProviderAuthStartResponse, PendingSetupProviderAuthFlow)> {
-    let http = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| miette!("OpenAI Codex HTTP client failed: {err}"))?;
+async fn start_codex_device_auth() -> Result<(SetupProviderAuthStartResponse, DeviceAuthMethod)> {
+    let http = auth_http_client()?;
     let response = http
         .post(format!("{CODEX_OAUTH_ISSUER}{CODEX_DEVICE_USER_CODE_PATH}"))
         .header("Content-Type", "application/json")
@@ -1229,26 +1074,22 @@ async fn start_codex_device_auth()
             expires_at_ms,
             interval_secs,
         },
-        PendingSetupProviderAuthFlow::CodexDevice {
-            flow_id,
+        DeviceAuthMethod::Codex {
             device_auth_id: device.device_auth_id,
             user_code: device.user_code,
-            expires_at_ms,
+            issuer: CODEX_OAUTH_ISSUER.into(),
         },
     ))
 }
 
 async fn complete_codex_device_auth(
-    provider: &SetupProviderRequest,
-    device_auth_id: String,
-    user_code: String,
-) -> Result<SetupProviderAuthResponse> {
-    let http = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|err| miette!("OpenAI Codex HTTP client failed: {err}"))?;
+    device_auth_id: &str,
+    user_code: &str,
+    issuer: &str,
+) -> Result<DeviceAuthOutcome> {
+    let http = auth_http_client()?;
     let response = http
-        .post(format!("{CODEX_OAUTH_ISSUER}{CODEX_DEVICE_TOKEN_PATH}"))
+        .post(format!("{issuer}{CODEX_DEVICE_TOKEN_PATH}"))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({
             "device_auth_id": device_auth_id,
@@ -1259,7 +1100,7 @@ async fn complete_codex_device_auth(
         .map_err(|err| miette!("OpenAI Codex device token request failed: {err}"))?;
     let status = response.status();
     if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
-        return Err(miette!("OpenAI Codex authorization is still pending"));
+        return Ok(DeviceAuthOutcome::Pending);
     }
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -1274,28 +1115,46 @@ async fn complete_codex_device_auth(
         .map_err(|err| miette!("OpenAI Codex device token response parse failed: {err}"))?;
     let tokens = exchange_codex_authorization_code_with_pkce(
         &http,
+        issuer,
         &token.authorization_code,
         &token.code_verifier,
-        &format!("{CODEX_OAUTH_ISSUER}/deviceauth/callback"),
+        &format!("{issuer}/deviceauth/callback"),
     )
     .await?;
-    let auth_file = write_codex_tokens_for_provider(provider, &tokens).await?;
-    Ok(SetupProviderAuthResponse {
-        api_key: None,
-        auth_file: Some(auth_file.display().to_string()),
-        message: "OpenAI Codex device login completed".to_string(),
+    let auth_file = write_codex_tokens(&tokens).await?;
+    Ok(DeviceAuthOutcome::Complete {
+        result: SetupProviderAuthResponse {
+            api_key: None,
+            auth_file: Some(auth_file.display().to_string()),
+            message: "OpenAI Codex device login completed".to_string(),
+        },
     })
+}
+
+fn opencode_auth_file(provider: &SetupProviderRequest, base: &Config) -> PathBuf {
+    match base.providers.get(
+        provider
+            .credential_name
+            .as_deref()
+            .unwrap_or(&provider.name),
+    ) {
+        Some(
+            ProviderConfig::OpenCodeConsoleOauth { auth_file, .. }
+            | ProviderConfig::OpenCodeGoOauth { auth_file, .. },
+        ) if !auth_file.is_empty() => PathBuf::from(resolve_env_reference(auth_file)),
+        _ => crate::providers::opencode_auth_file_path(),
+    }
 }
 
 async fn run_opencode_setup_provider_auth(
     provider: &SetupProviderRequest,
+    auth_file: &Path,
 ) -> Result<SetupProviderAuthResponse> {
     match provider
         .opencode_auth_method
         .unwrap_or(SetupOpencodeAuthMethod::DeviceLogin)
     {
         SetupOpencodeAuthMethod::ExistingAuthFile => {
-            let auth_file = crate::providers::opencode_auth_file_path();
             if auth_file.exists() {
                 Ok(SetupProviderAuthResponse {
                     api_key: None,
@@ -1316,7 +1175,8 @@ async fn run_opencode_setup_provider_auth(
 
 async fn start_opencode_device_auth(
     provider_kind: SetupProviderKind,
-) -> Result<(SetupProviderAuthStartResponse, PendingSetupProviderAuthFlow)> {
+    auth_file: PathBuf,
+) -> Result<(SetupProviderAuthStartResponse, DeviceAuthMethod)> {
     let server = OPENCODE_OAUTH_DEFAULT_SERVER;
     let device = crate::providers::opencode_start_device_code(server).await?;
     let expires_at_ms = chrono::Utc::now().timestamp_millis()
@@ -1334,31 +1194,33 @@ async fn start_opencode_device_auth(
             expires_at_ms,
             interval_secs: device.interval_secs,
         },
-        PendingSetupProviderAuthFlow::OpenCodeDevice {
-            flow_id,
+        DeviceAuthMethod::OpenCode {
             device_code: device.device_code,
             server: server.to_string(),
-            expires_at_ms,
+            auth_file,
         },
     ))
 }
 
 async fn complete_opencode_device_auth(
-    _provider: &SetupProviderRequest,
+    auth_file: &Path,
     server: &str,
-    device_code: String,
-) -> Result<SetupProviderAuthResponse> {
+    device_code: &str,
+) -> Result<DeviceAuthOutcome> {
     use crate::providers::OpenCodeDevicePoll;
-    match crate::providers::opencode_poll_device_token(server, &device_code).await? {
-        OpenCodeDevicePoll::Pending => Err(miette!("OpenCode authorization is still pending")),
-        OpenCodeDevicePoll::SlowDown => Err(miette!("OpenCode authorization is still pending")),
+    match crate::providers::opencode_poll_device_token(server, device_code).await? {
+        OpenCodeDevicePoll::Pending => Ok(DeviceAuthOutcome::Pending),
+        OpenCodeDevicePoll::SlowDown => Ok(DeviceAuthOutcome::SlowDown),
+        OpenCodeDevicePoll::Expired => Ok(DeviceAuthOutcome::Expired),
+        OpenCodeDevicePoll::Denied => Ok(DeviceAuthOutcome::Failed),
         OpenCodeDevicePoll::Ready(tokens) => {
-            let auth_file = crate::providers::opencode_auth_file_path();
-            crate::providers::write_opencode_oauth_tokens(&auth_file, &tokens).await?;
-            Ok(SetupProviderAuthResponse {
-                api_key: None,
-                auth_file: Some(auth_file.display().to_string()),
-                message: "OpenCode Console device login completed".to_string(),
+            crate::providers::write_opencode_oauth_tokens(auth_file, &tokens).await?;
+            Ok(DeviceAuthOutcome::Complete {
+                result: SetupProviderAuthResponse {
+                    api_key: None,
+                    auth_file: Some(auth_file.display().to_string()),
+                    message: "OpenCode Console device login completed".to_string(),
+                },
             })
         }
     }
@@ -1375,10 +1237,7 @@ async fn import_codex_auth_for_provider(source_auth_file: PathBuf) -> Result<Pat
         })
 }
 
-async fn write_codex_tokens_for_provider(
-    _provider: &SetupProviderRequest,
-    tokens: &CodexOAuthTokens,
-) -> Result<PathBuf> {
+async fn write_codex_tokens(tokens: &CodexOAuthTokens) -> Result<PathBuf> {
     let source_bytes = serde_json::to_vec(tokens)
         .map_err(|err| miette!("serialize OpenAI Codex tokens failed: {err}"))?;
     let auth_file = crate::providers::imported_codex_oauth_auth_file(&source_bytes);
@@ -1393,32 +1252,26 @@ async fn write_codex_tokens_for_provider(
     Ok(auth_file)
 }
 
-fn codex_auth_file_for_provider(provider: &SetupProviderRequest) -> Result<PathBuf> {
-    let path = provider
-        .codex_auth_file
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| miette!("provider.codex_auth_file is required"))?;
-    Ok(PathBuf::from(path))
-}
-
 async fn exchange_codex_authorization_code_with_pkce(
     http: &reqwest::Client,
+    issuer: &str,
     authorization_code: &str,
     code_verifier: &str,
     redirect_uri: &str,
 ) -> Result<CodexOAuthTokens> {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("grant_type", "authorization_code"),
+            ("code", authorization_code),
+            ("redirect_uri", redirect_uri),
+            ("client_id", CODEX_OAUTH_CLIENT_ID),
+            ("code_verifier", code_verifier),
+        ])
+        .finish();
     let response = http
-        .post(format!("{CODEX_OAUTH_ISSUER}{CODEX_OAUTH_TOKEN_PATH}"))
+        .post(format!("{issuer}{CODEX_OAUTH_TOKEN_PATH}"))
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
-            urlenc(authorization_code),
-            urlenc(redirect_uri),
-            urlenc(CODEX_OAUTH_CLIENT_ID),
-            urlenc(code_verifier),
-        ))
+        .body(body)
         .send()
         .await
         .map_err(|err| miette!("OpenAI Codex token exchange failed: {err}"))?;
@@ -1451,19 +1304,11 @@ fn parse_codex_device_interval(value: &serde_json::Value) -> u64 {
         .unwrap_or(5)
 }
 
-fn urlenc(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char);
-            }
-            _ => {
-                let _ = write!(encoded, "%{byte:02X}");
-            }
-        }
-    }
-    encoded
+fn auth_http_client() -> Result<reqwest::Client> {
+    crate::http_client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|err| miette!("Authorization HTTP client failed: {err}"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1484,8 +1329,6 @@ struct GithubDeviceTokenResponse {
     access_token: Option<String>,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1600,9 +1443,9 @@ fn model_from_setup_model(
     })
 }
 
-fn required_name(value: &str, field: &str) -> Result<String> {
+pub(crate) fn required_name(value: &str, field: &str) -> Result<String> {
     let value = required_string(value, field)?;
-    value
+    let normalized = value
         .chars()
         .map(|ch| {
             if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.') {
@@ -1611,24 +1454,8 @@ fn required_name(value: &str, field: &str) -> Result<String> {
                 '-'
             }
         })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string()
-        .and_then_nonempty(field)
-}
-
-trait NonEmptyString {
-    fn and_then_nonempty(self, field: &str) -> Result<String>;
-}
-
-impl NonEmptyString for String {
-    fn and_then_nonempty(self, field: &str) -> Result<String> {
-        if self.trim().is_empty() {
-            Err(miette!("{field} cannot be empty"))
-        } else {
-            Ok(self)
-        }
-    }
+        .collect::<String>();
+    required_string(normalized.trim_matches('-'), field)
 }
 
 fn required_string(value: &str, field: &str) -> Result<String> {
@@ -1704,7 +1531,7 @@ async fn recover_damaged_config(
                     backup_path.display()
                 )),
             }
-            return report(parts, &config_path, &backup_path, Some(notes.join("; ")));
+            return report(parts, Some(notes.join("; ")));
         }
         ConfigReadOutcome::Missing => {
             notes.push("config backup was missing".to_string());
@@ -1743,8 +1570,6 @@ async fn recover_damaged_config(
             port: fallback_port,
             message: "configuration recovery fell back to setup-safe defaults".to_string(),
         },
-        &config_path,
-        &backup_path,
         Some(notes.join("; ")),
     )
 }
@@ -1922,13 +1747,8 @@ fn provider_error(name: &str, provider: &ProviderConfig) -> Option<String> {
         }
         ProviderConfig::OpenaiCompatible {
             base_url, api_key, ..
-        } => {
-            if base_url.trim().is_empty() {
-                return Some(format!("provider '{name}' has an empty base_url"));
-            }
-            credential_error(name, "api_key", api_key, Some("your-api-key"))
         }
-        ProviderConfig::AnthropicCompatible {
+        | ProviderConfig::AnthropicCompatible {
             base_url, api_key, ..
         } => {
             if base_url.trim().is_empty() {
@@ -1962,20 +1782,17 @@ fn credential_error(
             "provider '{provider_name}' still uses placeholder {field}"
         ));
     }
-    if let Some(env_name) = env_reference_name(trimmed)
-        && std::env::var(&env_name)
+    if let Some(env_ref) = parse_env_ref(trimmed)
+        && std::env::var(env_ref)
             .ok()
             .is_none_or(|value| value.trim().is_empty())
     {
         return Some(format!(
-            "provider '{provider_name}' references unset environment variable {env_name}"
+            "provider '{provider_name}' references unset environment variable {}",
+            env_ref
         ));
     }
     None
-}
-
-fn env_reference_name(value: &str) -> Option<String> {
-    parse_env_ref(value).map(|env_ref| env_ref.name().to_string())
 }
 
 fn model_completeness_error(config: &Config) -> Option<String> {
@@ -1983,13 +1800,8 @@ fn model_completeness_error(config: &Config) -> Option<String> {
         return Some("no models are configured".to_string());
     }
 
-    let models_by_name: HashMap<&str, &ModelConfig> = config
-        .models
-        .iter()
-        .map(|(name, model)| (name.as_str(), model))
-        .collect();
     for role in std::iter::once(&config.main_model).chain(config.approval_model.iter()) {
-        let Some(model) = models_by_name.get(role.as_str()) else {
+        let Some(model) = config.models.get(role) else {
             return Some(format!("model role '{role}' references a missing model"));
         };
         if model.model_id.trim().is_empty() {
@@ -2039,16 +1851,9 @@ async fn quarantine_file(path: &Path, label: &str) -> std::io::Result<Option<Pat
     Ok(Some(target))
 }
 
-fn report(
-    parts: ReadinessParts,
-    config_path: &Path,
-    backup_path: &Path,
-    recovery_note: Option<String>,
-) -> ConfigReadinessReport {
+fn report(parts: ReadinessParts, recovery_note: Option<String>) -> ConfigReadinessReport {
     ConfigReadinessReport {
         kind: parts.kind,
-        config_path: config_path.display().to_string(),
-        backup_path: backup_path.display().to_string(),
         port: parts.port,
         message: parts.message,
         recovery_note,
@@ -2082,10 +1887,7 @@ struct CodexOAuthCallbackQuery {
 }
 
 async fn run_codex_oauth_browser_flow() -> Result<CodexOAuthTokens> {
-    let http = crate::http_client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| miette!("OpenAI Codex HTTP client failed: {e}"))?;
+    let http = auth_http_client()?;
 
     let pkce = generate_codex_pkce();
     let state = generate_codex_oauth_state();
@@ -2142,6 +1944,7 @@ async fn run_codex_oauth_browser_flow() -> Result<CodexOAuthTokens> {
 
     exchange_codex_authorization_code_with_pkce(
         &http,
+        CODEX_OAUTH_ISSUER,
         &authorization_code,
         &pkce.code_verifier,
         &redirect_uri,
@@ -2252,11 +2055,9 @@ fn build_codex_authorize_url(redirect_uri: &str, pkce: &CodexPkceCodes, state: &
         ("state", state),
         ("originator", CODEX_OAUTH_ORIGINATOR),
     ];
-    let qs = query
-        .into_iter()
-        .map(|(key, value)| format!("{key}={}", urlenc(value)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let qs = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(query)
+        .finish();
     format!("{CODEX_OAUTH_ISSUER}/oauth/authorize?{qs}")
 }
 
@@ -2320,9 +2121,12 @@ mod tests {
             }
         ));
         assert!(
-            start_setup_provider_auth(SetupProviderAuthStartRequest {
-                provider: request.clone()
-            })
+            start_setup_provider_auth(
+                SetupProviderAuthStartRequest {
+                    provider: request.clone()
+                },
+                &Config::default()
+            )
             .await
             .is_err()
         );
@@ -2443,7 +2247,7 @@ mod tests {
         assert_eq!(request.approval_model.as_deref(), Some("review"));
         let json = serde_json::to_value(request).unwrap();
         let request: SetupConfigRequest = serde_json::from_value(json).unwrap();
-        let roundtrip = config_from_setup_request(&request).unwrap();
+        let roundtrip = config_from_setup_request_with_base(&request, Config::default()).unwrap();
         assert_eq!(roundtrip.approval_model, config.approval_model);
         assert_eq!(
             roundtrip.models["main"].capabilities,
@@ -2459,28 +2263,8 @@ mod tests {
     }
 
     #[test]
-    fn only_port_config_is_unconfigured() {
-        let outcome = read_config_readiness_from_str("[daemon]\nport = 6000\n");
-        let ConfigReadOutcome::Parsed(parts) = outcome else {
-            panic!("expected parsed readiness");
-        };
-        assert_eq!(parts.kind, ConfigReadinessKind::Unconfigured);
-        assert_eq!(parts.port, 6000);
-    }
-
-    #[test]
-    fn default_config_is_unconfigured() {
-        let text = toml::to_string_pretty(&Config::default()).unwrap();
-        let outcome = read_config_readiness_from_str(&text);
-        let ConfigReadOutcome::Parsed(parts) = outcome else {
-            panic!("expected parsed readiness");
-        };
-        assert_eq!(parts.kind, ConfigReadinessKind::Unconfigured);
-    }
-
-    #[test]
-    fn missing_model_role_is_incomplete() {
-        let text = r#"
+    fn readiness_distinguishes_empty_incomplete_and_usable_configuration() {
+        let provider = r#"
 [providers.openai]
 type = "openai"
 api_key = "sk-test"
@@ -2489,36 +2273,35 @@ api_key = "sk-test"
 provider = "openai"
 model_id = "gpt-4.1"
 "#;
-        let outcome = read_config_readiness_from_str(text);
-        let ConfigReadOutcome::Parsed(parts) = outcome else {
-            panic!("expected parsed readiness");
-        };
-        assert_eq!(parts.kind, ConfigReadinessKind::Incomplete);
-        assert!(parts.message.contains("main_model"));
-    }
-
-    #[test]
-    fn configured_openai_config_is_complete() {
-        let text = r#"
-main_model = "main"
-
-[providers.openai]
-type = "openai"
-api_key = "sk-test"
-
-[models.main]
-provider = "openai"
-model_id = "gpt-4.1"
-
-[models.fast]
-provider = "openai"
-model_id = "gpt-4.1-mini"
-"#;
-        let outcome = read_config_readiness_from_str(text);
-        let ConfigReadOutcome::Parsed(parts) = outcome else {
-            panic!("expected parsed readiness");
-        };
-        assert_eq!(parts.kind, ConfigReadinessKind::Complete);
+        for (text, expected, port) in [
+            (
+                "[daemon]\nport = 6000\n".into(),
+                ConfigReadinessKind::Unconfigured,
+                Some(6000),
+            ),
+            (
+                toml::to_string_pretty(&Config::default()).unwrap(),
+                ConfigReadinessKind::Unconfigured,
+                None,
+            ),
+            (provider.into(), ConfigReadinessKind::Incomplete, None),
+            (
+                format!("main_model = \"main\"\n{provider}"),
+                ConfigReadinessKind::Complete,
+                None,
+            ),
+        ] {
+            let ConfigReadOutcome::Parsed(parts) = read_config_readiness_from_str(&text) else {
+                panic!("expected parsed readiness");
+            };
+            assert_eq!(parts.kind, expected);
+            if let Some(port) = port {
+                assert_eq!(parts.port, port);
+            }
+            if expected == ConfigReadinessKind::Incomplete {
+                assert!(parts.message.contains("main_model"));
+            }
+        }
     }
 
     #[test]
@@ -2561,16 +2344,7 @@ model_id = "gpt-4.1-mini"
 
         let model = setup_discovered_model(&provider, discovered);
 
-        assert!(!model.thinking_budgets.is_empty());
-        assert!(
-            model
-                .thinking_budgets
-                .iter()
-                .all(|value| !value.trim().is_empty())
-        );
-        assert!(model.thinking_budgets.iter().any(|value| value == "high"));
-        let unique: std::collections::HashSet<_> = model.thinking_budgets.iter().collect();
-        assert_eq!(unique.len(), model.thinking_budgets.len());
+        assert_eq!(model.thinking_budgets, ["low", "medium", "high", "xhigh"]);
     }
 
     #[test]
@@ -2601,7 +2375,9 @@ model_id = "gpt-4.1-mini"
             }))
             .unwrap(),
         };
-        let result = discover_setup_models(request).await.unwrap();
+        let result = discover_setup_models(request, &Config::default())
+            .await
+            .unwrap();
         assert_eq!(result.source, "catalog");
         assert!(
             result
@@ -2629,46 +2405,24 @@ model_id = "gpt-4.1-mini"
 
     #[test]
     fn env_ref_parser_accepts_brace_dollar_and_env_prefix() {
-        use crate::config::EnvRef;
-
-        assert_eq!(
-            parse_env_ref("${FOO}"),
-            Some(EnvRef::Brace("FOO".to_string()))
-        );
-        assert_eq!(env_reference_name("${FOO}").as_deref(), Some("FOO"));
-        assert!(looks_like_env_reference("${FOO}"));
-
-        assert_eq!(
-            parse_env_ref("$FOO"),
-            Some(EnvRef::Dollar("FOO".to_string()))
-        );
-        assert_eq!(env_reference_name("$FOO").as_deref(), Some("FOO"));
-        assert!(looks_like_env_reference("$FOO"));
-
-        assert_eq!(
-            parse_env_ref("env:FOO"),
-            Some(EnvRef::EnvPrefix("FOO".to_string()))
-        );
-        assert_eq!(env_reference_name("env:FOO").as_deref(), Some("FOO"));
-        assert!(looks_like_env_reference("env:FOO"));
-
-        assert_eq!(parse_env_ref("${}"), None);
-        assert_eq!(env_reference_name("${}"), None);
-        assert!(!looks_like_env_reference("${}"));
-
-        assert_eq!(parse_env_ref("$1"), None);
-        assert_eq!(env_reference_name("$1"), None);
-        assert!(!looks_like_env_reference("$1"));
-
-        assert_eq!(parse_env_ref("${1}"), None);
-        assert_eq!(parse_env_ref("env:"), None);
-        assert_eq!(parse_env_ref("env:1"), None);
-        assert_eq!(parse_env_ref("${ FOO }"), None);
-        assert_eq!(parse_env_ref("$ FOO"), None);
-        assert_eq!(parse_env_ref("${FOO"), None);
-        assert_eq!(parse_env_ref("$"), None);
-        assert!(!looks_like_env_reference("$not a name"));
-        assert!(!looks_like_env_reference("~"));
+        for input in ["${FOO}", "$FOO", "env:FOO"] {
+            assert_eq!(parse_env_ref(input), Some("FOO"));
+        }
+        for input in [
+            "${}",
+            "$1",
+            "${1}",
+            "env:",
+            "env:1",
+            "${ FOO }",
+            "$ FOO",
+            "${FOO",
+            "$",
+            "$not a name",
+            "~",
+        ] {
+            assert_eq!(parse_env_ref(input), None, "{input}");
+        }
     }
 
     #[test]

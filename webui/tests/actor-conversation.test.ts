@@ -78,20 +78,17 @@ describe("conversation semantic reducer", () => {
   });
   test("late summary pages from a previous Actor cannot enter the selected conversation", () => {
     const state = initialConversation("selected");
-    const next = conversationReducer(state, { type: "tools", actorId: "previous", messageId: "m", nextCursor: 1, tools: [{ seq: 1, id: "detail", message_id: "m", call_id: "call", name: "files__read_file", summary: "Private", error: null }] });
+    const next = conversationReducer(state, { type: "tools", actorId: "previous", tools: [{ seq: 1, id: "detail", message_id: "m", call_id: "call", name: "files__read_file", summary: "Private", error: null }] });
     expect(next).toBe(state);
     expect(next.tools).toEqual([]);
-    expect(next.toolNext).toEqual({});
   });
-  test("tool history pages deduplicate references and retain each message's continuation", () => {
+  test("tool history pages merge and deduplicate references", () => {
     let state = initialConversation("root");
     const tool = (seq: number) => ({ seq, id: `result-${seq}`, message_id: "m", call_id: `call-${seq}`, name: "files__read_file", summary: "Read", error: null });
-    state = conversationReducer(state, { type: "tools", actorId: "root", messageId: "m", nextCursor: 30, tools: [tool(30), tool(31)] });
-    expect(state.toolNext.m).toBe(30);
-    state = conversationReducer(state, { type: "tools", actorId: "root", messageId: "m", nextCursor: null, tools: [tool(29), tool(30)] });
+    state = conversationReducer(state, { type: "tools", actorId: "root", tools: [tool(30), tool(31)] });
+    state = conversationReducer(state, { type: "tools", actorId: "root", tools: [tool(29), tool(30)] });
     expect(state.tools.map(item => item.seq)).toEqual([29, 30, 31]);
     expect(state.tools.every(item => item.status === "completed")).toBe(true);
-    expect(state.toolNext.m).toBeNull();
   });
 });
 

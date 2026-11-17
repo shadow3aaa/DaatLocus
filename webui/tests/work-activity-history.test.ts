@@ -67,7 +67,7 @@ test("permission references and grants survive live events being replaced by his
     const event = record(2,{type:"tool_finished",message_id:summary.message_id,call_id:summary.call_id,name:summary.name,result_id:summary.id,summary:summary.summary,error:null,outcome});
     let state = conversationReducer(initialConversation("worker"),{type:"event",record:event});
     const live = activityTools(state.events,message,state.tools)[0];
-    state = conversationReducer(state,{type:"tools",actorId:"worker",messageId:"request",nextCursor:null,tools:[summary]});
+    state = conversationReducer(state,{type:"tools",actorId:"worker",tools:[summary]});
     const restored = activityTools([],message,state.tools)[0];
     for (const tool of [live,restored]) {
       expect(tool.error).toBeNull();

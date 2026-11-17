@@ -79,13 +79,10 @@ impl MobileService {
                 return Err(miette::miette!("Account storage namespace mismatch"));
             }
             if let Some(definitions) = stage.host.configurations.current()? {
-                system
-                    .update_config(
-                        crate::accounts::configuration::ConfigurationStore::candidate(
-                            &stage.host,
-                            &definitions,
-                        )?,
-                    )
+                stage
+                    .host
+                    .configurations
+                    .restore(&stage.host, &definitions)
                     .await?;
             }
             system.activate_account_workers().await?;

@@ -1,21 +1,19 @@
 import { t } from "@/lib/i18n";
-import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowLeftIcon, BarChart3Icon, DownloadIcon, GlobeIcon, LayersIcon, MonitorIcon, SearchIcon, SettingsIcon, SlidersHorizontalIcon, SunIcon, UserRoundIcon } from "lucide-react";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { ContextSettings } from "@/components/settings/context-settings";
+import { InstructionDrafts } from "@/lib/instruction-drafts";
+import { macDisplaySettings, phoneDisplaySettings } from "@/lib/native-display-settings";
 import { AppearanceSettings } from "@/components/settings/appearance-settings";
 import { UsageSettings } from "@/components/settings/usage-settings";
 import { ImportSettings } from "@/components/settings/import-settings";
 import { getImportCapabilities } from "@/lib/conversation-import";
 import { SettingsGroup } from "@/components/settings/structure";
 import { AccountEditor } from "@/components/settings/account-editor";
-import {
-  getConfig, saveConfig,
-  type SetupConfigRequest,
-} from "@/lib/actor-api";
+import { ConfigDrafts } from "@/lib/config-drafts";
 import type { Preferences } from "@/lib/preferences";
 import { ProvidersSettings } from "@/components/settings/providers-settings";
 import { errorText, Picker, StatusNote } from "@/components/settings/controls";
@@ -45,19 +43,19 @@ export const SettingsPage = forwardRef<SettingsPageHandle, {
   initialTab?: SettingsTab; canManage?: boolean; onTabChange(tab: SettingsTab): void;
 }>(function SettingsPage({open, onOpenChange, onActorChanged, onViewSession, preferences, onPreferencesChanged, initialTab = "general", canManage = true, onTabChange}, ref) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
-  const [config, setConfig] = useState<SetupConfigRequest | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [pending, setPending] = useState<"mode" | "config" | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [retry, setRetry] = useState(0);
-  const [dirty, setDirty] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
+  const onChanged = useRef(onActorChanged);onChanged.current = onActorChanged;
+  const [configDrafts] = useState(()=>new ConfigDrafts(()=>onChanged.current()));
+  const {config,pending,error,remote,selection} = useSyncExternalStore(configDrafts.subscribe,configDrafts.getSnapshot);
+  useEffect(()=>{if(canManage)configDrafts.start();else configDrafts.dispose();return()=>configDrafts.dispose();},[configDrafts,canManage]);
   const [mobileDetail, setMobileDetail] = useState(false);
   const [accountVisited, setAccountVisited] = useState(initialTab === "account");
   const [guiVisited, setGuiVisited] = useState(initialTab === "gui");
   const [websearchVisited, setWebsearchVisited] = useState(initialTab === "websearch");
   const [searchPreferences] = useState(() => new WebSearchPreferences());
+  const [instructionDrafts] = useState(() => new InstructionDrafts());
+  const [macDisplay] = useState(macDisplaySettings),[phoneDisplay] = useState(phoneDisplaySettings);
+  useEffect(()=>{if(!canManage){macDisplay.dispose();phoneDisplay.dispose();}return()=>{macDisplay.dispose();phoneDisplay.dispose();};},[macDisplay,phoneDisplay,canManage]);
+  useEffect(() => {if(canManage)instructionDrafts.start();else instructionDrafts.dispose();return () => instructionDrafts.dispose();}, [instructionDrafts,canManage]);
   const [query, setQuery] = useState("");
   const [importsSupported, setImportsSupported] = useState(false);
   useEffect(() => {
@@ -72,48 +70,21 @@ export const SettingsPage = forwardRef<SettingsPageHandle, {
   }, [open, canManage]);
   const scroll = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = 0; }, [tab]);
-  const savedConfig = useRef("");
 
   useEffect(() => {
     if (!open) return;
-    setError(null); setNotice(null);setConfig(null);setDirty(false);setLoading(false);setConfirmClose(false);setQuery("");setMobileDetail(initialTab !== "general");setAccountVisited(initialTab === "account");
+    setQuery("");setMobileDetail(initialTab !== "general");setAccountVisited(initialTab === "account");
   }, [open]);
   useEffect(() => { setTab(canManage ? initialTab : "personal"); if (initialTab === "account") setAccountVisited(true); if (initialTab === "websearch") setWebsearchVisited(true); }, [initialTab, canManage]);
   useEffect(() => {
     if (!open || !canManage || tab !== "models" || config !== null) return;
     const controller = new AbortController();
-    setLoading(true);
-    void getConfig({ signal: controller.signal }).then(value => {
-      if (controller.signal.aborted) return;
-      setConfig(value); savedConfig.current = JSON.stringify(value); setLoading(false);
-    }).catch(cause => {
-      if (controller.signal.aborted) return;
-      setError(errorText(cause)); setLoading(false);
-    });
+    void configDrafts.load(controller.signal).catch(()=>{});
     return () => controller.abort();
-  }, [open, canManage, tab, config===null, retry]);
+  }, [open, canManage, tab, config===null]);
 
 
-  async function submitConfig(): Promise<boolean> {
-    if (!config) return false;
-    setPending("config"); setError(null); setNotice(null);
-    try {
-      await saveConfig(config);
-      const saved = await getConfig();
-      setConfig(saved); savedConfig.current = JSON.stringify(saved);
-      setDirty(false);
-      setNotice(t("settings_dialog.saved")); onActorChanged();
-      return true;
-    } catch (cause) { setError(errorText(cause)); return false; }
-    finally { setPending(null); }
-  }
-  const locked = Boolean(pending);
-  function requestClose(next: boolean) {
-    if (locked) return;
-    if (!next && dirty) { setConfirmClose(true); return; }
-    onOpenChange(next);
-  }
-  useImperativeHandle(ref, () => ({close: () => requestClose(false)}));
+  useImperativeHandle(ref, () => ({close: () => onOpenChange(false)}));
   const categories = [
     {id: "general" as const, label: t("settings_page.general"), icon: SettingsIcon, keywords: t("common.language")},
     {id: "personal" as const, label: t("settings_dialog.appearance"), icon: SunIcon, keywords: [t("settings_dialog.theme"), t("settings_dialog.light"), t("settings_dialog.dark"), t("settings_dialog.system"), t("appearance.code_theme"), t("appearance.accent"), t("appearance.interface_size"), t("appearance.content_size"), t("appearance.full_width")].join(" ")},
@@ -129,40 +100,37 @@ export const SettingsPage = forwardRef<SettingsPageHandle, {
     ] : []),
   ];
   const filtered = categories.filter(category => `${category.label} ${category.keywords}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
-  function selectTab(next: SettingsTab) {setTab(next);setNotice(null);setError(null);setLoading(false);setMobileDetail(true);if(next === "account")setAccountVisited(true);if(next === "gui")setGuiVisited(true);if(next === "websearch")setWebsearchVisited(true);onTabChange(next);}
+  function selectTab(next: SettingsTab) {setTab(next);setMobileDetail(true);if(next === "account")setAccountVisited(true);if(next === "gui")setGuiVisited(true);if(next === "websearch")setWebsearchVisited(true);onTabChange(next);}
   if (!open) return null;
 
   return <section className="dl-settings-page" data-mobile-detail={mobileDetail} data-category={tab} aria-label={t("app.settings")}>
     <aside className="dl-settings-sidebar">
-      <header data-window-drag-region><Button variant="ghost" size="icon-sm" className="dl-settings-mobile-back" aria-label={t("settings_page.back_to_chat")} onClick={() => requestClose(false)}><ArrowLeftIcon /></Button><h1>{t("app.settings")}</h1></header>
+      <header data-window-drag-region><Button variant="ghost" size="icon-sm" className="dl-settings-mobile-back" aria-label={t("settings_page.back_to_chat")} onClick={() => onOpenChange(false)}><ArrowLeftIcon /></Button><h1>{t("app.settings")}</h1></header>
       <InputGroup className="dl-settings-search"><InputGroupAddon><SearchIcon /></InputGroupAddon><InputGroupInput type="search" aria-label={t("settings_page.search_settings")} placeholder={t("settings_page.search_placeholder")} value={query} onChange={event => setQuery(event.target.value)} /></InputGroup>
-      <nav aria-label={t("settings_dialog.settings_categories")}><p>{t("settings_page.personal")}</p>{filtered.map(category => <Button key={category.id} variant="ghost" disabled={locked} className="dl-settings-category" aria-current={tab === category.id ? "page" : undefined} onClick={() => selectTab(category.id)}><category.icon data-icon="inline-start" />{category.label}</Button>)}{!filtered.length && <p role="status">{t("search_dialog.no_results")}</p>}</nav>
+      <nav aria-label={t("settings_dialog.settings_categories")}><p>{t("settings_page.personal")}</p>{filtered.map(category => <Button key={category.id} variant="ghost" className="dl-settings-category" aria-current={tab === category.id ? "page" : undefined} onClick={() => selectTab(category.id)}><category.icon data-icon="inline-start" />{category.label}</Button>)}{!filtered.length && <p role="status">{t("search_dialog.no_results")}</p>}</nav>
     </aside>
     <div ref={scroll} className="dl-settings-scroll">
       <div className="dl-settings-content">
         <header className="dl-settings-page-heading" data-window-drag-region><Button variant="ghost" size="icon-sm" className="dl-settings-mobile-back" aria-label={t("settings_page.back_to_settings")} onClick={() => setMobileDetail(false)}><ArrowLeftIcon /></Button><h1>{categories.find(category => category.id === tab)?.label}</h1></header>
-        <StatusNote text={error} error /><StatusNote text={notice} />
-        {error && !loading && (tab === "models" && !config) && <Button variant="outline" onClick={() => { setError(null); setRetry(value => value + 1); }}>{t("app.retry")}</Button>}
         <div hidden={tab !== "general"}><SettingsGroup>
           <Picker id="dl-client-language" label={t("common.language")} description={t("settings_page.interface_language")} value={preferences.language} options={[{value: "system", label: t("settings_page.detect_language")}, {value: "zh-CN", label: t("common.chinese")}, {value: "en-US", label: t("common.english")}]} onChange={value=>onPreferencesChanged({...preferences,language:value as Preferences["language"]})} />
         </SettingsGroup><details className="mt-6 text-xs text-muted-foreground"><summary>{t("settings_page.third_party_notices")}</summary><p className="mt-2"><a href="https://github.com/winfsp/winfsp" target="_blank" rel="noreferrer">{t("settings_page.winfsp_notice")}</a></p></details></div>
         <div hidden={tab !== "personal"}><AppearanceSettings preferences={preferences} onChange={onPreferencesChanged} /></div>
-        {canManage && tab === "context" && <ContextSettings />}
+        {canManage && tab === "context" && <ContextSettings drafts={instructionDrafts} />}
         {canManage && <div hidden={tab !== "websearch"}>{websearchVisited && <WebSearchSettings preferences={searchPreferences} />}</div>}
         {canManage && browserSupported() && tab==="browser" && <BrowserSettings/>}
         {canManage && importsSupported && <div hidden={tab !== "import"}><ImportSettings onViewSession={onViewSession} /></div>}
         {canManage&&<div hidden={tab !== "account"}>{accountVisited && <AccountEditor onChanged={()=>onActorChanged()}/>}</div>}
-        {canManage && (isAndroid() || isMacDesktop()) && <div hidden={tab !== "gui"}>{(guiVisited || initialTab === "gui") && (isAndroid() ? <PhoneUseSettings /> : <MacComputerUseSettings />)}</div>}
+        {canManage && (isAndroid() || isMacDesktop()) && <div hidden={tab !== "gui"}>{(guiVisited || initialTab === "gui") && (isAndroid() ? <PhoneUseSettings settings={phoneDisplay} active={tab === "gui"} /> : <MacComputerUseSettings settings={macDisplay} active={tab === "gui"} />)}</div>}
 
         {canManage && <div hidden={tab !== "usage"}>{tab === "usage" && <UsageSettings />}</div>}
         {canManage ? <div hidden={tab !== "models"}>
-          {loading && !config ? <div className="dl-settings-loading" role="status"><Spinner />{t("settings_dialog.loading_configuration")}</div> : config ? <ProvidersSettings config={config} onChange={value => {setConfig(value);setDirty(JSON.stringify(value) !== savedConfig.current);setNotice(null);}} onSave={submitConfig} pending={locked} dirty={dirty} /> : null}
+          <StatusNote text={error ? errorText(error) : null} error />
+          {pending && <Spinner />}
+          {remote && <div role="status"><p>{t("providers_settings.conflict")}</p><Button variant="outline" onClick={()=>configDrafts.resolve(true)}>{t("context_composition.use_remote")}</Button><Button onClick={()=>configDrafts.resolve(false)}>{t("context_composition.keep_local")}</Button></div>}
+          {!config ? <div className="dl-settings-loading" role="status"><Spinner />{t("settings_dialog.loading_configuration")}</div> : <ProvidersSettings key={selection} config={config} onChange={configDrafts.change} onProviderChange={configDrafts.provider} />}
         </div> : null}
       </div>
     </div>
-    <Dialog open={confirmClose} onOpenChange={setConfirmClose}><DialogContent aria-describedby={undefined}>
-      <DialogHeader><DialogTitle>{t("settings_dialog.discard_changes")}</DialogTitle></DialogHeader>
-      <div className="dl-settings-actions"><Button variant="outline" onClick={() => setConfirmClose(false)}>{t("settings_dialog.keep_editing")}</Button><Button variant="destructive" onClick={() => { setConfirmClose(false); setDirty(false); onOpenChange(false); }}>{t("settings_dialog.discard")}</Button></div>
-    </DialogContent></Dialog>
   </section>;
 });

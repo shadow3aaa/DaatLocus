@@ -95,7 +95,7 @@ describe("fixed presentation and chronological source", () => {
 
   test("search filters individual conversation sides and work presentation hides intermediate disclosures", () => {
     const record = {...message, content:"UNMATCHED_USER_INPUT", reply:"MATCHED_FINAL_REPLY",status:"completed" as const};
-    const chat = {messages:[],tools:[],approvals:[],events:[],toolNext:{}} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
+    const chat = {messages:[],tools:[],approvals:[],events:[]} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
     for (const element of [<PrimaryTurn message={record} chat={chat} access={{kind:"owner",manage:true}} onActor={()=>{}} searchQuery="matched_final" />, <WorkTranscript messages={[record]} chat={chat} access={{kind:"owner",manage:true}} onActor={()=>{}} searchQuery="matched_final" />]) {
       const html = renderToStaticMarkup(element);
       expect(html).toContain("MATCHED_FINAL_REPLY");
@@ -114,7 +114,7 @@ describe("fixed presentation and chronological source", () => {
     expect(delivered).toContain("明确给用户的结果");
   });
   test("both conversation views render a correlated delivery result", () => {
-    const chat = {messages:[],tools:[],approvals:[],events:[],toolNext:{}} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
+    const chat = {messages:[],tools:[],approvals:[],events:[]} as unknown as Parameters<typeof PrimaryTurn>[0]["chat"];
     const delivery:MessageRecord = {...message,id:"delivery",source:{kind:"actor",actor_id:"core"},kind:"delivery",in_reply_to:"m",content:"",status:"completed",reply:"任务已交给项目 Actor"};
     const primary=renderToStaticMarkup(<PrimaryTurn message={delivery} chat={chat} access={{kind:"owner",manage:true}} onActor={()=>{}}/>);
     expect(primary).toContain(delivery.reply!);

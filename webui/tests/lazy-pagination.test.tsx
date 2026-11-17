@@ -12,12 +12,11 @@ test("paged collections expose scroll boundaries without manual pagination contr
   const views = [
     <BrowserDownloads library={{history:[],downloads:[],next_offset:24}} onMore={async()=>{}} onAction={()=>{}} />,
     <DeviceList local={null} devices={[]} loading={false} error={null} cursor="next-device" onMore={async()=>{}} />,
-    <ModelDiscovery state={{models:Array.from({length:48},(_,index)=>({id:`model-${index}`,thinking_budgets:[]})),loading:false,error:null,retry:()=>{}}} onSelect={()=>{}} onCustom={()=>{}} />,
+    <ModelDiscovery state={{models:Array.from({length:48},(_,index)=>({id:`model-${index}`,thinking_budgets:[]})),loading:false,error:null}} onSelect={()=>{}} onCustom={()=>{}} />,
   ];
   for (const view of views) {
     const html=renderToStaticMarkup(view);
     expect(html).toContain("data-lazy-page");
-    expect(html).not.toMatch(/Load more|Show more|More devices/);
   }
   expect(renderToStaticMarkup(<BrowserDownloads library={{history:[],downloads:[],next_offset:null}} onMore={async()=>{}} onAction={()=>{}} />)).not.toContain("data-lazy-page");
 });

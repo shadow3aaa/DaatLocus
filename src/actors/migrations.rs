@@ -10,6 +10,14 @@ pub(super) fn session_ownership(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         '$.title',NULL) WHERE json_type(record,'$.session_id') IS NULL",
         [],
     )?;
+    tx.execute(
+        "UPDATE events SET record=json_set(record,
+         '$.actor.session_id','core',
+         '$.actor.role',CASE WHEN json_extract(record,'$.actor.id')='core' THEN 'session' ELSE 'worker' END)
+         WHERE json_extract(record,'$.type')='actor_changed'
+           AND json_type(record,'$.actor.session_id') IS NULL",
+        [],
+    )?;
     tx.execute_batch("CREATE INDEX IF NOT EXISTS actors_session ON actors(json_extract(record,'$.session_id'),id);
         CREATE TABLE IF NOT EXISTS session_creation_keys(key TEXT PRIMARY KEY, actor_id TEXT NOT NULL REFERENCES actors(id) ON DELETE CASCADE, request TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS actor_cleanup_pending(actor TEXT PRIMARY KEY);")?;
@@ -68,6 +76,49 @@ pub(super) fn retire_guest_execution(tx: &Transaction<'_>, now: i64) -> rusqlite
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn session_upgrade_keeps_historical_catalog_events_readable() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE actors(id TEXT PRIMARY KEY,record TEXT); CREATE TABLE events(seq INTEGER PRIMARY KEY,record TEXT);").unwrap();
+        for (seq, id) in [(1, "core"), (2, "worker")] {
+            let event = json!({"type":"actor_changed","actor":{
+                "id":id,"parent_id":null,"conversation_url":format!("/actors/{id}"),
+                "name":"original name","status":"archived","apps":[],"created_at_ms":10,"updated_at_ms":20
+            }});
+            db.execute(
+                "INSERT INTO events VALUES(?1,?2)",
+                params![seq, event.to_string()],
+            )
+            .unwrap();
+        }
+        let tx = db.transaction().unwrap();
+        session_ownership(&tx).unwrap();
+        session_ownership(&tx).unwrap();
+        tx.commit().unwrap();
+        let records = db
+            .prepare("SELECT record FROM events ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for (record, role) in records.iter().zip([
+            crate::actors::ActorRole::Session,
+            crate::actors::ActorRole::Worker,
+        ]) {
+            let crate::actors::ActorEvent::ActorChanged { actor } =
+                serde_json::from_str(record).unwrap()
+            else {
+                panic!("actor event")
+            };
+            assert_eq!(actor.session_id, "core");
+            assert_eq!(actor.role, role);
+            assert_eq!(actor.name, "original name");
+            assert_eq!(actor.status, crate::actors::ActorStatus::Archived);
+            assert_eq!((actor.created_at_ms, actor.updated_at_ms), (10, 20));
+        }
+    }
 
     #[test]
     fn retired_guest_requests_and_reviews_cannot_execute_as_owner_after_upgrade() {

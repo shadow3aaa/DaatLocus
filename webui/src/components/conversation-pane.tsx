@@ -1,7 +1,7 @@
 import { motionScrollBehavior } from "@/lib/appearance";
 import { t } from "@/lib/i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDownIcon, RefreshCwIcon } from "lucide-react";
+import { ArrowDownIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
@@ -237,7 +237,7 @@ export function ConversationPane({ actorId, access, onActor, onAccessRevoked, mo
           {chat.loading && <div className="dl-loading-messages"><Skeleton className="h-24 w-4/5 rounded-3xl" /><Skeleton className="ml-auto h-14 w-3/5 rounded-3xl" /><Skeleton className="h-32 w-4/5 rounded-3xl" /></div>}
           {!filtering && chat.hasMore && chat.nextCursor !== null && <LazyPage key={actorId} cursor={chat.nextCursor} onLoad={earlier} scrollRoot={scroll} errorMessage={t("conversation_pane.could_not_load_earlier_messages")} />}
           {filtering && search.ready && !search.failed && search.next !== null && <LazyPage key={searchQuery.trim()} cursor={search.next} onLoad={moreMatches} errorMessage={t("search_dialog.could_not_load_earlier_results")} />}
-          {filtering && search.ready && search.failed && <div className="dl-client-error" role="alert"><span>{t("search_dialog.search_failed_try_again")}</span><Button variant="ghost" size="sm" onClick={search.retry}>{t("app.retry")}</Button></div>}
+          {filtering && search.ready && search.failed && <div className="dl-client-error" role="alert">{t("search_dialog.search_failed_try_again")}</div>}
           {filtering && search.ready && !search.failed && !visibleMessages.length && <Empty className="dl-filter-empty"><EmptyHeader><EmptyTitle>{t("search_dialog.no_results")}</EmptyTitle></EmptyHeader></Empty>}
           {primaryView ? <PrimaryTranscript sendOrigin={sendOrigin} messages={visibleMessages} working={Boolean(active)} chat={presentationChat} searchQuery={searchOpen ? searchQuery : undefined} access={access} onActor={openActor} receiptMessageId={receiptMessageId} /> : <WorkTranscript messages={visibleMessages} chat={presentationChat} searchQuery={searchOpen ? searchQuery : undefined} access={access} onActor={openActor} />}
           <div className="dl-conversation-bottom" />
@@ -248,7 +248,7 @@ export function ConversationPane({ actorId, access, onActor, onAccessRevoked, mo
         <ConversationConnection message={waitingMessage} />
         {!ready && chat.messages.length > 0 && onConfigureModels && <div className="dl-model-required"><span>{t("conversation_pane.model_required")}</span><Button variant="outline" size="sm" onClick={onConfigureModels}>{t("app.settings")}</Button></div>}
         {!atBottom && <Button className="dl-jump-bottom" variant="outline" size="icon" aria-label={t("conversation_pane.jump_to_latest")} onClick={bottom}><ArrowDownIcon /></Button>}
-        {errors && <div className="dl-client-error" role="alert"><span>{errors}</span><Button size="sm" variant="ghost" onClick={() => { setLocalError(""); void chat.refresh(); }}><RefreshCwIcon data-icon="inline-start" />{t("app.retry")}</Button></div>}
+        {errors && <div className="dl-client-error" role="alert">{errors}</div>}
         {primaryView && !searchOpen && <ActiveWork actors={activeActors} onActor={openActor} />}
         {primaryView && <Composer key={`${actorId}:${accessKey(access)}`} value={chat.draft} onValueChange={chat.setDraft} skills={chat.skills} onSkillsChange={chat.setSkills} onSubmit={submit} attachments={chat.attachments} onFiles={selected => { void files(selected); }} onRemoveAttachment={chat.removeAttachment} uploading={chat.uploading || preparingFiles} busy={chat.sending || changing} disabled={!canConverse || !actor || !ready || chat.deleted || chat.loading} canManage={canManage} models={models} modelName={actor?.config?.model || ""} onModelChange={model => { void configure({ model: model || null }); }} placeholder={archived ? t("conversation_pane.session_archived") : !ready ? t("conversation_pane.add_a_model_to_send_messages") : t("composer.message")} compact={compact} />}
       </div>

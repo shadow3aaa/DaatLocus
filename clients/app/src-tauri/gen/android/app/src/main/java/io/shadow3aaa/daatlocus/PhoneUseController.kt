@@ -76,7 +76,6 @@ object PhoneUseController {
     @JvmStatic fun status(): String {
         if (state == "ready" && !transportAlive()) {
             disconnected()
-            resume()
         }
         return JSONObject().put("enabled", enabled).put("method", method)
             .put("state", state).put("uid", if (uid < 0) JSONObject.NULL else uid).put("display", display.json()).toString()

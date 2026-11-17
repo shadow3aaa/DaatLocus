@@ -13,7 +13,8 @@ afterEach(() => { globalThis.fetch = originalFetch; });
 test("renaming a provider carries its credential reference without exposing a stored key", async () => {
   let sent: Record<string, unknown> = {};
   globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return Response.json({kind:"complete"}); }) as typeof fetch;
-  await saveConfig({providers:[{kind:"openai",name:"new-name",credential_name:"original-name",credential_configured:true,api_key:null}],models:[{name:"model",provider_name:"new-name",model_id:"model"}],main_model:"model"});
+  await saveConfig({revision:"version-1",providers:[{draft_id:"local",kind:"openai",name:"new-name",credential_name:"original-name",credential_configured:true,api_key:null}],models:[{name:"model",provider_name:"new-name",model_id:"model"}],main_model:"model"});
+  expect(sent.revision).toBe("version-1");
   expect(sent.providers).toEqual([{kind:"openai",name:"new-name",credential_name:"original-name",api_key:null}]);
 });
 const encoder = new TextEncoder();

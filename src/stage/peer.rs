@@ -1109,8 +1109,8 @@ impl PeerLink {
         }
         let host = self.host.clone();
         self.background_tasks.push(tokio::spawn(async move {
-            if host.configurations.import(&host, record).await.is_err() {
-                tracing::debug!("Account configuration import rejected");
+            if let Err(error) = host.configurations.import(&host, record).await {
+                tracing::debug!(reason=%error,"Account configuration import rejected");
             }
         }));
         Ok(())
