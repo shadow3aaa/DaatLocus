@@ -16,8 +16,17 @@ import DL.ModelDiscovery
 import DL.ProviderNetwork
 import DL.ProviderModels
 import DL.Sandbox
+import DL.CommandRuntime
+import DL.Terminal
+import DL.Thread
+import DL.AgentProofs
 
 namespace DL.Runtime
+
+theorem commandRuntimeVerified : CommandRuntime.FeatureSpec := CommandRuntime.verified
+
+theorem terminalVerified (port : Sandbox.NativePort) : Terminal.FeatureSpec port :=
+  Terminal.verified port (Sandbox.verified port) commandRuntimeVerified
 
 /-- Once a restart fences a registered invocation, no later transition can mint
     a new send permit for it, including an authority update or another restart. -/
@@ -38,6 +47,11 @@ theorem noReplay {d s t c} (registered : Event.registerCall c ∈ s)
     | cons head _ ih => obtain ⟨e,step⟩ := head; exact fun f => ih (fenceStep f step)
   have f := persist later ⟨.tail _ registered,rfl⟩
   rintro ⟨_,⟨_,_,_,send,_⟩,_⟩; rw [f.2] at send; contradiction
+
+theorem terminalRecoveryDoesNotReissue {d s t c} (registered : Event.registerCall c ∈ s)
+    (later : Steps (fun s t => ∃ e, (model d).step s e t) (.restart::s) t) :
+    Terminal.recover true false = .unknown ∧ ¬ Enabled (model d) t (.issue c) :=
+  ⟨rfl, noReplay registered later⟩
 
 theorem recordedReceiptIsGenuine {d s c o} (rs : Reach (model d) s) (recorded : .receive c o ∈ s) :
     .issue c ∈ s ∧ d.receipt c = some o := by
@@ -147,8 +161,19 @@ theorem appVerified (d : Device) : AppSpec d :=
    App.dispatchAuthority,App.staleRejected,App.recoverJob,
    fun old path => noReplay old (App.kernelPath path),Feed.atCursor,Feed.handleReceipt⟩
 
-theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox :=
-  ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox⟩
+structure TerminalContract (d : Device) (sandbox : Sandbox.NativePort) : Prop where
+  tools : Terminal.FeatureSpec sandbox
+  noReissue : ∀ {s t c}, Event.registerCall c ∈ s →
+    Steps (fun s t => ∃ e, (model d).step s e t) (.restart :: s) t →
+    Terminal.recover true false = .unknown ∧ ¬ Enabled (model d) t (.issue c)
+  genuineReceipt : ∀ {s c o}, Reach (model d) s → .receive c o ∈ s →
+    .issue c ∈ s ∧ d.receipt c = some o
+
+theorem terminalContract (d : Device) (sandbox : Sandbox.NativePort) : TerminalContract d sandbox :=
+  ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine⟩
+
+theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract :=
+  ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified⟩
 
 namespace Scenario
 

@@ -1,0 +1,221 @@
+import DL.Sandbox
+import DL.CommandRuntime
+
+namespace DL.Terminal
+
+inductive Tool where | exec | writeStdin
+  deriving DecidableEq
+
+def name : Tool → String
+  | .exec => "exec_command"
+  | .writeStdin => "write_stdin"
+
+structure Owner where
+  generation : Nat
+  core : Nat
+  actor : Nat
+  deriving DecidableEq
+
+structure Handle where
+  owner : Owner
+  serial : Nat
+  deriving DecidableEq
+
+def usable (who : Owner) (h : Handle) : Bool := who == h.owner
+
+inductive Effect where | start | observe | input | refuse
+  deriving DecidableEq
+
+def effect (tool : Tool) (empty tty : Bool) : Effect :=
+  match tool with
+  | .exec => .start
+  | .writeStdin => if empty then .observe else if tty then .input else .refuse
+
+def modelSession (exited : Bool) (handle : Handle) : Option Handle :=
+  if exited then none else some handle
+
+def canInteract (busy owned : Bool) : Bool := owned && !busy
+
+def waitMillis (requested : Option Nat) : Nat := min 5000 (requested.getD 1000)
+
+inductive Phase where | starting | running | draining | ended | failed
+  deriving DecidableEq
+
+def continuation (phase : Phase) (handle : Handle) : Option Handle :=
+  if phase == .starting || phase == .running then some handle else none
+
+def replyReady (phase : Phase) (deadline poll hasOutput inputSettled : Bool) : Bool :=
+  phase == .ended || phase == .failed || deadline ||
+    (phase == .running && poll && hasOutput && inputSettled)
+
+def canWrite (phase : Phase) (tty outstanding : Bool) : Bool :=
+  tty && !outstanding && (phase == .starting || phase == .running)
+
+/-- Captured `owner` is supplied by the local executor, never by model text.
+    `workspace` means an active, folder-bound conversation matches the
+    explicitly configured host root. Only assigned workers may use tools. -/
+def authorized (worker workspace : Bool) : Bool := worker && workspace
+
+def withinLiveLineage (cancelled : List Bool) : Bool := !cancelled.any id
+
+theorem cancelledLineageRefuses {cancelled : List Bool} (h : true ∈ cancelled) :
+    withinLiveLineage cancelled = false := by
+  have any : cancelled.any id = true := List.any_eq_true.mpr ⟨true, h, rfl⟩
+  simp [withinLiveLineage, any]
+
+def readyToIssue (allowed registered issued : Bool) : Bool := allowed && registered && !issued
+
+inductive Recovery where | consultModel | unknown
+  deriving DecidableEq
+
+/-- Registered terminal calls without a receipt end as unknown after loss of
+    their live continuation. No re-enqueue, even if Issue never committed. -/
+def recover (registered receipt : Bool) : Recovery :=
+  if registered && !receipt then .unknown else .consultModel
+
+/-- Cursors are independent of consumption and are never changed by reading.
+    Report the discarded prefix separately; a future cursor is invalid. -/
+def readWindow (oldest endIndex cursor limit : Nat) : Option (Nat × Nat × Nat) :=
+  if cursor > endIndex then none else
+    let start := max oldest cursor
+    some (start, min endIndex (start + limit), start - cursor)
+
+structure Output where
+  oldest : Nat
+  endIndex : Nat
+
+def observe (output : Output) (cursor limit : Nat) :=
+  (readWindow output.oldest output.endIndex cursor limit, output)
+
+/-- Model results retain the latest bounded suffix of unread output even at exit. -/
+def modelWindow (output : Output) (cursor limit : Nat) : Nat × Nat × Nat :=
+  let start := max (max output.oldest cursor) (output.endIndex - limit)
+  (start, output.endIndex, start - cursor)
+
+def launchArgs (command : String) : List String := ["--dl-command-bundle", command]
+
+def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child", command]
+
+/- Implementation boundary: only the trusted host supplies the installed
+   image, pre-audited runtime read paths and one canonical workspace root.
+   The staged bundle is a read-only dependency; cwd is canonical and under
+   that workspace. Existing application data may not overlap the workspace
+   or runtime grants. The shell imports PATH from its own installed bundle
+   (no inherited PATH), then evaluates the second argv word as source rather
+   than as options. No plain or alternate executable launch is tried.
+
+   Each successful Issue is allowed one dispatch, outside the single writer.
+   Output is a bounded byte tail, with stdout/stderr in observed order; result
+   text is lossy UTF-8. A yield deadline is not exit. A supervisor exit gets
+   a bounded drain interval, with incompleteness recorded, and never asserts
+   that all descendants exited. Cancellation requests stop, not success.
+   The reserved basename/argv entry carries only an opaque command operand;
+   it sets the bundle's private PATH before the requested source runs. A
+   spawned process with a lost receipt is not evidence of failure to start.
+
+   Limits: 16 terminal calls per actor request, 16 owned handles globally,
+   64 KiB per output tail and 16 KiB of output per model result. Ended handles
+   may be evicted for capacity; old IDs are never rebound. Suspend, changes
+   to the admitted conversation and cancellation of any job in the launch's
+   ancestry fence the handle and request stop. Missing owner jobs fail closed.
+   Ordinary pipe launches have closed stdin; PTY launches require native
+   terminal transport under the same sandbox and never downgrade. Empty input
+   polls without writing. Nonempty input is bounded (8 KiB) and submitted
+   at most once, serialized per process, and a write is not a new spawn.
+   A busy interaction is refused. A per-process writer accepts at most one
+   outstanding submission, which can remain pending after the call yields;
+   a failed write can be partial and must not be retried by the executor.
+   Model observations consume their own cursor, with truncation, independently
+   of the live owner's output snapshots. On exit only the observed exit status
+   is returned, not a continuation ID, including when it is still draining.
+   Report incomplete output at a deadline during drain. The wait deadline
+   never stops a process. Retain capacity for native I/O not yet retired.
+   The host may inspect a bounded output snapshot for a currently authorized
+   conversation independently of model calls, including after a process exits.
+   A Windows PTY is attached by the confined broker with non-inherited pipe
+   handles. Its separate diagnostics pipe carries startup and child-exit
+   observations that the PTY output cannot supply. Exit of the broker without
+   a child-exit observation is a transport failure, not a shell exit code.
+   Only an explicit completed relay plus host EOF certifies complete output.
+   The broker's reserved child entry binds only the attached console and
+   checks native terminal status on all three standard descriptors before
+   evaluating any model-provided source.
+   No automatic approval and no replay under a new grant. -/
+
+structure FeatureSpec (port : Sandbox.NativePort) : Prop where
+  isolatedLaunch : ∀ host p cmd handle, Sandbox.Open port host p cmd handle →
+    ∃ e, Sandbox.engineFor host = some e
+  nativeFailureStops : ∀ host p cmd plan handle, Sandbox.compile host p cmd = .ok plan →
+    ¬ port.admitted plan handle → ¬ Sandbox.Open port host p cmd handle
+  embeddedShell : ∀ host, CommandRuntime.dispatch host (CommandRuntime.filename host "bash") =
+    some (.shell false)
+  scopedEffects : Sandbox.PlatformAssumptions port → Sandbox.IsolationFeatures port
+  stopIsNotExit : ∀ s observation, Sandbox.advance s .cancel observation = s ∨
+    Sandbox.advance s .cancel observation = .stopping
+  distinctOwner : ∀ who h, usable who h = true → who = h.owner
+  pollOnlyObserves : ∀ tty, effect .writeStdin true tty = .observe
+  pipeInputClosed : effect .writeStdin false false = .refuse
+  serialInteraction : ∀ owned, canInteract true owned = false
+  noExitedSession : ∀ h, modelSession true h = none
+  drainingHasNoContinuation : ∀ h, continuation .draining h = none
+  deadlineCanReply : ∀ phase poll output settled, replyReady phase true poll output settled = true
+  outstandingDoesNotWrite : ∀ phase tty, canWrite phase tty true = false
+  singleIssue : ∀ allowed registered, readyToIssue allowed registered true = false
+  unrecoveredIsNotReplay : recover true false = .unknown
+  independentRead : ∀ output cursor limit, (observe output cursor limit).2 = output
+  outOfRange : ∀ oldest endIndex cursor limit, endIndex < cursor →
+    readWindow oldest endIndex cursor limit = none
+
+/-- A real transport must start the embedded binary under the selected
+    platform sandbox, with a usable runtime and the bundle visible to nested
+    commands. Process stdout/stderr drains must observe pipe EOF or report a
+    gap. Neither property follows from either library in isolation. -/
+inductive Stdio where | closed | pipe | terminal
+  deriving DecidableEq
+
+structure NativeIo where
+  attached : Nat → Bool → Prop
+  seesStdio : Nat → Stdio → Stdio → Stdio → Prop
+  reachesBundle : Nat → Prop
+  inputAccepted : Nat → List UInt8 → Prop
+  cookedInput : Nat → List UInt8 → List UInt8
+  readsToCompletion : Nat → Prop
+  inputReceived : Nat → List UInt8 → Prop
+  reportedExit : Nat → Sandbox.Exit → Prop
+  shellExit : Nat → Sandbox.Exit → Prop
+  drainClaimsComplete : Nat → Prop
+  hostEof : Nat → Prop
+  wasRelayed : Nat → Prop
+  emitsBeforeInput : Nat → Prop
+  flowedBeforeInput : Nat → Prop
+
+structure PlatformAssumptions (io : NativeIo) : Prop where
+  bundleVisible : ∀ handle tty, io.attached handle tty → io.reachesBundle handle
+  drainTruthful : ∀ handle, io.drainClaimsComplete handle → io.hostEof handle ∧ io.wasRelayed handle
+  nativePipes : ∀ handle, io.attached handle false → io.seesStdio handle .closed .pipe .pipe
+  nativeTty : ∀ handle, io.attached handle true → io.seesStdio handle .terminal .terminal .terminal
+  liveRelay : ∀ handle, io.attached handle true → io.emitsBeforeInput handle →
+    io.flowedBeforeInput handle
+  inputRelay : ∀ handle bytes, io.attached handle true → io.inputAccepted handle bytes →
+    io.readsToCompletion handle → io.inputReceived handle (io.cookedInput handle bytes)
+  exitTruthful : ∀ handle tty exit, io.attached handle tty →
+    io.reportedExit handle exit → io.shellExit handle exit
+
+theorem verified (port : Sandbox.NativePort) (sandbox : Sandbox.FeatureSpec port)
+    (commands : CommandRuntime.FeatureSpec) : FeatureSpec port := by
+  refine ⟨sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
+    fun s o => sandbox.stopNotExit .cancel o (by decide) s, ?_, fun _ => rfl, rfl,
+    ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_⟩
+  · intro host
+    exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
+  · intro who h yes
+    exact beq_iff_eq.mp yes
+  · intros; simp [canInteract]
+  · intros; simp [replyReady]
+  · intros; simp [canWrite]
+  · intros; simp [readyToIssue]
+  · intros; rfl
+  · intro oldest last cursor limit beyond
+    simp [readWindow, beyond]
+
+end DL.Terminal

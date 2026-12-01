@@ -45,6 +45,16 @@ def overlap (a b : Object) : Bool := covers a b.path || covers b a.path
 def permits (grants : List Grant) (mode : Access) (path : Path) : Bool :=
   grants.any fun g => covers g.object path && (g.mode == .write || mode == .read)
 
+/-- Namespace loader aliases introduce no bind sources and are only made for
+    targets under an existing read-only directory grant. -/
+def runtimeAlias (grants : List Grant) (target : Path) : Bool :=
+  grants.any fun g => (g.mode == .read && g.object.kind == .directory) && covers g.object target
+
+theorem runtimeAliasReadGranted {grants target} (h : runtimeAlias grants target = true) :
+    permits grants .read target = true := by
+  obtain ⟨g, member, covered⟩ := List.any_eq_true.mp h
+  exact List.any_eq_true.mpr ⟨g, member, by simpa using (Bool.and_eq_true_iff.mp covered).2⟩
+
 def effective (p : Policy) : List Grant :=
   p.grants.map fun g => if p.readOnly then { g with mode := .read } else g
 
@@ -97,13 +107,21 @@ theorem ruleDenyExact (plan : Plan) (obj : Object) :
 /- Outside this pure compiler, host materialization resolves existing local
     non-volume-root files/directories; unrepresentable inputs are rejected.
     Launch uses that canonical image and directory without a shell, no second
-    launch on error, closed stdin and separate stdout/stderr pipes. On Windows
+     launch on error. Default transport closes stdin and separates stdout/stderr.
+     An explicit terminal transport can expose a writer and a merged PTY reader;
+     a trusted terminal broker may use three pipes. This does not change grants.
+     On Windows
     the native SDK may construct the OS account's default environment; the
     current caller's process environment and arbitrary overrides are excluded.
     The contract does not prescribe a desktop or UI policy. Windows may use
     Win32k, with the SDK's isolated desktop and other UI defaults.
     The Linux namespace reserves device/kernel pseudo-filesystem paths and
-    uses only ordinary local host objects as bind sources. -/
+     uses only ordinary local host objects as bind sources. For merged /usr
+     hosts it can synthesize the fixed loader aliases /lib, /lib32, /lib64
+     and /libx32 inside the new namespace, subject to `runtimeAlias` and
+     without replacing any granted destination. Unix PTYs allocate both
+     endpoints close-on-exec; only the intended slave standard streams
+     cross the exec boundary. -/
 
 /-- Positive scopes only; no host home, temporary root, inherited environment,
     shell expansion or full-disk grant is synthesized. An exclusion that needs
