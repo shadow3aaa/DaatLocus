@@ -1,0 +1,32 @@
+mod ambient;
+mod app;
+mod appearance;
+mod composer;
+mod conversation;
+mod fonts;
+mod host;
+mod profile;
+mod providers;
+pub mod res;
+mod settings;
+mod sidebar;
+
+use tessera_ui::EntryPoint;
+
+use app::app;
+
+#[tessera_ui::entry]
+pub fn run() -> EntryPoint {
+    let host = host::LocalApp::new();
+    let updates = host.subscribe();
+    let mut config = res::application();
+    config.window = config.window.with_app_titlebar();
+    EntryPoint::new(move || app(updates.clone()))
+        .config(config)
+        .module(ambient::AmbientModule)
+        .module(tessera_markdown::MarkdownModule)
+        .package(tessera_components::ComponentsPackage)
+        .package(fonts::NotoFonts)
+        .package(res::i18n())
+        .plugin(host)
+}

@@ -1,0 +1,6 @@
+name = "dl"
+version = "0.1.0"
+defaultTargets = ["DL"]
+
+[[lean_lib]]
+name = "DL"

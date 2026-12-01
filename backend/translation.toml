@@ -1,0 +1,47 @@
+# Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
+# relative POSIX path + NUL + LF-normalized contents + NUL.
+source_sha256 = "a81d1fcd44f8c02d631b4eea5db8c5c4f9b44e84520e8e407a06d89d47d4009a"
+contract = "DL.Runtime.verified"
+
+[modules]
+# Provider login: provider_auth.rs/lib.rs implement ProviderAuth.deviceKind and bindLogin;
+# Copilot: provider_auth.rs reuses main's copilotDeviceClient/Issuer and copilotExchange;
+# provider_auth.rs, model_discovery.rs, provider_probe.rs and runner.rs apply copilotBase
+# to the exchanged session's recipient. The exchange is not part of bindLogin.
+# OAuth storage: store.rs implements ProviderAuth.commitBinding and retainRuntimeBinding;
+# provider_auth.rs resolves/renews the captured binding; runner.rs, provider_probe.rs and
+# model_discovery.rs consume it with the applicable request/diagnostic policy.
+# Inference: provider_auth.rs supplies defaultInferenceAgent and clientIdentity;
+# opencode_identity.rs supplies openCodeClientIdentity and the session/request id shapes.
+# header_template.rs implements HeaderTemplate parsing, validation and expansion.
+# store.rs supplies inferenceSession to runner.rs and a fresh diagnostic session to provider_probe.rs;
+# Both inference paths send only the stored request options and disable automatic User-Agent.
+# config.rs materializes ProviderModels.initialRequestOptions at creation and legacy migration.
+# Defaults: config.rs initializes ProviderModels.Defaults; config.rs/store.rs resolve
+# titleModel and retainFast; lib.rs validates selectDefault
+# and fences titleEligible/titleCommit; runner.rs applies the translated budget for TitlePlatform.
+"src/reasoning.rs" = ["ProviderModels.ReasoningMetadata", "ProviderModels.reasoningReference", "ProviderModels.reasoningProfile", "ProviderModels.reasoningField", "ProviderModels.effortOrder", "ProviderModels.tokenBudget", "ProviderModels.reasoningOptions"]
+"data/models-dev-reasoning.tsv" = ["ProviderModels.ReasoningMetadata", "ProviderModels.reasoningReference"]
+"src/header_template.rs" = ["HeaderTemplate.Var", "HeaderTemplate.token", "HeaderTemplate.variables", "HeaderTemplate.Context", "HeaderTemplate.valid", "HeaderTemplate.available", "HeaderTemplate.render", "HeaderTemplate.expand", "HeaderTemplate.maxLength", "HeaderTemplate.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
+"src/opencode_identity.rs" = ["ProviderAuth.openCodeAgent", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.sessionPrefix", "ProviderAuth.requestPrefix", "ProviderAuth.identifierLength", "HeaderTemplate.Context"]
+"src/model_request.rs" = ["ProviderModels.extensionsAllowed", "ProviderModels.extend", "ProviderModels.preservesRequest", "ProviderModels.inferenceUserAgent", "ProviderModels.userAgentAllowed", "ProviderModels.samplingFields", "ProviderModels.effectiveOutput", "ProviderAuth.outputLimitField", "HeaderTemplate.valid", "HeaderTemplate.render"]
+# Model editor: config.rs/lib.rs implement ProviderModels.Settings, edit, and commitEdit.
+# config.rs implements ProviderAuth.modelRoute, nativeAPI and openCodeEndpoint;
+# provider_probe.rs and runner.rs share those routes and messagesUsesAPIKey.
+# runner.rs also uses ProviderAuth.responsesText.
+"data/opencode-apis.tsv" = ["ProviderAuth.nativeAPI", "ModelDiscovery.Platform"]
+"data/update_opencode_apis.py" = ["ModelDiscovery.Platform"]
+"Cargo.toml" = ["ProviderNetwork.route", "ProviderNetwork.Contract"]
+"src/model_discovery.rs" = ["ModelDiscovery.route", "ModelDiscovery.Platform", "ModelDiscovery.expose", "ModelDiscovery.reference", "ModelDiscovery.resolveGroup", "ModelDiscovery.Failure", "ModelDiscovery.httpFailure", "ModelDiscovery.Effect", "ModelDiscovery.Contract"]
+"data/models-dev.tsv" = ["ModelDiscovery.genericReference", "ModelDiscovery.ScopedReference"]
+"data/update_models_dev.py" = ["ModelDiscovery.matching", "ModelDiscovery.genericReference", "ModelDiscovery.mergeLimit", "ProviderModels.ReasoningMetadata"]
+"src/kernel.rs" = ["DL.Event", "DL.SessionBinding", "Runtime.Guard", "Runtime.session", "Runtime.sessionTitle", "Runtime.sessionBinding", "Runtime.sessionStatus", "Runtime.projectFolder", "Runtime.projects", "Runtime.sessions", "Runtime.phase", "Runtime.active", "Runtime.publicFact", "Runtime.editable", "Runtime.settledCut", "Runtime.effective", "Editing.hiddenSpec", "Editing.absorbsCut"]
+"src/fork.rs" = ["Fork.Point", "Fork.TurnCopy", "Fork.localTurns", "Fork.transcript", "Fork.cutTurn", "Fork.through", "Fork.boundedRead", "Fork.inheritedBeforeLocal"]
+"src/frontend_settings.rs" = ["FrontendSettings.ThemeMode", "FrontendSettings.Settings", "FrontendSettings.defaults", "FrontendSettings.Update", "FrontendSettings.merge", "FrontendSettings.valid", "FrontendSettings.decodeLegacy", "FrontendSettings.legacyMode", "FrontendSettings.readsLegacy", "FrontendSettings.load", "FrontendSettings.AtomicReplacement"]
+"src/user_profile.rs" = ["UserProfile.Profile", "UserProfile.Change", "UserProfile.Update", "UserProfile.Avatar", "UserProfile.Preset", "UserProfile.Preset.tag", "UserProfile.presetFromTag", "UserProfile.prepareAvatar", "UserProfile.PreparedImage", "UserProfile.applyPreparedImage", "UserProfile.encodeAvatar", "UserProfile.decodeAvatar", "UserProfile.prepare", "UserProfile.normalizeName", "UserProfile.normalizeAvatar", "UserProfile.centerSquare", "UserProfile.CodecContract", "UserProfile.load", "UserProfile.AtomicReplacement"]
+"src/provider_auth.rs" = ["ProviderAuth.route", "ProviderAuth.permitted", "ProviderAuth.challenge", "ProviderAuth.start", "ProviderAuth.cancel", "ProviderAuth.takePoll", "ProviderAuth.finish", "ProviderAuth.replace", "ProviderAuth.logout", "ProviderAuth.refreshCommit", "ProviderAuth.load", "ProviderAuth.consoleReferencePath", "ProviderAuth.consoleVerification", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderAuth.optionalInferenceAuth", "ProviderAuth.defaultInferenceAgent", "ProviderAuth.Contract", "ProviderProbe.subscriptionAudience", "ProviderProbe.usable", "ProviderProbe.effects"]
+"src/provider_probe.rs" = ["ProviderProbe.checks", "ProviderProbe.request", "ProviderProbe.transport", "ProviderProbe.endpointSuffix", "ProviderProbe.chooseBase", "ProviderProbe.savedAuth", "ProviderProbe.Platform", "ProviderProbe.requireEvidence", "ProviderProbe.diagnosticPreview", "ProviderProbe.responseDetail", "ProviderProbe.report", "ProviderProbe.effects", "ProviderProbe.Contract", "HeaderTemplate.expand", "ProviderAuth.clientIdentity"]
+"src/store.rs" = ["Adapter.DiskRep", "Adapter.afterCommit", "Adapter.FanOut", "Storage.load", "Storage.FirstOpenSpec", "Welcome.history", "Welcome.host", "Storage.writes", "App.Step", "Feed.appendFact", "Feed.stage", "Feed.commit", "Native.attachmentTexts", "Editing.redoPlan", "Editing.Stage", "Editing.stageIndex", "Editing.legacyReplay", "Fork.Plan", "Fork.commit", "Fork.inheritedContext", "FrontendSettings.load", "FrontendSettings.update", "FrontendSettings.Contract", "UserProfile.load", "UserProfile.update", "UserProfile.Contract", "ProviderAuth.commitBinding", "ProviderAuth.retainRuntimeBinding", "ProviderAuth.inferenceSession"]
+"src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.Answer", "Native.Completion.after", "Native.resolvedInbox", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession"]
+"src/config.rs" = ["Adapter.resolveMain", "Native.PlatformAssumptions", "Native.ProviderKind", "ProviderModels.valid", "ProviderModels.candidate", "ProviderModels.insert", "ProviderModels.add", "ProviderModels.Platform", "ProviderModels.migrateRequestDefaults", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
+"src/lib.rs" = ["Storage.Contract", "SessionModel.Contract", "ActiveSession.obtainCore", "ActiveSession.Contract", "Runtime.sessionFolder", "Runtime.nextSessionId", "Runtime.nextProjectId", "App.Step", "Runtime.View", "Native.previewAttachment", "CollaborationSpec.followRoute", "Editing.Contract", "Editing.activeRequests", "Editing.inputs", "Fork.Contract", "FrontendSettings.read", "FrontendSettings.update", "UserProfile.read", "UserProfile.update", "ProviderAuth.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderProbe.savedAuth", "ProviderProbe.Contract", "ProviderModels.commit", "ProviderModels.Contract"]

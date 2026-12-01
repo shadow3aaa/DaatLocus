@@ -1,0 +1,44 @@
+[package]
+name = "tessera-markdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+latex-document = ["dep:hayro", "dep:tempfile", "dep:tectonic", "dep:tectonic_bundles"]
+headless = ["tessera-ui/headless"]
+
+[dependencies]
+cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+mathra = { version = "1.12", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
+roxmltree = "0.21"
+syntect = { version = "5.3", default-features = false }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
+unicode-linebreak = "0.1"
+unicode-bidi = "0.3"
+unicode-script = "0.5"
+unicode-segmentation = "1"
+hayro = { version = "0.9", optional = true }
+percent-encoding = "2"
+url = "2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tempfile = { version = "3", optional = true }
+tectonic = { version = "0.17", default-features = false, features = ["external-harfbuzz"], optional = true }
+tectonic_bundles = { version = "0.4", default-features = false, optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "markdown_render"
+required-features = ["headless"]
+
+[[example]]
+name = "markdown_email"
+required-features = ["headless"]

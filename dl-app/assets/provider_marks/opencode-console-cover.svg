@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="152" viewBox="0 0 480 152" preserveAspectRatio="none">
+  <rect width="480" height="152" fill="#101011"/>
+  <path d="M24 0v152M48 0v152M72 0v152M96 0v152M120 0v152M144 0v152M168 0v152M192 0v152M216 0v152M240 0v152M264 0v152M288 0v152M312 0v152M336 0v152M360 0v152M384 0v152M408 0v152M432 0v152M456 0v152M0 16h480M0 40h480M0 64h480M0 88h480M0 112h480M0 136h480" fill="none" stroke="#fff" stroke-opacity=".055"/>
+  <path d="M216 152v-16h24v-24h48V88h48V64h48V40h48V16h48v136Z" fill="#232537"/>
+  <path d="M264 152v-16h48v-24h48V88h48V64h48V40h24v112Z" fill="#304751"/>
+  <path d="M336 152v-16h48v-24h48V88h48v64Z" fill="#486965"/>
+  <path d="M408 152v-16h48v-24h24v40Z" fill="#6b8c7e"/>
+  <path d="M456 152v-16h24v16Z" fill="#bd9a77"/>
+  <path d="M216 136h24v-24h48V88h48V64h48V40h48V16h48M264 136h48v-24h48V88h48V64h48V40h24M336 136h48v-24h48V88h48" fill="none" stroke="#b4ccd6" stroke-opacity=".35"/>
+  <path d="M284 55h8v8h-8Z" fill="#919cc2"/>
+  <path d="M341 35h6v6h-6Z" fill="#8eb1bf"/>
+  <path d="M397 16h5v5h-5ZM263 93h5v5h-5Z" fill="#9aba9c"/>
+  <path d="M310 70h4v4h-4Z" fill="#d0af8f"/>
+</svg>

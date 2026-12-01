@@ -1,0 +1,15 @@
+#:schema https://raw.githubusercontent.com/tessera-ui/tessera/main/docs/schemas/tessera.schema.json
+
+[app]
+name = "Daat Locus"
+identifier = "org.daatlocus.dl"
+icon = "icon.svg"
+
+[assets]
+dir = "assets"
+embed = ["fonts/*.ttf", "avatars/*.svg", "provider_marks/*.svg", "model_marks/*.svg", "model_marks/*.png"]
+keep = ["fonts/*-OFL.txt", "provider_marks/octicons-license.txt"]
+
+[i18n]
+dir = "locales"
+fallback = "zh-CN"
