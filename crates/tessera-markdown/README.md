@@ -42,29 +42,3 @@ sandbox or a time-bounded operation: compile only trusted source and assets.
 Tectonic itself does not need an external TeX executable; a document requesting
 Biber can still cause Tectonic to run the external bibliography tool.
 In-process compilation is not exposed on WASM.
-
-## Verification
-
-```sh
-cargo test --locked -p tessera-markdown
-cargo build --locked -p tessera-markdown --features headless --example markdown_render
-python crates/tessera-markdown/checks/render.py target/debug/examples/markdown_render
-cargo test --locked -p tessera-markdown --features headless --test headings -- --ignored
-cargo run --locked -p tessera-markdown --features headless --example markdown_email
-```
-
-The text layout checks expect system fonts with Latin, Arabic and Hebrew
-coverage. The offscreen checks need a GPU adapter; `render.py` also needs
-Pillow. By default it runs a smoke test; pass fixture names such as `anchors`
-or `math-fallback` after the binary to run focused layout checks. Use `.exe`
-for the example binary on Windows. To exercise the linked
-engine and Tessera page together, set `TECTONIC_BUNDLE` to a local matching
-bundle and run:
-
-```sh
-cargo test --locked -p tessera-markdown --features latex-document,headless --test latex -- --include-ignored --nocapture
-```
-
-See the [native rendering checklist](NATIVE_RENDERING.md) for the scope of the
-checks. They exercise this crate's policy and projection, not upstream syntax
-conformance or TeX package compatibility.

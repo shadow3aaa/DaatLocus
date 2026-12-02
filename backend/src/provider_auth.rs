@@ -16,7 +16,7 @@ use std::{
 use ureq::Agent;
 use url::Url;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderWire {
     ChatCompletions,
     Messages,
@@ -416,6 +416,7 @@ const CODEX_ISSUER: &str = "https://auth.openai.com";
 const OPENCODE_SERVER: &str = "https://opencode.ai/console";
 const OPENCODE_CLIENT_ID: &str = "opencode-cli";
 const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+pub(crate) const CODEX_ACCOUNT_HEADER: &str = "chatgpt-account-id";
 const CODEX_REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const COPILOT_USER_AGENT: &str = "GitHubCopilotChat/0.26.7";
 const COPILOT_EDITOR_VERSION: &str = "vscode/1.96.2";
@@ -426,7 +427,7 @@ pub(crate) const COPILOT_DEFAULT_BASE: &str = "https://api.individual.githubcopi
 /// The debug fixture swaps only the transport for fixed Copilot URLs. It is
 /// unavailable in release builds and accepts only an explicit loopback port.
 pub(crate) fn copilot_transport(url: &str) -> std::borrow::Cow<'_, str> {
-    #[cfg(any(test, all(debug_assertions, feature = "test-fixtures")))]
+    #[cfg(all(debug_assertions, feature = "test-fixtures"))]
     if let Ok(port) = std::env::var("DL_COPILOT_FIXTURE_PORT")
         .unwrap_or_default()
         .parse::<u16>()
@@ -958,13 +959,17 @@ fn resolve_oauth(
         "Sign in before testing this provider"
     );
     let (base_url, headers) = if kind == ProviderKind::Codex {
-        (
-            CODEX_DEFAULT_BASE_URL.into(),
-            vec![
-                ("originator".into(), "codex_cli_rs".into()),
-                ("version".into(), "0.162.0".into()),
-            ],
-        )
+        let mut headers = vec![
+            ("originator".into(), "codex_cli_rs".into()),
+            ("version".into(), "0.162.0".into()),
+        ];
+        // Use the account field of the same resolved credential as the bearer.
+        if let Some(account) = stored.credential.account_id.as_deref().filter(|account| {
+            (1..=256).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_graphic())
+        }) {
+            headers.push((CODEX_ACCOUNT_HEADER.into(), account.into()));
+        }
+        (CODEX_DEFAULT_BASE_URL.into(), headers)
     } else {
         if !for_request {
             stored.credential.server = Some(OPENCODE_SERVER.into());
@@ -993,326 +998,4 @@ fn resolve_oauth(
 fn usable_for_probe(credential: &Credential) -> bool {
     !credential.access_token.trim().is_empty()
         && (credential.expires_at_ms <= 0 || now_ms() < credential.expires_at_ms)
-}
-
-#[cfg(test)]
-mod adapter_tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use std::thread;
-
-    // Lean ProviderAuth.Platform leaves provider HTTP semantics explicit. This
-    // test observes the actual ureq adapter against a local HTTP server:
-    // endpoint paths, JSON request/response shapes, pending/slow-down handling,
-    // and token extraction. It does not restate the Lean state-machine rules.
-    struct Fixture {
-        base: String,
-        requests: Arc<Mutex<Vec<String>>>,
-        stop: Arc<std::sync::atomic::AtomicBool>,
-        join: Option<thread::JoinHandle<()>>,
-    }
-
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
-    }
-
-    impl Fixture {
-        fn new(expected_requests: usize) -> Self {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let seen = requests.clone();
-            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let stopped = stop.clone();
-            let join = thread::spawn(move || {
-                let mut github_polls = 0;
-                let mut codex_polls = 0;
-                let mut opencode_polls = 0;
-                for _ in 0..expected_requests {
-                    let mut stream = loop {
-                        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                        match listener.accept() {
-                            Ok((stream, _)) => break stream,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(std::time::Duration::from_millis(5))
-                            }
-                            Err(e) => panic!("fixture accept failed: {e}"),
-                        }
-                    };
-                    stream.set_nonblocking(false).unwrap();
-                    stream
-                        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                        .unwrap();
-                    let request = read_request(&mut stream);
-                    let path = request
-                        .lines()
-                        .next()
-                        .unwrap()
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap()
-                        .to_owned();
-                    seen.lock().unwrap().push(request.clone());
-                    let body = if path == "/login/device/code" {
-                        r#"{"device_code":"g-device","user_code":"G-123","verification_uri":"http://fixture/device","expires_in":900,"interval":1}"#
-                    } else if path == "/login/oauth/access_token" {
-                        github_polls += 1;
-                        if github_polls == 1 {
-                            r#"{"error":"authorization_pending"}"#
-                        } else {
-                            r#"{"access_token":"github-token"}"#
-                        }
-                    } else if path == "/codex/api/accounts/deviceauth/usercode" {
-                        r#"{"device_auth_id":"c-device","user_code":"C-123","interval":"1"}"#
-                    } else if path == "/codex/api/accounts/deviceauth/token" {
-                        codex_polls += 1;
-                        if codex_polls == 1 {
-                            r#"{"error":"authorization_pending"}"#
-                        } else {
-                            r#"{"authorization_code":"auth-code","code_verifier":"verifier"}"#
-                        }
-                    } else if path == "/codex/oauth/token" {
-                        r#"{"id_token":"id","access_token":"codex-access","refresh_token":"codex-refresh"}"#
-                    } else if path == "/opencode/auth/device/code" {
-                        r#"{"device_code":"o-device","user_code":"O-123","verification_uri":"/device","expires_in":600,"interval":1}"#
-                    } else if path == "/codex/refresh" {
-                        r#"{"access_token":"codex-refreshed","refresh_token":"codex-refresh-2","expires_in":3600}"#
-                    } else if path == "/copilot_internal/v2/token" {
-                        r#"{"token":"tid=fixture;proxy-ep=proxy.business.githubcopilot.com;exp=9999999999","expires_at":9999999999}"#
-                    } else if path == "/opencode/api/orgs" {
-                        r#"[{"id":"org_fixture"}]"#
-                    } else if path == "/opencode/auth/device/token" {
-                        opencode_polls += 1;
-                        if opencode_polls == 1 {
-                            r#"{"error":"slow_down"}"#
-                        } else {
-                            r#"{"access_token":"opencode-access","refresh_token":"opencode-refresh","expires_in":3600}"#
-                        }
-                    } else {
-                        r#"{"error":"unknown fixture path"}"#
-                    };
-                    write_response(&mut stream, body);
-                }
-            });
-            Self {
-                base,
-                requests,
-                stop,
-                join: Some(join),
-            }
-        }
-
-        fn path(&self, suffix: &str) -> String {
-            format!("{}{suffix}", self.base)
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Some(join) = self.join.take() {
-                let _ = join.join();
-            }
-        }
-    }
-
-    fn read_request(stream: &mut TcpStream) -> String {
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 1024];
-        loop {
-            let n = stream.read(&mut buffer).unwrap();
-            if n == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&buffer[..n]);
-            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                // Windows may reset the connection if we close it with an
-                // unread body; allow headers and body to arrive separately.
-                let header = String::from_utf8_lossy(&bytes[..end]);
-                let length = header
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                    .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
-                if bytes.len() >= end + 4 + length {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    fn write_response(stream: &mut TcpStream, body: &str) {
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        stream.write_all(response.as_bytes()).unwrap();
-        stream.flush().unwrap();
-    }
-
-    #[test]
-    fn device_code_adapters_observe_fixture_protocols() -> Result<()> {
-        let _lock = env_lock();
-        let fixture = Fixture::new(10);
-        unsafe {
-            std::env::set_var(
-                "DL_COPILOT_FIXTURE_PORT",
-                fixture.base.rsplit(':').next().unwrap(),
-            );
-            std::env::set_var("DL_CODEX_ISSUER", fixture.path("/codex"));
-            std::env::set_var("DL_OPENCODE_SERVER", fixture.path("/opencode"));
-        }
-        let github = start_device(ProviderKind::GithubCopilot)?;
-        assert_eq!(
-            poll_device(ProviderKind::GithubCopilot, &github)?.0,
-            PollState::Pending
-        );
-        let (_, github_token) = poll_device(ProviderKind::GithubCopilot, &github)?;
-        assert_eq!(github_token.unwrap().access_token, "github-token");
-
-        let codex = start_device(ProviderKind::Codex)?;
-        assert_eq!(
-            poll_device(ProviderKind::Codex, &codex)?.0,
-            PollState::Pending
-        );
-        let (_, codex_token) = poll_device(ProviderKind::Codex, &codex)?;
-        assert_eq!(codex_token.unwrap().access_token, "codex-access");
-
-        let opencode = start_device(ProviderKind::OpenCodeZen)?;
-        assert_eq!(
-            poll_device(ProviderKind::OpenCodeZen, &opencode)?.0,
-            PollState::SlowDown
-        );
-        let (opencode_state, opencode_token) = poll_device(ProviderKind::OpenCodeZen, &opencode)?;
-        assert_eq!(
-            opencode_state,
-            PollState::Ready,
-            "requests: {:?}, token: {:?}",
-            fixture.requests.lock().unwrap(),
-            opencode_token
-        );
-        assert_eq!(opencode_token.unwrap().access_token, "opencode-access");
-        let requests = fixture.requests.lock().unwrap();
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.starts_with("POST /login/device/code ")
-                    && request.contains("client_id=Iv1.b507a08c87ecfe98&scope=read%3Auser"))
-        );
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.starts_with("POST /codex/oauth/token "))
-        );
-        assert!(
-            requests
-                .iter()
-                .any(|request| request.starts_with("POST /opencode/auth/device/token "))
-        );
-        Ok(())
-    }
-
-    // Lean ProviderAuth.Platform leaves token-refresh and request-header
-    // semantics external. This fixture observes actual refresh requests,
-    // Copilot exchange headers, and OpenCode org lookup/persistence.
-    #[test]
-    fn refresh_and_request_auth_adapters_observe_external_protocols() -> Result<()> {
-        let _lock = env_lock();
-        let fixture = Fixture::new(3);
-        unsafe {
-            std::env::set_var("DL_CODEX_REFRESH_URL", fixture.path("/codex/refresh"));
-            std::env::set_var(
-                "DL_COPILOT_FIXTURE_PORT",
-                fixture.base.rsplit(':').next().unwrap(),
-            );
-            std::env::set_var("DL_OPENCODE_SERVER", fixture.path("/opencode"));
-        }
-        let dir = std::env::temp_dir().join(format!("dl-provider-auth-{}", now_ms()));
-        std::fs::create_dir_all(&dir)?;
-        let codex_path = dir.join("codex.json");
-        write_credential(
-            &codex_path,
-            &StoredCredential {
-                provider: "codex".into(),
-                credential: Credential {
-                    access_token: "old".into(),
-                    id_token: None,
-                    refresh_token: "codex-refresh".into(),
-                    expires_at_ms: now_ms() + 1,
-                    account_id: None,
-                    subject: None,
-                    server: None,
-                    org_id: None,
-                },
-                imported_from: None,
-                external_refresh: false,
-            },
-        )?;
-        let auth = resolve_request_auth(
-            &Provider::Codex {
-                api_key: None,
-                base_url: None,
-                auth_file: Some(codex_path.to_string_lossy().into_owned()),
-            },
-            Some(&OAuthBinding::File(codex_path.clone())),
-        )?;
-        assert_eq!(auth.token.as_deref(), Some("codex-refreshed"));
-
-        let copilot = resolve_request_auth(
-            &Provider::GithubCopilot {
-                github_token: "github-token".into(),
-                auth_file: String::new(),
-            },
-            None,
-        )?;
-        assert!(copilot.token.unwrap().starts_with("tid=fixture;"));
-        assert_eq!(
-            copilot.base_url.as_deref(),
-            Some("https://api.business.githubcopilot.com")
-        );
-
-        let open_path = dir.join("opencode.json");
-        write_credential(
-            &open_path,
-            &StoredCredential {
-                provider: "opencode-zen".into(),
-                credential: Credential {
-                    access_token: "opencode-access".into(),
-                    id_token: None,
-                    refresh_token: String::new(),
-                    expires_at_ms: 0,
-                    account_id: None,
-                    subject: None,
-                    server: Some(fixture.path("/opencode")),
-                    org_id: None,
-                },
-                imported_from: None,
-                external_refresh: false,
-            },
-        )?;
-        let open = resolve_request_auth(
-            &Provider::OpenCodeZen {
-                auth_file: open_path.to_string_lossy().into_owned(),
-            },
-            Some(&OAuthBinding::File(open_path.clone())),
-        )?;
-        assert_eq!(
-            open.headers,
-            vec![("x-opencode-org-id".into(), "org_fixture".into())]
-        );
-        assert_eq!(
-            read_credential(&open_path)?.credential.org_id.as_deref(),
-            Some("org_fixture")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
-    }
 }

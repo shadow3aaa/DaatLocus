@@ -40,6 +40,7 @@ const HEADERS: &[&str] = &[
     "te",
     "accept",
     "anthropic-version",
+    crate::provider_auth::CODEX_ACCOUNT_HEADER,
 ];
 const BODY: &[&str] = &[
     "model",

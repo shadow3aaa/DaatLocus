@@ -9,7 +9,7 @@ pub(super) fn local_path(path: PathBuf) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
+pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box<dyn Process>> {
     let executable = Path::new("/usr/bin/sandbox-exec");
     if !executable.try_exists()? {
         return Err(unsupported());
@@ -47,5 +47,5 @@ pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
         .arg(&plan.image.path)
         .args(&plan.args)
         .current_dir(&plan.cwd.path);
-    supervised(command)
+    supervised(command, transport)
 }

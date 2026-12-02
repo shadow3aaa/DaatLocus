@@ -1,0 +1,75 @@
+//! Portable command bundle. The caller controls launches and isolation.
+use std::{
+    env,
+    ffi::{OsStr, OsString},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod host;
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use host::dispatch_process;
+
+fn filename(name: &str) -> String {
+    format!("{name}{}", env::consts::EXE_SUFFIX)
+}
+
+/// Owns the published executable entries. Keep it alive for the lifetime of
+/// processes using this PATH. Sandboxed callers must grant read access to this
+/// directory themselves; this API neither grants access nor starts processes.
+pub struct CommandPath(tempfile::TempDir);
+
+impl CommandPath {
+    /// Stage the trusted `dl-bash` image once, then publish real hard-linked
+    /// entries named for each applet. Never links to a caller's PATH binary.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn publish(image: &Path) -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("dl-command-path-")
+            .tempdir()?;
+        let primary = directory.path().join(filename("dl-bash"));
+        fs::copy(image, &primary)?;
+        for name in host::names().filter(|name| *name != "dl-bash") {
+            fs::hard_link(&primary, directory.path().join(filename(name)))?;
+        }
+        Ok(Self(directory))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    pub fn publish(_: &Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Portable shell is not supported on this target",
+        ))
+    }
+
+    pub fn directory(&self) -> &Path {
+        self.0.path()
+    }
+
+    pub fn shell(&self) -> PathBuf {
+        self.directory().join(filename("bash"))
+    }
+
+    /// Pass source as one operand; never let it be parsed as a shell option.
+    /// The process installs only the bundle directory as its initial PATH.
+    pub fn command_args(source: String) -> Vec<String> {
+        vec!["--dl-command-bundle".into(), source]
+    }
+
+    pub fn pty_args(source: String) -> Vec<String> {
+        vec!["--dl-command-pty".into(), source]
+    }
+
+    pub const PTY_STARTED: &'static str = "DL_CONPTY_STARTED";
+    pub const PTY_EXIT: &'static str = "DL_CONPTY_EXIT ";
+    pub const PTY_DRAINED: &'static str = "DL_CONPTY_DRAINED";
+
+    pub fn prepend(&self, inherited: Option<&OsStr>) -> io::Result<OsString> {
+        let rest = inherited.into_iter().flat_map(env::split_paths);
+        env::join_paths(std::iter::once(self.directory().to_owned()).chain(rest))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+}

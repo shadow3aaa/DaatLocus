@@ -1,35 +1,73 @@
+pub mod agent_routing;
+mod agent_tool;
+pub mod calendar;
 mod config;
+mod deployment;
+pub mod device_daemon;
+mod dispatch_route;
 mod fork;
 mod frontend_settings;
+mod github;
 mod header_template;
 mod kernel;
+mod mcp;
 mod model_discovery;
 mod model_request;
+mod native_delegate;
+mod native_note;
+mod native_permission;
+mod native_read;
+mod native_router;
+mod native_router_read;
+mod native_terminal;
+mod notice;
+mod permission;
+pub mod portable_execution;
+pub mod postmark;
+pub use permission::{
+    PermissionApplication, PermissionOperation, PermissionResource, PermissionScope,
+};
 mod opencode_identity;
 mod prompts;
 mod provider_auth;
 mod provider_probe;
 mod reasoning;
+pub mod remote_authority;
 mod runner;
 pub mod sandbox;
 mod store;
+mod team;
+pub mod telegram;
+mod terminal;
+mod threads;
+pub mod timer;
 mod user_profile;
+pub mod watchdog;
 
 use anyhow::{Context, Result, ensure};
 pub use config::{
     AppConfig, Locale, Model, ModelApi, ModelDetails, ModelUpdate, Provider, ReasoningBudget,
 };
+pub use deployment::{ExecutionController, ExecutionLease};
 pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};
+pub use github::comment::{GithubCommentProgress, GithubCommentTarget};
+pub use github::read::{GithubReadOperation, GithubReadScope};
+pub use github::{GithubIngressOptions, GithubIngressReport, GithubPollStatus};
 pub use header_template::{SESSION as HEADER_TEMPLATE_SESSION, TOKENS as HEADER_TEMPLATE_TOKENS};
 pub use kernel::{
     Actor, Body, Destination, Job, Notice, Outcome, Phase, Project, ProjectId, Request, Session,
     SessionBinding, SessionStatus,
 };
 use kernel::{Event, Resources};
+pub use mcp::{
+    McpApplication, McpCallStatus, McpCatalog, McpHttpOptions, McpReceipt, McpStdioOptions, McpTool,
+};
 pub use model_discovery::{
     CatalogError, CatalogStage, CatalogTransport, DiscoveredModel, ModelCapability, ModelDiscovery,
 };
+pub use notice::NtfyNoticeOptions;
+pub use notice::email::{SmtpNoticeOptions, SmtpTls};
 pub use prompts::{PromptKind, PromptSettings};
 pub use provider_auth::{
     AuthRealm, AuthSlot, Credential, DeviceChallenge, PollState, ProviderAuthorization,
@@ -40,6 +78,11 @@ use runner::Runner;
 pub use runner::{TitleCompletion, TitleRequest};
 use std::{collections::BTreeMap, path::Path};
 use store::Store;
+pub use terminal::{TerminalOptions, TerminalOutput, TerminalRevision, TerminalStatus};
+pub use threads::{
+    ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,
+    ThreadTopic, Threads, WorkerInboxResult,
+};
 pub use user_profile::{
     AvatarPreset, PreparedAvatar, ProfileAvatar, ProfileChange, UserProfile, UserProfileUpdate,
 };
@@ -73,16 +116,109 @@ pub enum ModelDefaultUpdate {
 pub struct Backend {
     store: Store,
     runner: Runner,
+    mcp_stdio: mcp::Stdio,
+    github: github::Github,
+    calendar: calendar::Calendar,
     cursor: u64,
     accepts: BTreeMap<u64, (Request, Body)>,
     auth: BTreeMap<String, AuthSlot>,
     pending_titles: BTreeMap<Actor, u64>,
 }
 
+/// A pre-commit failure returns the still-owning backend. It has not
+/// requested process termination and can continue executing.
+pub struct ExecutionHandoffError {
+    backend: Box<Backend>,
+    cause: anyhow::Error,
+}
+
+impl ExecutionHandoffError {
+    pub fn into_parts(self) -> (Backend, anyhow::Error) {
+        (*self.backend, self.cause)
+    }
+}
+
+impl std::fmt::Debug for ExecutionHandoffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExecutionHandoffError")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Backend {
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         Self::from_store(Store::open(&dir.join("dl.sqlite"))?)
+    }
+
+    /// Open the same durable execution authority, initially inactive.
+    /// Does not load source-side configuration, workspace files, process
+    /// handles or credentials. Configure the target's ports before activation.
+    pub fn open_execution(dir: &Path, lease: &ExecutionLease) -> Result<Self> {
+        Self::from_store(Store::open_execution(&dir.join("dl.sqlite"), lease)?)
+    }
+
+    pub fn execution_controller(&self) -> ExecutionController {
+        self.store.execution_controller()
+    }
+
+    /// Prepare a capability the target can retain before attempting handoff.
+    /// No state changes and the target cannot open before a successful commit.
+    pub fn prepare_execution_handoff(&self, target: ExecutionController) -> Result<ExecutionLease> {
+        self.store.prepare_execution_handoff(target)
+    }
+
+    /// Commit the new lease and recovery before requesting old local processes
+    /// to stop. Consumes this writer on success, without waiting for or claiming
+    /// process exit. On failure it returns the unfenced writer with the error.
+    pub fn handoff_execution(
+        mut self,
+        lease: &ExecutionLease,
+    ) -> std::result::Result<(), ExecutionHandoffError> {
+        if let Err(cause) = self.store.fence_execution(lease) {
+            return Err(ExecutionHandoffError {
+                backend: Box::new(self),
+                cause,
+            });
+        }
+        self.stop_handoff_ports();
+        Ok(())
+    }
+
+    fn stop_handoff_ports(&mut self) {
+        self.runner.stop_terminals();
+        // Drop the transport handles (requesting stdio child stop) before
+        // releasing the exclusive SQLite writer on return.
+        self.mcp_stdio = mcp::Stdio::default();
+        self.calendar = calendar::Calendar::default();
+    }
+
+    /// Durable source fence, then stop requests. No provider or device port
+    /// on the old handle can continue advancing after the seal.
+    fn seal_portable_execution(&mut self, offer: &portable_execution::Offer) -> Result<()> {
+        self.store.seal_portable_execution(offer)?;
+        self.stop_handoff_ports();
+        self.runner = Runner::default();
+        self.github = github::Github::default();
+        self.auth.clear();
+        self.pending_titles.clear();
+        self.accepts.clear();
+        Ok(())
+    }
+
+    /// Seal the live local writer for a destination prepared on another
+    /// host. On success this drops the writer so export can open the ledger;
+    /// a stop request is not proof of child termination.
+    pub fn seal_execution_for_transfer(
+        mut self,
+        offer: &portable_execution::Offer,
+    ) -> std::result::Result<(), ExecutionHandoffError> {
+        self.seal_portable_execution(offer)
+            .map_err(|cause| ExecutionHandoffError {
+                backend: Box::new(self),
+                cause,
+            })
     }
     /// A private workspace with the same executor and store schema. Its data
     /// and settings live for the lifetime of this handle only.
@@ -94,6 +230,9 @@ impl Backend {
         Ok(Self {
             store,
             runner: Runner::default(),
+            mcp_stdio: mcp::Stdio::default(),
+            github: github::Github::default(),
+            calendar: calendar::Calendar::default(),
             cursor,
             accepts: BTreeMap::new(),
             auth: BTreeMap::new(),
@@ -106,11 +245,211 @@ impl Backend {
     }
     pub fn suspend(&mut self) -> Result<()> {
         self.pending_titles.clear();
+        self.runner.stop_terminals();
+        mcp::recover(self.store.mcp_db())?;
+        self.mcp_stdio = mcp::Stdio::default();
+        self.github = github::Github::default();
+        self.calendar = calendar::Calendar::default();
+        self.runner.notices.clear_smtp();
         self.store.suspend();
         self.store.checkpoint()
     }
     pub fn config(&self) -> &AppConfig {
         &self.store.config
+    }
+
+    /// Trusted host port for one installed stdio peer per Session. A new
+    /// connection retires the old pipe and approvals; no calls are restored.
+    pub fn connect_mcp_stdio(&mut self, core: Actor, options: McpStdioOptions) -> Result<u64> {
+        self.mcp_stdio.connect(&self.store, core, options)
+    }
+
+    pub fn disconnect_mcp_stdio(&mut self, core: Actor) -> Result<()> {
+        self.disconnect_mcp(core)
+    }
+
+    pub fn mcp_stdio_catalog(&self, core: Actor) -> Option<McpCatalog> {
+        self.mcp_catalog(core)
+    }
+
+    /// Replace the Session's current MCP peer with a configured Streamable HTTP endpoint.
+    /// No server event stream is opened independently of a request.
+    pub fn connect_mcp_http(&mut self, core: Actor, options: McpHttpOptions) -> Result<u64> {
+        self.mcp_stdio.connect_http(&self.store, core, options)
+    }
+
+    pub fn disconnect_mcp(&mut self, core: Actor) -> Result<()> {
+        self.mcp_stdio.disconnect(&self.store, core)
+    }
+
+    /// Only complete catalogs in the supported schema profile are returned.
+    pub fn mcp_catalog(&self, core: Actor) -> Option<McpCatalog> {
+        self.mcp_stdio.catalog(&self.store, core)
+    }
+
+    pub fn request_mcp_stdio_call(
+        &mut self,
+        core: Actor,
+        worker: Actor,
+        epoch: u64,
+        revision: u64,
+        name: String,
+        arguments: serde_json::Value,
+        reason: &str,
+    ) -> Result<u64> {
+        self.request_mcp_call(core, worker, epoch, revision, name, arguments, reason)
+    }
+
+    /// Register a request for a single exact MCP call; this does not send it.
+    pub fn request_mcp_call(
+        &mut self,
+        core: Actor,
+        worker: Actor,
+        epoch: u64,
+        revision: u64,
+        name: String,
+        arguments: serde_json::Value,
+        reason: &str,
+    ) -> Result<u64> {
+        self.mcp_stdio.apply(
+            &self.store,
+            core,
+            worker,
+            epoch,
+            revision,
+            name,
+            arguments,
+            reason,
+        )
+    }
+
+    pub fn review_mcp_stdio_call(
+        &mut self,
+        core: Actor,
+        id: u64,
+        approve: bool,
+    ) -> Result<Option<bool>> {
+        self.review_mcp_call(core, id, approve)
+    }
+
+    /// Review the original immutable application only, without invoking it.
+    pub fn review_mcp_call(&mut self, core: Actor, id: u64, approve: bool) -> Result<Option<bool>> {
+        self.mcp_stdio.review(&self.store, core, id, approve, false)
+    }
+
+    pub fn review_worker_mcp_stdio_call(
+        &mut self,
+        core: Actor,
+        id: u64,
+        approve: bool,
+    ) -> Result<Option<bool>> {
+        self.review_worker_mcp_call(core, id, approve)
+    }
+
+    /// Explicitly allow the Worker model to see the approved arguments and
+    /// call this exact invocation once. Approval never starts or resumes work.
+    pub fn review_worker_mcp_call(
+        &mut self,
+        core: Actor,
+        id: u64,
+        approve: bool,
+    ) -> Result<Option<bool>> {
+        self.mcp_stdio.review(&self.store, core, id, approve, true)
+    }
+
+    pub fn issue_mcp_stdio_call(&mut self, core: Actor, id: u64) -> Result<()> {
+        self.issue_mcp_call(core, id)
+    }
+
+    /// Delegate one already approved call to the peer. Poll its durable status
+    /// using `mcp_call`; `Issued` is not a receipt.
+    pub fn issue_mcp_call(&mut self, core: Actor, id: u64) -> Result<()> {
+        self.mcp_stdio.issue(&self.store, core, id)
+    }
+
+    pub fn mcp_stdio_call(&self, core: Actor, id: u64) -> Result<Option<McpApplication>> {
+        self.mcp_call(core, id)
+    }
+
+    pub fn mcp_call(&self, core: Actor, id: u64) -> Result<Option<McpApplication>> {
+        mcp::application(&self.store, core, id)
+    }
+
+    /// Explicit local host opt-in. Merely adding a project does not authorize it.
+    pub fn configure_terminal(&mut self, options: TerminalOptions) -> Result<()> {
+        self.store.configure_terminal(options)?;
+        self.runner.stop_terminals();
+        Ok(())
+    }
+
+    /// Read pending and resolved Worker applications in this Session, by ID.
+    pub fn worker_permission_reviews(
+        &self,
+        core: Actor,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<PermissionApplication>> {
+        self.store.permission_reviews(core, after, limit)
+    }
+
+    /// Trusted Owner decision. No task is resumed and no tool is issued here.
+    pub fn review_worker_permission(
+        &mut self,
+        core: Actor,
+        id: u64,
+        approve: bool,
+    ) -> Result<Option<bool>> {
+        let generation = self.store.generation;
+        let runner = &self.runner;
+        self.store.review_permission(core, id, approve, |a| {
+            runner.permission_target_live(generation, a)
+        })
+    }
+
+    /// Persistent, default-off opt-in for one operation in one Session. An
+    /// enabled operation may send its requested scope and reason to the
+    /// configured main model. Disabling fences in-flight review but does not
+    /// revoke existing grants. No review runs a tool or resumes a task.
+    pub fn set_worker_auto_review(
+        &mut self,
+        core: Actor,
+        operation: PermissionOperation,
+        enabled: bool,
+    ) -> Result<()> {
+        self.store.set_auto_review(core, operation, enabled)
+    }
+
+    /// Retire a Worker in this Session. Existing effects are not rolled back;
+    /// native processes receive a stop request only after durability succeeds.
+    pub fn delete_worker(&mut self, core: Actor, worker: Actor) -> Result<bool> {
+        if !self.store.delete_worker(core, worker)? {
+            return Ok(false);
+        }
+        self.runner.retire_worker(core, worker);
+        Ok(true)
+    }
+
+    /// Bounded live output for this conversation, independent of model receipts.
+    pub fn terminal_output(&self, core: Actor) -> Vec<TerminalOutput> {
+        if self.store.foreground
+            && self
+                .store
+                .terminal
+                .as_ref()
+                .is_some_and(|a| a.allows(&self.store.kernel, core))
+        {
+            self.runner.terminal_output(core)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn terminal_revision(&self) -> TerminalRevision {
+        if self.store.foreground {
+            self.runner.terminal_revision()
+        } else {
+            TerminalRevision::default()
+        }
     }
     /// Read offline metadata for this model using the saved provider's catalog.
     pub fn bundled_model(&self, provider: &str, id: &str) -> Option<DiscoveredModel> {
@@ -392,6 +731,147 @@ impl Backend {
             SessionBinding::Folder(id) => Some(&kernel.projects.get(&id)?.folder),
         }
     }
+    /// Session-scoped thread operations for the trusted local coordinator.
+    pub fn threads(&mut self, core: Actor) -> Threads<'_> {
+        self.store.threads(core)
+    }
+
+    pub fn agent_router(&mut self, core: Actor) -> agent_routing::Router<'_> {
+        self.store.agent_router(core)
+    }
+
+    /// Opt in to one stable repository per connection. The binding is durable;
+    /// supply its credentials again after suspending or restarting the backend.
+    pub fn configure_github_ingress(
+        &mut self,
+        core: Actor,
+        connection: u64,
+        options: GithubIngressOptions,
+    ) -> Result<()> {
+        self.github
+            .configure(&mut self.store, core, connection, options)
+    }
+
+    /// Stop future ingress without removing already committed Trigger history.
+    pub fn disconnect_github_ingress(&mut self, core: Actor, connection: u64) {
+        self.github.disconnect(core, connection);
+    }
+
+    /// Receive the original, unmodified HTTP body and GitHub event/signature
+    /// headers. The host chooses the configured Session and connection by route,
+    /// never from payload fields. This is a library ingress, not a web server.
+    pub fn ingest_github_webhook(
+        &mut self,
+        core: Actor,
+        connection: u64,
+        event: &str,
+        signature: &str,
+        body: &[u8],
+    ) -> Result<GithubIngressReport> {
+        self.github
+            .webhook(&mut self.store, core, connection, event, signature, body)
+    }
+
+    /// Read one page of up to 20 PRs in descending update order. The next
+    /// pump commits its Trigger dispositions and next-page cursor together.
+    /// After the final page, a new poll starts a fresh sweep.
+    pub fn start_github_poll(&mut self, core: Actor, connection: u64) -> Result<()> {
+        self.github.start_poll(&mut self.store, core, connection)
+    }
+
+    pub fn github_poll_status(&self, core: Actor, connection: u64) -> Option<GithubPollStatus> {
+        self.github.status(core, connection)
+    }
+
+    /// Grant or revoke one exact read for a Worker. Never issues a request.
+    pub fn set_worker_github_read(
+        &mut self,
+        core: Actor,
+        worker: Actor,
+        scope: GithubReadScope,
+        enabled: bool,
+    ) -> Result<bool> {
+        self.github
+            .set_read_grant(&mut self.store, core, worker, scope, enabled)
+    }
+
+    /// Approve the exact text and PR identity for a pending comment at the
+    /// head of this Session's outbox. This never starts a network request.
+    pub fn approve_github_comment(
+        &mut self,
+        core: Actor,
+        key: agent_routing::ActionKey,
+        target: GithubCommentTarget,
+        text: &str,
+    ) -> Result<bool> {
+        self.github
+            .approve_comment(&mut self.store, core, key, target, text)
+    }
+
+    /// Explicit host command. Starts a read-only preflight; only a later
+    /// durable issue commit permits one POST. Recovery does not resend it.
+    pub fn start_github_comment(
+        &mut self,
+        core: Actor,
+        key: agent_routing::ActionKey,
+    ) -> Result<bool> {
+        self.github.start_comment(&mut self.store, core, key)
+    }
+
+    /// Volatile progress. Read `Router::notice_delivery` for the durable outcome.
+    pub fn github_comment_progress(
+        &self,
+        core: Actor,
+        key: agent_routing::ActionKey,
+    ) -> Option<GithubCommentProgress> {
+        self.github.comment_progress(core, key)
+    }
+
+    /// Set the trusted IM destination for one Session. Pending IM notices are
+    /// not issued without a destination; disabling it does not unsend a POST.
+    pub fn configure_ntfy_notice(
+        &mut self,
+        core: Actor,
+        options: Option<NtfyNoticeOptions>,
+    ) -> Result<()> {
+        ensure!(
+            self.store.kernel.session_records.contains_key(&core),
+            "Unknown notification session"
+        );
+        self.runner.notices.configure(core, options)
+    }
+
+    /// Opt in to SMTP submission for a Session's fixed mailbox. Relay and
+    /// credentials stay in memory; disabling keeps the durable recipient and
+    /// cannot unsend an issued message. Supply options again after reopening.
+    pub fn configure_smtp_notice(
+        &mut self,
+        core: Actor,
+        options: Option<SmtpNoticeOptions>,
+    ) -> Result<()> {
+        self.runner
+            .notices
+            .configure_smtp(&mut self.store, core, options)
+    }
+
+    /// Indexed session inbox of successfully delivered Conversation notices.
+    pub fn conversation_notices(
+        &self,
+        core: Actor,
+        after: Option<agent_routing::ActionKey>,
+        limit: u32,
+    ) -> Result<Vec<agent_routing::ConversationNotice>> {
+        self.store.conversation_notices(core, after, limit)
+    }
+
+    /// Apply the first pending local Router action under a current host generation.
+    pub fn apply_router_local(
+        &mut self,
+        generation: u64,
+        key: agent_routing::ActionKey,
+    ) -> Result<Option<agent_routing::LocalResult>> {
+        self.store.apply_router_local(generation, key)
+    }
     /// The original committed task, including tasks superseded by a redo.
     pub fn task(&self, r: &Request) -> Option<&Job> {
         self.store.kernel.jobs.get(r)
@@ -426,7 +906,7 @@ impl Backend {
         let k = &self.store.kernel;
         k.registered
             .iter()
-            .filter(|c| &c.request == r)
+            .filter(|c| &c.request == r && c.resource == 0)
             .map(|c| (c.action.clone(), k.confirmed.get(c).cloned()))
             .collect()
     }
@@ -604,10 +1084,30 @@ impl Backend {
         let actor = self.task(&r).context("Task not found")?.actor;
         self.dispatch(Event::Follow(r, actor, b))
     }
+    /// Stop this logical request. An offline intent remains pending; neither
+    /// an intent nor a cancellation acknowledgement means a process exited.
     pub fn cancel(&mut self, r: Request) -> Result<()> {
+        ensure!(
+            self.store.active_session(r.core),
+            "Stop target Session is not active"
+        );
+        if self
+            .task(&r)
+            .is_some_and(|job| job.phase == Phase::Cancelled)
+        {
+            return Ok(());
+        }
         self.dispatch(Event::CancelIntent(r.clone()))?;
-        self.dispatch(Event::Cancel(r.clone()))?;
-        self.dispatch(Event::CancelAck(r.clone()))?;
+        if !self.store.kernel.online() {
+            return Ok(());
+        }
+        self.complete_cancel(&r)
+    }
+
+    fn complete_cancel(&mut self, r: &Request) -> Result<()> {
+        self.store.complete_cancel(r)?;
+        self.mcp_stdio.cancel_request(&self.store, r);
+        self.runner.stop_cancelled_terminals(&self.store.kernel);
         if r.children.is_empty() && self.pending_titles.get(&r.core) == Some(&r.key) {
             self.pending_titles.remove(&r.core);
         }
@@ -628,41 +1128,98 @@ impl Backend {
         );
         self.store.attachment(id)
     }
+    pub fn configure_calendar(
+        &mut self,
+        core: Actor,
+        connection: u64,
+        options: Option<calendar::Options>,
+    ) -> Result<()> {
+        ensure!(self.store.foreground, "Inactive execution writer");
+        self.calendar
+            .configure(&mut self.store, core, connection, options)
+    }
+
+    pub fn calendar_status(&self, core: Actor, connection: u64) -> Option<calendar::Status> {
+        self.calendar.status(core, connection)
+    }
+
+    pub fn create_timer(&mut self, core: Actor, schedule: timer::Schedule) -> Result<u64> {
+        ensure!(self.store.foreground, "Inactive execution writer");
+        self.store.create_timer(core, schedule)
+    }
+
+    /// Cancels future occurrences; does not retract events already admitted by the Gate.
+    pub fn cancel_timer(&mut self, core: Actor, id: u64) -> Result<bool> {
+        ensure!(self.store.foreground, "Inactive execution writer");
+        self.store.cancel_timer(core, id)
+    }
+
     pub fn needs_pump(&self) -> bool {
         let s = &self.store;
         s.foreground
-            && (s.feed_len().is_ok_and(|n| self.cursor < n)
-                || s.kernel
-                    .queues
-                    .values()
-                    .any(|q| q.pending() || q.active.is_some())
-                || s.kernel.jobs.iter().any(|(r, j)| match &j.phase {
-                    Phase::Running => true,
-                    Phase::Waiting(why) => j
-                        .wait
-                        .as_ref()
-                        .is_some_and(|(t, _)| s.boundary().satisfied(r, *t, why)),
-                    _ => false,
-                }))
+            && (self.runner.terminals_need_fence()
+                || (s.kernel.online() && s.device_expiry_due())
+                || s.timer_due()
+                || self.mcp_stdio.needs_pump()
+                || self.github.needs_pump()
+                || self.calendar.needs_pump(s)
+                || self.runner.idle_needs_pump(s)
+                || self.runner.team_needs_pump(s)
+                || s.next_router_local(None).is_ok_and(|head| head.is_some())
+                || s.feed_len().is_ok_and(|n| self.cursor < n)
+                || s.kernel.queues.iter().any(|(actor, q)| {
+                    q.active.is_some()
+                        || (s.kernel.online()
+                            && q.pending()
+                            && (s.kernel.workers.contains_key(actor) || s.active_session(*actor)))
+                })
+                || (s.kernel.online()
+                    && s.kernel.jobs.iter().any(|(r, j)| {
+                        (!r.children.is_empty() || s.active_session(r.core))
+                            && match &j.phase {
+                                Phase::Running => true,
+                                Phase::Waiting(why) => j
+                                    .wait
+                                    .as_ref()
+                                    .is_some_and(|(t, _)| s.boundary().satisfied(r, *t, why)),
+                                _ => false,
+                            }
+                    })))
     }
     pub fn pump(&mut self) -> Result<(bool, Vec<(Request, Body)>)> {
+        self.pump_execution(false)
+    }
+
+    fn pump_execution(&mut self, remote_advance: bool) -> Result<(bool, Vec<(Request, Body)>)> {
         if !self.store.foreground {
             return Ok((false, vec![]));
         }
         let n = self.store.kernel.length;
         let start = self.cursor;
-        if let Some(r) = self
-            .store
-            .kernel
-            .intents
-            .iter()
-            .find(|r| self.task(r).is_some_and(|j| j.phase.live()))
-            .cloned()
+        if self.store.kernel.online()
+            && let Some(r) = self
+                .store
+                .kernel
+                .intents
+                .iter()
+                .find(|r| self.task(r).is_some_and(|j| j.phase.live()))
+                .cloned()
         {
-            self.dispatch(Event::Cancel(r.clone()))?;
-            self.dispatch(Event::CancelAck(r))?;
+            self.complete_cancel(&r)?;
         }
-        self.runner.pump(&mut self.store)?;
+        let mcp_changed = self.mcp_stdio.pump(&self.store);
+        let github_changed = self.github.pump(&mut self.store)?;
+        let calendar_changed = !remote_advance && self.calendar.pump(&mut self.store, false)?;
+        let devices_changed = self.store.kernel.online() && self.store.retire_due_devices()?;
+        // Remote authorities have their own bounded producer, independent of Advance.
+        let timers_changed = !remote_advance && self.store.pump_timers(false)?;
+        self.runner.pump(
+            &mut self.store,
+            &mut self.mcp_stdio,
+            &self.github,
+            remote_advance,
+        )?;
+        let mcp_changed = mcp_changed?;
         let mut accepted = vec![];
         for id in self.store.project(self.cursor)? {
             if let Some(a) = self.accepts.remove(&id) {
@@ -671,7 +1228,13 @@ impl Backend {
             self.cursor += 1;
         }
         Ok((
-            n != self.store.kernel.length || start != self.cursor,
+            mcp_changed
+                || github_changed
+                || calendar_changed
+                || devices_changed
+                || timers_changed
+                || n != self.store.kernel.length
+                || start != self.cursor,
             accepted,
         ))
     }

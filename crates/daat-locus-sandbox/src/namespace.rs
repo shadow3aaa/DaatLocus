@@ -39,7 +39,7 @@ fn helper() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
+pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box<dyn Process>> {
     let mut command = Command::new(helper()?);
     // No host /, home, temp, procfs or device mounts. The new PID namespace
     // has a reaper, with no authority to create nested user namespaces.
@@ -53,9 +53,11 @@ pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
         "--cap-drop",
         "ALL",
         "--die-with-parent",
-        "--new-session",
         "--clearenv",
     ]);
+    if transport != crate::Transport::Pty {
+        command.arg("--new-session");
+    }
     for scope in &plan.grants {
         let path: &Path = &scope.object.path;
         command
@@ -67,11 +69,32 @@ pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
             .arg(path)
             .arg(path);
     }
+    // A dynamic ELF image can name /lib64 even when the host stores that
+    // directory under /usr. Recreate only aliases to already mounted reads.
+    for alias in ["/lib", "/lib32", "/lib64", "/libx32"].map(Path::new) {
+        if !fs::symlink_metadata(alias).is_ok_and(|meta| meta.is_symlink())
+            || plan
+                .grants
+                .iter()
+                .any(|g| g.object.path.starts_with(alias) || alias.starts_with(&g.object.path))
+        {
+            continue;
+        }
+        if let Ok(target) = fs::canonicalize(alias)
+            && plan.grants.iter().any(|g| {
+                g.mode == Access::Read
+                    && g.object.path.is_dir()
+                    && target.starts_with(&g.object.path)
+            })
+        {
+            command.arg("--symlink").arg(target).arg(alias);
+        }
+    }
     command
         .arg("--chdir")
         .arg(&plan.cwd.path)
         .arg("--")
         .arg(&plan.image.path)
         .args(&plan.args);
-    supervised(command)
+    supervised(command, transport)
 }

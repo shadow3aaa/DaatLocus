@@ -1,9 +1,200 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "a81d1fcd44f8c02d631b4eea5db8c5c4f9b44e84520e8e407a06d89d47d4009a"
+source_sha256 = "993a19bac3b9fe90c37dabc0b34a41a43f83583594a180d6c30e87bcb4acb3c5"
 contract = "DL.Runtime.verified"
 
 [modules]
+# Native links come from native_router.rs, native_delegate.rs and team.rs.
+# Ordinary child provenance is an exact settled outbox action or legacy plan.
+# runner.rs checks the binding against the prepared POST before sending.
+"src/dispatch_route.rs" = ["AgentDispatchRoute.Target", "AgentDispatchRoute.worker", "AgentDispatchRoute.tasks", "AgentDispatchRoute.team", "AgentDispatchRoute.classify", "AgentDispatchRoute.permits", "AgentDispatchRoute.payload", "AgentDispatchRoute.LegacyFanOut.assignments", "AgentDispatchRoute.LegacyFanOut.links", "AgentDispatchRoute.LegacyFanOut.opens", "AgentDispatchRoute.verified"]
+# F01: agent_tool.rs restricts both the Router offer and selection to local
+# fan-out and one-hop observation. Fan-out consumes the capture with a plan;
+# Store::apply_router_core settles it with guarded Actor facts and child links.
+# F02: runner.rs reports progress/results through Event::Publish; the kernel
+# checks the owned turn and routes a child Request only to its immediate parent
+# Actor (AgentRouting.reportTo and Runtime.Guard). Only root results can Reply.
+"src/native_router.rs" = ["AgentRouterNative.catalog", "AgentRouterNative.decode", "AgentRouterNative.Commit", "AgentPump.stage", "AgentPump.ApplyPlan", "AgentRouterNative.receipt", "AgentRouterNative.ordinaryChildren", "AgentNativeParallel.join"]
+# F04: native observation instead consumes the capture with a FIFO read action;
+# store.rs resolves one reference; only the originating request gets the pair.
+"src/native_router_read.rs" = ["AgentRouterRead.alias", "AgentRouterRead.validLink", "AgentRouterRead.available", "AgentRouterRead.admits", "AgentRouterRead.stage", "AgentRouterRead.Commit", "AgentReadOutbox.claim", "AgentReadOutbox.stage", "AgentRouting.observeLink", "AgentRouterRead.receipt", "AgentMcp.WorkerNative.nativeHistory"]
+# F05: immutable append rejects a conflicting source key in the same
+# transaction as the message and inbox writes. This is not a revision API.
+# F13: the Thread write enqueues live subscriptions; the mailbox seeks one
+# exact head across a Worker's Threads. Store::dispatch fences ordinary ticks
+# under a claim; finish_worker commits the receipt and removal together.
+"src/threads.rs" = ["Thread.openThread", "Thread.changeSubscription", "Thread.append", "Thread.resolves", "Thread.acknowledge", "Thread.historyRead", "Thread.inboxRead", "Thread.topicLookup", "AgentMailbox.Head", "AgentMailbox.claim", "AgentMailbox.stage", "AgentMailbox.release", "AgentMailbox.restart"]
+# AgentRouting.versionAllows applies only to a resource with a trusted
+# atomic write-time precondition. No built-in external write offers one:
+# GitHub comment creation has only an identity preflight (see GitHub REST
+# best practices, Use conditional requests, and Create an issue comment).
+# Calendar and GitHub reads only observe revisions. Ntfy/SMTP submit new
+# notices; MCP exposes no generic compare-and-write contract, and terminal
+# commands/PTY input carry no resource revision. Daemon profiles are read-only.
+# Local cursor, epoch and lease comparisons guard the authority's own state
+# transitions; none is a conditional write against the remote resource.
+# agent_tool.rs validates one goal or a bounded batch. store.rs applies all
+# guarded Actor effects with one durable Provider association per call.
+"src/native_delegate.rs" = ["AgentNativeDelegate.alias", "AgentNativeDelegate.maxGoalBytes", "AgentNativeDelegate.maxPerRequest", "AgentNativeDelegate.decode", "AgentNativeDelegate.eligible", "AgentNativeDelegate.facts", "AgentNativeDelegate.duplicate", "AgentNativeDelegate.Commit", "AgentNativeDelegate.receipt", "AgentNativeParallel.alias", "AgentNativeParallel.minGoals", "AgentNativeParallel.maxGoals", "AgentNativeParallel.valid", "AgentNativeParallel.decode", "AgentNativeParallel.children", "AgentNativeParallel.facts", "AgentNativeParallel.Commit", "AgentNativeParallel.join", "AgentNativeParallel.receipt"]
+# agent_tool.rs captures the offered alias and Provider call ID; store.rs
+# commits the ticket before invoking the terminal and fences late settlement.
+"src/native_terminal.rs" = ["AgentNativeTerminal.Ticket", "AgentNativeTerminal.issueFacts", "AgentNativeTerminal.IssueCommit", "AgentNativeTerminal.current", "AgentNativeTerminal.settle", "AgentNativeTerminal.receiptFacts", "AgentNativeTerminal.SettleCommit", "AgentNativeTerminal.resume", "AgentMcp.WorkerNative.nativeHistory"]
+# agent_tool.rs decodes the closed native input; store.rs commits the calls,
+# note and correlation together. runner.rs resumes using native history.
+"src/native_note.rs" = ["AgentNativeNote.alias", "AgentNativeNote.maxTextBytes", "AgentNativeNote.decode", "AgentNativeNote.needed", "AgentNativeNote.eligible", "AgentNativeNote.invocation", "AgentNativeNote.facts", "AgentNativeNote.Commit", "AgentNativeNote.receipt", "AgentMcp.WorkerNative.nativeHistory"]
+# The submission and Provider association share a commit. runner.rs sends a
+# tool-free acknowledgement, then publishes the host-owned finish outcome.
+"src/native_permission.rs" = ["AgentNativePermission.alias", "AgentNativePermission.scope", "AgentNativePermission.stage", "AgentNativePermission.receipt", "AgentNativePermission.continuationTools", "AgentNativePermission.finish", "AgentPermission.requestFromTurn", "AgentMcp.WorkerNative.nativeHistory"]
+# agent_tool.rs checks the closed input. store.rs binds the current Worker
+# turn; runner.rs rechecks access when assembling the native continuation.
+"src/native_read.rs" = ["AgentNativeRead.alias", "AgentNativeRead.decode", "AgentNativeRead.limit", "AgentNativeRead.admit", "AgentNativeRead.stage", "AgentNativeRead.scope", "AgentNativeRead.boundedText", "AgentNativeRead.view", "AgentNativeRead.receipt", "Thread.resolves"]
+# F03: Team results are private to the owning Worker request. store.rs installs
+# the batch with WaitFor/EndTurn and commits the member's optional device
+# registration with the one-shot grant consumption and the slot link.
+# runner.rs refuses reuse of an ID in current native history before dispatch,
+# so a later Team or other tool cannot replace an existing read's pair.
+"src/team.rs" = ["AgentTeam.alias", "AgentTeam.waitReason", "AgentTeam.validGoals", "AgentTeam.members", "AgentTeam.Scope", "AgentTeam.create", "AgentTeam.settle", "AgentTeam.joined", "AgentTeam.receipt", "AgentTeam.recover", "AgentRouting.finishMember", "AgentTeamDevice.select", "AgentTeamDevice.permits", "AgentTeamDevice.install", "AgentTeamDevice.outcome"]
+# F15: AgentIdle.admissible / stage: agent_routing.rs checks the selected
+# external event against the current batch. Store::apply_idle_dispatch commits
+# guarded Actor facts and the dispatch receipt together (plan / Apply / put).
+# Runner::advance_background offers no tools and accepts only the internal
+# result (allowsWorkerTools / quietAllowed); it cannot publish to a connector.
+# store.rs commits Calendar observations, Trigger Gate writes and the cursor
+# together. The remote writer's host pulse does not require Advance.
+"src/calendar.rs" = ["AgentCalendar.sameCalendar", "AgentCalendar.topic", "AgentCalendar.next", "AgentCalendar.ready", "AgentCalendar.observe", "AgentCalendar.commit", "AgentCalendar.Assumptions.origin"]
+# Postmark credentials are epoch-bound. The writer commits authenticated
+# ingress and the Gate disposition before acknowledging a delivery.
+"src/postmark.rs" = ["AgentInboundMail.maxBodyBytes", "AgentInboundMail.passwordBytes", "AgentInboundMail.username", "AgentInboundMail.mailboxTopic", "AgentInboundMail.supportedMailbox", "AgentInboundMail.sameMailbox", "AgentInboundMail.qualifies", "AgentInboundMail.authenticates", "AgentInboundMail.Assumptions.privateWebhook"]
+# The webhook parser does not accept a Session or Gate policy from Telegram.
+# store.rs authenticates, normalizes and writes ingress under the current authority.
+"src/telegram.rs" = ["AgentGroupChat.validChat", "AgentGroupChat.sameGroup", "AgentGroupChat.groupTopic", "AgentGroupChat.tokenHexBytes", "AgentGroupChat.authorizes", "AgentGroupChat.qualifies", "AgentGroupChat.Assumptions.privateWebhook"]
+# store.rs commits timer cursor and Trigger Gate writes together. lib.rs pumps
+# locally; remote_authority.rs delivers bounded host pulses to its writer.
+"src/timer.rs" = ["AgentTimer.valid", "AgentTimer.due", "AgentTimer.following", "AgentTimer.page", "AgentTimer.cancel", "AgentTimer.setPaused", "AgentTimer.commit", "AgentTimer.recover", "AgentTimer.pollMs"]
+# F22: Store appends Restart, retires outstanding device work, and rotates the
+# lease or seals the source in one commit. deployment.rs denies ordinary opens
+# and scoped writes on sealed stores; the service's write-time guards match the
+# captured lease against the durable row. Only then does Backend request stop.
+# dl-transfer projects execution tables, not host files or credentials. It
+# installs only into the matching independently prepared slot without replacing
+# an existing store. It assumes a private transfer and trusted host storage.
+"src/portable_execution.rs" = ["AgentDeployment.PortableExecution.sealSource", "AgentDeployment.PortableExecution.exportImage", "AgentDeployment.PortableExecution.install", "AgentDeployment.PortableExecution.discardedTables", "AgentDeployment.PortableExecution.recoverTrace", "AgentDeployment.PortableExecution.HostAssumptions", "AgentDispatchRoute.LegacyFanOut.restore"]
+# F23: dl-watchdog resets the semantic-stall timer on infrastructure failure.
+# Store::watchdog_report rechecks the current view and issues only an alert by
+# default. Recovery requires an opt-in for the direct background child and a
+# matching in-flight Provider attempt aged at least 30s, with no pending stop
+# or unresolved work. EndTurn, Wake and the single-use budget commit together;
+# they do not start inference. The budget survives transfer; observer grants
+# and in-flight evidence do not.
+"src/watchdog.rs" = ["AgentWatchdog.Production.intervalMs", "AgentWatchdog.Production.minStallMs", "AgentWatchdog.Production.maxStallMs", "AgentWatchdog.Production.View", "AgentWatchdog.Production.stalled", "AgentWatchdog.Production.permitted", "AgentWatchdog.Production.disposition", "AgentWatchdog.Production.record", "AgentWatchdog.Recovery.Observation", "AgentWatchdog.Recovery.Attempt", "AgentWatchdog.Recovery.age", "AgentWatchdog.Recovery.budget", "AgentWatchdog.Recovery.recordRecovery"]
+# F21: a cloud Advance without a Provider does not schedule. A configured
+# Advance snapshots Worker heads before the pump, making new children visible
+# for exact authorization before inference. The daemon claims one durable
+# issue and uses only the host-configured read-only profile and supervisor.
+# Profile, lease epoch, Request, nonce and deadline fence the receipt. Boot
+# and expiry retire unconfirmed issues without replay or a synthetic receipt.
+"src/device_daemon.rs" = ["AgentDeviceDaemon.register", "AgentDeviceDaemon.issue", "AgentDeviceDaemon.currentIssue", "AgentDeviceDaemon.settle", "AgentDeviceDaemon.retire", "AgentDeviceDaemon.bootRecover", "AgentDeviceDaemon.retireExpired", "AgentDeviceDaemon.locallyAllowed", "AgentDeviceDaemon.supervise", "AgentDeviceDaemon.Scheduling.authorize", "AgentDeviceDaemon.Scheduling.schedule", "AgentDeviceDaemon.Scheduling.applyReceipt", "AgentDeviceDaemon.Scheduling.settleAndWake", "AgentDeviceDaemon.Scheduling.ready"]
+# Store installs grant consumption, registration, WaitFor and EndTurn in one
+# transaction. It can wake the exact online Worker in the receipt transaction;
+# otherwise Runner waits for a durable disposition and an online writer.
+# Backend tests outside Lean: terminal/native_tests.rs only. It observes
+# Terminal.PlatformAssumptions.liveRelay, inputRelay and bundleVisible plus
+# Sandbox.PlatformAssumptions.enforceScopes at the combined confined PTY
+# boundary (notably the confined ConPTY broker), which no single library
+# documents. Refuted by buffering the prompt until input, losing input or
+# bundled applet output, reading the sibling fixture, or writing the workspace.
+# WorkerNative.ProviderAssumptions.continuation follows the documented native
+# tool protocols, and DeviceAssumptions.trustedDaemon is a host-trust premise
+# that one honest run cannot refute; neither has a probe.
+"src/deployment.rs" = ["AgentDeployment.target", "AgentDeployment.WorkspaceHandoff.mayOpen", "AgentDeployment.WorkspaceHandoff.usesPreparation", "AgentDeployment.WorkspaceHandoff.stage", "AgentDeployment.WorkspaceHandoff.publish", "AgentDeployment.WorkspaceHandoff.reopen", "AgentDeployment.RemoteAuthority.accepts", "AgentDeployment.RemoteAuthority.commit"]
+# Owner commands use the same guarded local writer; review and status never
+# activate or run its pump. Comment advance can only poll a started exchange.
+"src/remote_authority.rs" = ["AgentDeployment.RemoteAuthority.Operation", "AgentDeployment.RemoteAuthority.serveExisting", "AgentDeployment.RemoteAuthority.mayRelay", "AgentDeployment.RemoteAuthority.acceptsPeer", "AgentDeployment.RemoteAuthority.provisioned", "AgentDeployment.RemoteAuthority.advanceEnabled", "AgentDeployment.RemoteAuthority.acceptsStop", "AgentDeployment.RemoteAuthority.ownerNeedsWriter", "AgentDeployment.RemoteAuthority.ownerControlAllowed", "AgentDeployment.RemoteAuthority.reviewPageLimit", "AgentDeployment.RemoteAuthority.commentHead", "AgentDeployment.RemoteAuthority.ingressAllowed", "AgentDeployment.RemoteAuthority.rotate", "AgentDeployment.RemoteAuthority.noticeProvisionAllowed", "AgentDeployment.RemoteAuthority.noticeCursorAllowed", "AgentDeployment.RemoteAuthority.conversationNotices", "AgentPermission.review", "AgentAutoReview.setEnabled", "AgentWorkerDeletion.Stage", "AgentDeviceDaemon.Scheduling.childPageSize", "AgentDeviceDaemon.Scheduling.visibleWorker", "AgentDeviceDaemon.Scheduling.authorize"]
+# F18: NoticeRunner selects the in-process host route for this Session. The
+# writer checks the pending head, generation and channel before issuing the
+# one-shot permit. SMTP adds the fixed-recipient envelope in that transaction.
+# Store settles only the matching registration: it inserts a conversation
+# inbox row atomically, accepts the matching ntfy POST reply or the SMTP
+# final DATA 250, and marks an unconfirmed issue Unknown without reissuing it.
+# dl-authority loads private host notice routes only through startup provision
+# under the current lease. Binding uses the existing SMTP recipient rule,
+# then publishes live hosts in memory. The controller's conversation_notices
+# command reads committed local receipts for one active Session, with a scoped
+# cursor and at most 32 rows. No activation, pump, or config wire command.
+# conversation_notice_reply implements RemoteAuthority.boundedNoticeReply:
+# measure the actual compact JSON including envelope and commas, return the
+# longest fitting prefix within 1 MiB, and stop before a nonfitting record.
+# A short nonempty page is not EOF. If the first row cannot fit, return its
+# key as conversation_notice_too_large without changing the inbox or cursor.
+# Local reads still return the original text.
+# Neither adapter treats acceptance as delivery.
+"src/bin/dl-authority.rs" = ["AgentDeployment.RemoteAuthority.provisioned", "AgentDeployment.RemoteAuthority.noticeProvisionAllowed"]
+"src/notice/email.rs" = ["AgentEmailNotice.acceptsBinding", "AgentEmailNotice.stage", "AgentEmailNotice.confirms", "AgentEmailNotice.SmtpAssumptions.dataAccepted"]
+"src/notice.rs" = ["AgentIdle.noticeAllowed", "AgentNoticeOutbox.stageIssue", "AgentNoticeOutbox.issueCommit", "AgentNoticeOutbox.binds", "AgentNoticeOutbox.settle", "AgentNoticeOutbox.deliverLocal", "AgentNoticeOutbox.ambiguous", "AgentEmailNotice.install", "AgentDeployment.RemoteAuthority.noticeProvisionAllowed"]
+# F19: Boundary::allows_call requires the current host ceiling plus the
+# exact persisted Session/Worker/tool/revision/resource/operation tuple at
+# registration and issue. Store::delete_worker cancels its live tasks and
+# removes terminal/note, MCP, GitHub, device and mailbox authority in the
+# tombstone commit. Backend requests native stops only after that commit.
+# F20: the native submission records an application and a not-run receipt,
+# not a grant. Local and lease-scoped Owner review use the same writer; it
+# resolves the pending row by Session and ID, rechecks the host ceiling and
+# live process target and only writes the review/grant ledger. Default-off
+# automatic review checks the exact durable claim, current opt-in and deadline
+# and cannot change scope or execute; stale/manual/deleted claims cannot settle.
+"src/permission.rs" = ["AgentPermission.scopeFits", "AgentPermission.request", "AgentPermission.review", "AgentPermission.permitted", "AgentPermission.authorize", "AgentPermission.reopen", "AgentAutoReview.claim", "AgentAutoReview.current", "AgentAutoReview.effective", "AgentAutoReview.stage", "AgentAutoReview.recover", "AgentAutoReview.setEnabled", "AgentWorkerDeletion.apply", "AgentWorkerDeletion.Stage", "AgentWorkerDeletion.callback"]
+# The writer commits the current REST page and cursor together; portable execution retains the cursor.
+"src/github.rs" = ["AgentGithub.NativeIngress.fixedBinding", "AgentGithub.NativeIngress.authenticatedWebhook", "AgentGithub.NativeIngress.normalize", "AgentGithub.NativeIngress.pullRevision", "AgentGithub.NativeIngress.stage", "AgentGithub.NativeIngress.pageNumber", "AgentGithub.NativeIngress.validNext", "AgentGithub.NativeIngress.commitPoll", "AgentGithub.topic"]
+# F14: GitHub verifies raw webhook bytes before decoding; the authority
+# commits the normalized events under the ingress fence. A poll commits Gate
+# effects and its checked page cursor together. Comment POST needs an exact
+# approved head, a current preflight and a committed issue permit. A matching
+# 201 settles in the writer; absent confirmation leaves the effect unknown.
+# F10: the shared ingress writer guards the owning Core, nonempty source ID
+# and admission before the (Core, source, source ID) lookup and allocation.
+# Host and connector bindings supply the source; delivery does not select it.
+# F11/F12: Gate uses the current source rule and eligible subscriptions.
+# Assessment claims only the pending lane and rechecks both on settlement.
+# Store requires an online configured writer at claim. Runner drops old
+# generation callbacks; the writer also checks the durable claim nonce.
+# F16: capture marks at most 32 FIFO rows. commit_actions, install_core_plan
+# and install_core_read consume their page in the transaction that writes
+# their actions or plan. Store::apply_router_core commits settlement, Actor
+# facts, and dispatch links together, without any external issue.
+# F17: Store stages Owner ingress with Accept/Follow. Priority clears only
+# the capture, releases the marked rows without changing seq, and appends the
+# new event. Committed plans/actions and Worker turns are untouched. Router
+# results require the current capture; Worker results do not consult it.
+# Explicit cancellation uses a separate command and stops ports only after
+# the online cancellation commit; an offline intent is not a stop receipt.
+"src/agent_routing.rs" = ["AgentGithub.NativeIngress.scopedKey", "AgentGithub.NativeIngress.commit", "AgentRouting.key", "AgentRouting.ingest", "AgentRouting.commitIngress", "AgentRouting.localIngress", "AgentRouting.ownerTrigger", "AgentRouting.OwnerCommit", "AgentRouting.gate", "AgentRouting.afterAssessment", "AgentRouting.begin", "AgentRouting.commit", "AgentRouting.interrupt", "AgentRouting.callbackCurrent", "AgentRouting.recover", "AgentIdle.capture", "AgentIdle.stage", "AgentIdle.abandon", "AgentPump.page", "AgentPump.current", "AgentPump.stage", "AgentPump.abandon", "AgentAssessment.Scope.ofSource", "AgentAssessment.policy", "AgentAssessment.begin", "AgentAssessment.current", "AgentAssessment.effective", "AgentAssessment.stage", "AgentAssessment.recover", "AgentTimer.trigger", "AgentTimer.policy", "AgentGroupChat.normalize", "AgentGroupChat.stage", "AgentInboundMail.trigger", "AgentInboundMail.stage", "AgentPullComment.issue", "AgentPullComment.confirms", "AgentPullComment.unconfirmed", "AgentDeployment.RemoteAuthority.commentStatusVisible"]
+"src/github/comment.rs" = ["AgentPullComment.approve", "AgentPullComment.exact", "AgentPullComment.issue", "AgentPullComment.accepts", "AgentPullComment.confirms", "AgentPullComment.GitHubAssumptions.numericReceipt", "AgentDeployment.RemoteAuthority.CommentProgress", "AgentDeployment.RemoteAuthority.mayAdvanceComment"]
+# runner.rs applies the Worker-only native offer and Provider receipt binding.
+# The writer checks the exact live read ticket and leaves stale callbacks inert.
+# History rechecks each exact grant before returning a native pair; no pair is
+# disclosed on revocation. Worker deletion removes read grants in its commit.
+"src/github/read.rs" = ["AgentGithub.required", "AgentGithubRead.alias", "AgentGithubRead.readable", "AgentGithubRead.admits", "AgentGithubRead.maxCalls", "AgentGithubRead.maxOffers", "AgentGithubRead.pageSize", "AgentGithubRead.maxOutputBytes", "AgentGithubRead.issue", "AgentGithubRead.settle", "AgentGithubRead.resume"]
+# F07: Store::issue_terminal and mcp::Stdio::send_approved commit the invocation
+# association before crossing the port. Store::record_terminal commits the
+# exact current ticket and receipt facts; MCP settles by epoch/generation/RPC.
+# Missing receipts do not create another issue permit.
+# F08/F09: both MCP transports share the Session ledger. The HTTP port binds
+# a response to its POST and retires an expired session before replacement.
+# Backend::complete_cancel durably cancels the task before mcp::Stdio marks
+# only its pending RPC as cancelling. The wire sends an advisory notification,
+# not a receipt. Missing or ignored late receipts leave the outcome unknown.
+# The transports share server-message/reply classification. HTTP additionally
+# checks the reply ID against the original POST. Disconnect/restart retire
+# issued rows; replacement starts a fresh epoch with initialization only.
+"src/mcp/http.rs" = ["AgentMcp.StreamableHttp.endpointAllowed", "AgentMcp.StreamableHttp.protocolHeader", "AgentMcp.StreamableHttp.sessionHeader", "AgentMcp.StreamableHttp.validSession", "AgentMcp.StreamableHttp.admit", "AgentMcp.StreamableHttp.expires", "AgentMcp.StreamableHttp.maxBodyBytes", "AgentMcp.StreamableHttp.maxSends"]
+"src/mcp.rs" = ["AgentMcp.connect", "AgentMcp.disconnect", "AgentMcp.handshake", "AgentMcp.ingestPage", "AgentMcp.cancel", "AgentMcp.correlate", "AgentMcp.StdioHost.nextEpoch", "AgentMcp.StdioHost.review", "AgentMcp.StdioHost.issue", "AgentMcp.StdioHost.settle", "AgentMcp.StdioHost.retire", "AgentMcp.StreamableHttp.startCatalog", "AgentMcp.StreamableHttp.replacement", "AgentMcp.WorkerNative.commitCall", "AgentMcp.WorkerNative.resume"]
+"src/mcp/wire.rs" = ["AgentMcp.Send", "AgentMcp.cancel", "AgentMcp.StdioHost.PipeAssumptions.childBound"]
+# F06: the closed schema is checked locally after decoding the offered alias.
+# Both ordinary Provider replies and Codex SSE events use StrictValue. The
+# runner binds the resolved POST target before serializing native history,
+# and sends using the same route without redirects. JSON-RPC IDs stay in MCP.
+"src/agent_tool.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.resolveCall", "AgentTool.terminalArgs", "AgentMcp.WorkerNative.alias", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.ProviderBinding", "AgentMcp.WorkerNative.bindEndpoint", "AgentMcp.WorkerNative.EndpointAssumptions", "AgentMcp.WorkerNative.nativeHistory", "AgentMcp.WorkerNative.continuationAllowed", "AgentMcp.WorkerNative.disclose", "AgentDeviceDaemon.Scheduling.toolName"]
+"src/mcp/schema.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentMcp.PlatformAssumptions.schemaProfileOnly"]
 # Provider login: provider_auth.rs/lib.rs implement ProviderAuth.deviceKind and bindLogin;
 # Copilot: provider_auth.rs reuses main's copilotDeviceClient/Issuer and copilotExchange;
 # provider_auth.rs, model_discovery.rs, provider_probe.rs and runner.rs apply copilotBase
@@ -24,7 +215,7 @@ contract = "DL.Runtime.verified"
 "data/models-dev-reasoning.tsv" = ["ProviderModels.ReasoningMetadata", "ProviderModels.reasoningReference"]
 "src/header_template.rs" = ["HeaderTemplate.Var", "HeaderTemplate.token", "HeaderTemplate.variables", "HeaderTemplate.Context", "HeaderTemplate.valid", "HeaderTemplate.available", "HeaderTemplate.render", "HeaderTemplate.expand", "HeaderTemplate.maxLength", "HeaderTemplate.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
 "src/opencode_identity.rs" = ["ProviderAuth.openCodeAgent", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.sessionPrefix", "ProviderAuth.requestPrefix", "ProviderAuth.identifierLength", "HeaderTemplate.Context"]
-"src/model_request.rs" = ["ProviderModels.extensionsAllowed", "ProviderModels.extend", "ProviderModels.preservesRequest", "ProviderModels.inferenceUserAgent", "ProviderModels.userAgentAllowed", "ProviderModels.samplingFields", "ProviderModels.effectiveOutput", "ProviderAuth.outputLimitField", "HeaderTemplate.valid", "HeaderTemplate.render"]
+"src/model_request.rs" = ["ProviderModels.reservedHeaders", "ProviderModels.Contract.codexAccountHeaderReserved", "ProviderModels.extensionsAllowed", "ProviderModels.extend", "ProviderModels.preservesRequest", "ProviderModels.inferenceUserAgent", "ProviderModels.userAgentAllowed", "ProviderModels.samplingFields", "ProviderModels.effectiveOutput", "ProviderAuth.outputLimitField", "HeaderTemplate.valid", "HeaderTemplate.render"]
 # Model editor: config.rs/lib.rs implement ProviderModels.Settings, edit, and commitEdit.
 # config.rs implements ProviderAuth.modelRoute, nativeAPI and openCodeEndpoint;
 # provider_probe.rs and runner.rs share those routes and messagesUsesAPIKey.
@@ -39,9 +230,9 @@ contract = "DL.Runtime.verified"
 "src/fork.rs" = ["Fork.Point", "Fork.TurnCopy", "Fork.localTurns", "Fork.transcript", "Fork.cutTurn", "Fork.through", "Fork.boundedRead", "Fork.inheritedBeforeLocal"]
 "src/frontend_settings.rs" = ["FrontendSettings.ThemeMode", "FrontendSettings.Settings", "FrontendSettings.defaults", "FrontendSettings.Update", "FrontendSettings.merge", "FrontendSettings.valid", "FrontendSettings.decodeLegacy", "FrontendSettings.legacyMode", "FrontendSettings.readsLegacy", "FrontendSettings.load", "FrontendSettings.AtomicReplacement"]
 "src/user_profile.rs" = ["UserProfile.Profile", "UserProfile.Change", "UserProfile.Update", "UserProfile.Avatar", "UserProfile.Preset", "UserProfile.Preset.tag", "UserProfile.presetFromTag", "UserProfile.prepareAvatar", "UserProfile.PreparedImage", "UserProfile.applyPreparedImage", "UserProfile.encodeAvatar", "UserProfile.decodeAvatar", "UserProfile.prepare", "UserProfile.normalizeName", "UserProfile.normalizeAvatar", "UserProfile.centerSquare", "UserProfile.CodecContract", "UserProfile.load", "UserProfile.AtomicReplacement"]
-"src/provider_auth.rs" = ["ProviderAuth.route", "ProviderAuth.permitted", "ProviderAuth.challenge", "ProviderAuth.start", "ProviderAuth.cancel", "ProviderAuth.takePoll", "ProviderAuth.finish", "ProviderAuth.replace", "ProviderAuth.logout", "ProviderAuth.refreshCommit", "ProviderAuth.load", "ProviderAuth.consoleReferencePath", "ProviderAuth.consoleVerification", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderAuth.optionalInferenceAuth", "ProviderAuth.defaultInferenceAgent", "ProviderAuth.Contract", "ProviderProbe.subscriptionAudience", "ProviderProbe.usable", "ProviderProbe.effects"]
+"src/provider_auth.rs" = ["ProviderAuth.route", "ProviderAuth.permitted", "ProviderAuth.challenge", "ProviderAuth.start", "ProviderAuth.cancel", "ProviderAuth.takePoll", "ProviderAuth.finish", "ProviderAuth.replace", "ProviderAuth.logout", "ProviderAuth.refreshCommit", "ProviderAuth.load", "ProviderAuth.consoleReferencePath", "ProviderAuth.consoleVerification", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderAuth.optionalInferenceAuth", "ProviderAuth.defaultInferenceAgent", "ProviderAuth.codexAccountHeader", "ProviderAuth.validCodexAccount", "ProviderAuth.Contract", "ProviderProbe.subscriptionAudience", "ProviderProbe.usable", "ProviderProbe.effects"]
 "src/provider_probe.rs" = ["ProviderProbe.checks", "ProviderProbe.request", "ProviderProbe.transport", "ProviderProbe.endpointSuffix", "ProviderProbe.chooseBase", "ProviderProbe.savedAuth", "ProviderProbe.Platform", "ProviderProbe.requireEvidence", "ProviderProbe.diagnosticPreview", "ProviderProbe.responseDetail", "ProviderProbe.report", "ProviderProbe.effects", "ProviderProbe.Contract", "HeaderTemplate.expand", "ProviderAuth.clientIdentity"]
-"src/store.rs" = ["Adapter.DiskRep", "Adapter.afterCommit", "Adapter.FanOut", "Storage.load", "Storage.FirstOpenSpec", "Welcome.history", "Welcome.host", "Storage.writes", "App.Step", "Feed.appendFact", "Feed.stage", "Feed.commit", "Native.attachmentTexts", "Editing.redoPlan", "Editing.Stage", "Editing.stageIndex", "Editing.legacyReplay", "Fork.Plan", "Fork.commit", "Fork.inheritedContext", "FrontendSettings.load", "FrontendSettings.update", "FrontendSettings.Contract", "UserProfile.load", "UserProfile.update", "UserProfile.Contract", "ProviderAuth.commitBinding", "ProviderAuth.retainRuntimeBinding", "ProviderAuth.inferenceSession"]
-"src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.Answer", "Native.Completion.after", "Native.resolvedInbox", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession"]
+"src/store.rs" = ["Adapter.DiskRep", "Adapter.afterCommit", "Adapter.FanOut", "AgentDispatchRoute.LegacyFanOut.Apply", "AgentDispatchRoute.LegacyFanOut.invalid", "Storage.load", "Storage.FirstOpenSpec", "Welcome.history", "Welcome.host", "Storage.writes", "App.Step", "Feed.appendFact", "Feed.stage", "Feed.commit", "Native.attachmentTexts", "Editing.redoPlan", "Editing.Stage", "Editing.stageIndex", "Editing.legacyReplay", "Fork.Plan", "Fork.commit", "Fork.inheritedContext", "FrontendSettings.load", "FrontendSettings.update", "FrontendSettings.Contract", "UserProfile.load", "UserProfile.update", "UserProfile.Contract", "ProviderAuth.commitBinding", "ProviderAuth.retainRuntimeBinding", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.pureTask", "AgentWatchdog.Recovery.eligible", "AgentWatchdog.Recovery.facts", "AgentWatchdog.Recovery.Commit"]
+"src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.Answer", "Native.Completion.after", "Native.resolvedInbox", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.Attempt"]
 "src/config.rs" = ["Adapter.resolveMain", "Native.PlatformAssumptions", "Native.ProviderKind", "ProviderModels.valid", "ProviderModels.candidate", "ProviderModels.insert", "ProviderModels.add", "ProviderModels.Platform", "ProviderModels.migrateRequestDefaults", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
 "src/lib.rs" = ["Storage.Contract", "SessionModel.Contract", "ActiveSession.obtainCore", "ActiveSession.Contract", "Runtime.sessionFolder", "Runtime.nextSessionId", "Runtime.nextProjectId", "App.Step", "Runtime.View", "Native.previewAttachment", "CollaborationSpec.followRoute", "Editing.Contract", "Editing.activeRequests", "Editing.inputs", "Fork.Contract", "FrontendSettings.read", "FrontendSettings.update", "UserProfile.read", "UserProfile.update", "ProviderAuth.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderProbe.savedAuth", "ProviderProbe.Contract", "ProviderModels.commit", "ProviderModels.Contract"]

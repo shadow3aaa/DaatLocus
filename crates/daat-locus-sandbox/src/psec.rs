@@ -108,7 +108,10 @@ fn append_arg(command: &mut String, arg: &str) {
 
 static CREATION: Mutex<()> = Mutex::new(());
 
-pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
+pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box<dyn Process>> {
+    if transport == crate::Transport::Pty {
+        return Err(unsupported());
+    }
     if !plan
         .image
         .path
@@ -170,13 +173,18 @@ pub(super) fn launch(plan: &Plan) -> io::Result<Box<dyn Process>> {
     let mut process = BaseContainerRunner::new()
         .spawn(&request, &mut Logger::new(Mode::Buffer), StdioMode::Pipes)
         .map_err(|_| io::Error::other("Windows security environment refused the launch"))?;
-    drop(process.take_stdin());
+    if transport != crate::Transport::BrokerPipes {
+        drop(process.take_stdin());
+    }
     Ok(Box::new(SecurityProcess(process)))
 }
 
 struct SecurityProcess(Box<dyn SandboxProcess>);
 
 impl Process for SecurityProcess {
+    fn take_stdin(&mut self) -> Option<crate::Input> {
+        self.0.take_stdin()
+    }
     fn poll(&mut self) -> io::Result<Option<Exit>> {
         self.0.try_wait().map(|status| status.map(Exit::Code))
     }

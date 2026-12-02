@@ -1,10 +1,13 @@
 use crate::{
     appearance::{Appearance, chat_style},
     composer::composer,
-    host::with_backend,
+    host::{conversation_updates, with_backend},
     res::I18N,
 };
-use dl_backend::{Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode};
+use dl_backend::{
+    Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode, TerminalOutput,
+    TerminalStatus,
+};
 use std::sync::Arc;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -36,7 +39,8 @@ use tessera_foundation::{
 use tessera_ui::modifier::FocusModifierExt as _;
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, Dp, LayoutCoordinates, Modifier, RenderSlot,
-    State, accesskit::Role, provide_context, remember, remember_with_key, tessera, use_context,
+    State, accesskit::Role, launch_once, provide_context, remember, remember_with_key, tessera,
+    use_context,
 };
 
 pub(crate) fn attachment_label(id: u64) -> String {
@@ -72,6 +76,7 @@ pub(crate) fn conversation_content(child: RenderSlot) {
 enum RowKey {
     Owner(MessageKey),
     Core(u64, usize),
+    Terminal(u64, u64),
 }
 
 #[derive(Clone)]
@@ -195,6 +200,37 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let history = remember(|| {
         with_backend(|backend| conversation_rows(backend, core)).map_err(|e| e.to_string())
     });
+    let terminal = remember(|| Arc::new(Vec::new()));
+    let updates = remember(conversation_updates);
+    launch_once(async move {
+        let Some((backend, mut updates)) = updates.get() else {
+            return;
+        };
+        let mut previous = None;
+        loop {
+            let revision = *updates.borrow_and_update();
+            {
+                let Some(backend) = backend.upgrade() else {
+                    break;
+                };
+                let Ok(backend) = backend.lock() else { break };
+                if previous.is_none_or(|old: crate::host::ConversationRevision| {
+                    old.messages != revision.messages
+                }) {
+                    history.set(conversation_rows(&backend, core).map_err(|e| e.to_string()));
+                }
+                if previous.is_none_or(|old| {
+                    old.terminal != revision.terminal || old.messages != revision.messages
+                }) {
+                    terminal.set_if_changed(Arc::new(backend.terminal_output(core)));
+                }
+            }
+            previous = Some(revision);
+            if updates.changed().await.is_err() {
+                break;
+            }
+        }
+    });
     let scroll = remember(LazyListController::new);
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
@@ -216,8 +252,15 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let accepted = CallbackWith::new(move |(key, body): (u64, Body)| {
         history.with_mut(|result| {
             if let Ok(rows) = result {
-                Arc::make_mut(rows).push(MessageRow::Owner(((key, 0), Arc::new(body)), true));
-                scroll.with_mut(|s| s.scroll_to_item(rows.len() - 1, Dp::ZERO));
+                let index = rows
+                    .iter()
+                    .position(|row| row.key() == RowKey::Owner((key, 0)))
+                    .unwrap_or_else(|| {
+                        Arc::make_mut(rows)
+                            .push(MessageRow::Owner(((key, 0), Arc::new(body)), true));
+                        rows.len() - 1
+                    });
+                scroll.with_mut(|s| s.scroll_to_item(index, Dp::ZERO));
             }
         });
     });
@@ -296,9 +339,81 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     });
                 }
             }
+            let outputs = terminal.get();
+            let keys = outputs.clone();
+            list.items_with_key(
+                outputs.len(),
+                move |i| RowKey::Terminal(keys[i].generation, keys[i].serial),
+                move |i| {
+                    let outputs = outputs.clone();
+                    conversation_content(move || {
+                        terminal_row(outputs[i].clone());
+                    });
+                },
+            );
             conversation_content(move || {
                 composer(core, accepted);
             });
+        });
+}
+
+#[tessera]
+fn terminal_row(output: TerminalOutput) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let status = match output.status {
+        TerminalStatus::Starting => I18N.text("terminal-starting"),
+        TerminalStatus::Running => I18N.text("terminal-running"),
+        TerminalStatus::Draining => I18N.text("terminal-draining"),
+        TerminalStatus::Failed => I18N.text("terminal-failed"),
+        TerminalStatus::Exited => match (output.exit_code, output.signal) {
+            (Some(code), _) => {
+                I18N.format("terminal-exit-code", [("code", code.to_string().into())])
+            }
+            (_, Some(signal)) => I18N.format(
+                "terminal-exit-signal",
+                [("signal", signal.to_string().into())],
+            ),
+            _ => I18N.text("terminal-exited"),
+        },
+    };
+    let start = output
+        .output
+        .ceil_char_boundary(output.output.len().saturating_sub(8192));
+    let omitted = output.omitted_bytes + start as u64;
+    let body: String = output.output[start..]
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            '\r' => None,
+            '\u{1b}' => Some('\u{241b}'),
+            c if c.is_control() => Some('\u{fffd}'),
+            c => Some(c),
+        })
+        .collect();
+    column()
+        .modifier(Modifier::new().padding_all(Dp(8.0)))
+        .children(move || {
+            text(I18N.format(
+                "terminal-heading",
+                [
+                    ("serial", output.serial.to_string().into()),
+                    ("status", status.clone().into()),
+                ],
+            ))
+            .style(theme.typography.label_large);
+            if omitted != 0 || output.output_incomplete {
+                text(I18N.text("terminal-output-incomplete"))
+                    .color(theme.color_scheme.on_surface_variant)
+                    .style(theme.typography.body_small);
+            }
+            if let Some(error) = &output.error {
+                text(error.clone())
+                    .color(theme.color_scheme.error)
+                    .style(theme.typography.body_small);
+            }
+            if !body.is_empty() {
+                text(body.clone()).style(theme.typography.body_small);
+            }
         });
 }
 

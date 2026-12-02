@@ -58,6 +58,54 @@ inductive FanOut (d : Device) : State → State → Prop where
       Guard d t e → FanOut d s (e::t)
 def afterCommit (old next : State) (ok : Bool) := if ok then next else old
 
+/-- Terminal admission is not fan-out. All three facts refer to the same
+    call, and each guard sees the private prefix produced by the previous one. -/
+def callPrefix (s : State) (c : Call) (src : Turn) : State :=
+  .issue c :: .registerCall c :: .propose c src :: s
+
+def CallGuards (d : Device) (s : State) (c : Call) (src : Turn) : Prop :=
+  Guard d s (.propose c src) ∧
+  Guard d (.propose c src :: s) (.registerCall c) ∧
+  Guard d (.registerCall c :: .propose c src :: s) (.issue c)
+
+/-- Pure result of the call transaction. The host writer does not expose its
+    private kernel fold before commit. -/
+def callCommit (s : State) (c : Call) (src : Turn) (committed : Bool) : State × Option Call :=
+  if committed then (callPrefix s c src, some c) else (s, none)
+
+inductive InstallCall (d : Device) (s : State) (c : Call) (src : Turn)
+    (foreground : Bool) (generation captured : Nat) (committed : Bool) : State × Option Call → Prop where
+  | rejected : (foreground = false ∨ generation ≠ captured ∨ ¬ CallGuards d s c src) →
+      InstallCall d s c src foreground generation captured committed (s, none)
+  | attempted : foreground = true → generation = captured → CallGuards d s c src →
+      InstallCall d s c src foreground generation captured committed (callCommit s c src committed)
+
+/-- Reply and completion of the same Core result are one commit. A rejected
+    or interrupted inference may not leave a model answer without its result.
+    Failed results have no reply fact; an already recorded identical answer
+    needs only the completion. -/
+inductive CoreResult (d : Device) (s : State) (r : Request) (src : Turn) (out : Outcome) : State → Prop where
+  | reply (b : Body) : out = .success b →
+      Guard d s (.reply r b src) →
+      Guard d (.reply r b src :: s) (.publish r (.owner r.core) (.result out) src) →
+      CoreResult d s r src out (.publish r (.owner r.core) (.result out) src :: .reply r b src :: s)
+  | complete : Guard d s (.publish r (.owner r.core) (.result out) src) →
+      CoreResult d s r src out (.publish r (.owner r.core) (.result out) src :: s)
+
+/-- Observations of one SQLite transaction over the fact/feed encoding, on
+    an intact single-writer workspace. No other write intervenes between the
+    end of the transaction and the subsequent observation or reopen. -/
+structure FactJournal where
+  completed : State → State → Bool → Prop
+  visible : State → State → State → Prop
+  reopened : State → State → State → Prop
+
+structure SQLiteAssumptions (j : FactJournal) : Prop where
+  visibility : ∀ old staged ok read,
+    j.completed old staged ok → j.visible old staged read → read = afterCommit old staged ok
+  durability : ∀ old staged read,
+    j.completed old staged true → j.reopened old staged read → read = staged
+
 /-- An empty parallel answer cannot establish a join. Complete the invocation
     with failure rather than releasing a still-running request. -/
 def emptyFanOutResult := Outcome.failure "The model returned no subtasks."
@@ -70,6 +118,33 @@ structure Contract (d : Device) : Prop where
   historyBound : ∀ c k rs, (priorTurns c k rs).length ≤ 12
   batch : ∀ {s t}, Reach (model d) s → FanOut d s t →
     afterCommit s t false = s ∧ Reach (model d) (afterCommit s t true)
+  callAbort : ∀ {s c src fg gen captured result},
+    InstallCall d s c src fg gen captured false result → result = (s, none)
+  callDispatch : ∀ {s c src fg gen captured committed next send}, Reach (model d) s →
+    InstallCall d s c src fg gen captured committed (next, some send) →
+    fg = true ∧ gen = captured ∧ committed = true ∧ send = c ∧
+      next = callPrefix s c src ∧ Reach (model d) next ∧ permit next send = false
+  callDispatchDurable : ∀ {s c src fg gen captured committed next send read} (j : FactJournal),
+    SQLiteAssumptions j → Reach (model d) s →
+    InstallCall d s c src fg gen captured committed (next, some send) →
+    j.completed s (callPrefix s c src) committed → j.reopened s (callPrefix s c src) read →
+    read = next ∧ .issue send ∈ read
+  coreResult : ∀ {s r src out t}, Reach (model d) s → CoreResult d s r src out t →
+    afterCommit s t false = s ∧ Reach (model d) (afterCommit s t true)
+
+private theorem callDispatchProof {d s c src fg gen captured committed next send} (reach : Reach (model d) s)
+    (h : InstallCall d s c src fg gen captured committed (next, some send)) :
+    fg = true ∧ gen = captured ∧ committed = true ∧ send = c ∧
+      next = callPrefix s c src ∧ Reach (model d) next ∧ permit next send = false := by
+  cases committed with
+  | false => cases h <;> contradiction
+  | true =>
+    cases h with
+    | attempted up same guards =>
+      have proposed := Reach.next reach (e := .propose c src) ⟨guards.1, rfl⟩
+      have registered := Reach.next proposed (e := .registerCall c) ⟨guards.2.1, rfl⟩
+      have issued := Reach.next registered (e := .issue c) ⟨guards.2.2, rfl⟩
+      exact ⟨up, same, rfl, rfl, rfl, issued, by simp [callPrefix, permit]⟩
 
 theorem verified (d : Device) : Contract d := by
   constructor
@@ -81,5 +156,17 @@ theorem verified (d : Device) : Contract d := by
     induction batch with
     | empty => exact rs
     | append _ _ g ih => exact .next ih ⟨g,rfl⟩
+  · intro s c src fg gen captured result h
+    cases h <;> rfl
+  · exact callDispatchProof
+  · intro s c src fg gen captured committed next send read j laws reach installed write reopened
+    obtain ⟨_, _, rfl, rfl, rfl, _, _⟩ := callDispatchProof reach installed
+    have same := laws.durability _ _ _ write reopened
+    exact ⟨same, same.symm ▸ List.Mem.head _⟩
+  · intro s r src out t before staged
+    refine ⟨rfl, ?_⟩
+    cases staged with
+    | reply b _ reply publish => exact .next (.next before ⟨reply, rfl⟩) ⟨publish, rfl⟩
+    | complete publish => exact .next before ⟨publish, rfl⟩
 
 end DL.Runtime.Adapter

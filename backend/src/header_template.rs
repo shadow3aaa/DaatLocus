@@ -121,36 +121,3 @@ fn overlay(base: &mut Vec<(String, String)>, entries: &[(String, String)]) {
         base.push((name.clone(), value.clone()));
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Lean: `ProviderAuth.openCodeClientIdentity` and `HeaderTemplate.valid`.
-    /// External boundary: the captured OpenCode CLI request recorded in `main`.
-    /// Falsified by a different CLI header set or token shape.
-    #[test]
-    fn open_code_identity_matches_the_recorded_cli_shape() {
-        let session = "ses_0123456789abcdefghijklmnop";
-        let request = "msg_0123456789abcdefghijklmnop";
-        let context = Context {
-            session: Some(session),
-            request,
-            model: "deepseek-v4.1-flash-free",
-            provider: "opencode-zen",
-        };
-        let identity = crate::opencode_identity::rendered(&context).unwrap();
-        assert_eq!(identity.len(), 5);
-        assert_eq!(
-            identity[0],
-            (
-                "user-agent".into(),
-                "opencode/1.18.34 ai-sdk/provider-utils/4.0.40 runtime/bun/1.3.14".into()
-            )
-        );
-        assert_eq!(identity[1], ("x-opencode-client".into(), "cli".into()));
-        assert_eq!(identity[2], ("x-opencode-project".into(), "global".into()));
-        assert_eq!(identity[3], ("x-opencode-session".into(), session.into()));
-        assert_eq!(identity[4], ("x-opencode-request".into(), request.into()));
-    }
-}

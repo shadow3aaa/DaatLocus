@@ -161,6 +161,447 @@ structure Contract : Prop where
   reconnectFresh : ∀ s out send, connect (disconnect s).1 = some (out, send) →
     out.epoch = s.epoch + 1 ∧ out.pending = [] ∧ send = .initialize 1 supported
 
+namespace StdioHost
+
+open AgentTool (Owner)
+
+/-- The first host slice is explicitly operated and does not grant model or
+    Router authority. One application authorizes one exact tool invocation,
+    including its argument object. Approval is not an execution command. -/
+structure Scope where
+  owner : Owner
+  server : Nat
+  epoch : Nat
+  revision : Nat
+  name : String
+  arguments : Value
+
+inductive Status where | pending | approved | denied | issued | unknown | settled
+  deriving DecidableEq
+
+structure Row where
+  id : Nat
+  scope : Scope
+  reason : String
+  status : Status
+
+def current (s : Connection) (scope : Scope) : Bool :=
+  s.phase == .ready && s.server == scope.server && s.epoch == scope.epoch && s.catalogRevision == scope.revision &&
+    s.catalog.any (fun t => t.name == scope.name && AgentTool.validates 32 t.input scope.arguments)
+
+def review (s : Connection) (live : Owner → Bool) (row : Row) (approve : Bool) : Row :=
+  if row.status == .pending then
+    {row with status := if approve && live row.scope.owner && current s row.scope then .approved else .denied}
+  else row
+
+def issue (s : Connection) (live : Owner → Bool) (row : Row) (core : Actor)
+    (committed : Bool) : Row × Option Scope :=
+  if committed && row.status == .approved && row.scope.owner.session == core &&
+      live row.scope.owner && current s row.scope then
+    ({row with status := .issued}, some row.scope)
+  else (row, none)
+
+def retire (row : Row) : Row :=
+  if row.status == .issued then {row with status := .unknown} else row
+
+def accepts (generation captured epoch replyEpoch rpc replyRpc : Nat) (row : Row) : Bool :=
+  generation == captured && epoch == replyEpoch && row.scope.epoch == epoch && rpc == replyRpc &&
+    row.status == .issued
+
+def settle (generation captured epoch replyEpoch rpc replyRpc : Nat) (row : Row)
+    (result : Except Value Value) : Option (Row × Except Value Value) :=
+  if accepts generation captured epoch replyEpoch rpc replyRpc row then
+    some ({row with status := .settled}, result)
+  else none
+
+/-- A host launch reserves a fresh durable epoch before creating the child.
+    No process, outstanding RPC, or catalog is restored from this counter. -/
+def maxEpoch : Nat := Thread.maxId
+def nextEpoch (durable : Nat) : Option Nat := if durable < maxEpoch then some (durable + 1) else none
+
+def rpcTimeoutMs : Nat := 30000
+def maxFrameBytes : Nat := 262144
+def maxCallBytes : Nat := 16384
+
+/-- A deliberately closed first profile: both schemas must decode, argument
+    and structured success values are checked locally. Unusable definitions
+    do not become callable. The wire-side name set still includes them for
+    duplicate detection across pages. RPC/tool errors are receipts, not
+    authority to retry. Unsupported or malformed reply data supplies none. -/
+def checkedSuccess (schema : Schema) (value : Value) : Option (Except Value Value) :=
+  if AgentTool.validates 32 schema value then some (.ok value) else none
+
+/-- Non-trivial port observation: independently launched SDK peers return a
+    newline-framed response through the pipe pair of that exact child, even
+    when a replacement child reuses request IDs. Stdout is protocol only. -/
+structure PipePort where
+  observed : Nat → Nat → String → Prop
+  emitted : Nat → Nat → String → Prop
+
+structure PipeAssumptions (p : PipePort) : Prop where
+  childBound : ∀ epoch rpc frame, p.observed epoch rpc frame → p.emitted epoch rpc frame
+
+/-- Interoperability with an installed, tools-capable peer: its handshake,
+    final catalog page and structured call result are observed on the child
+    transport, not manufactured by the DL writer. -/
+structure SdkPort where
+  handshake : Nat → Version → Bool → Prop
+  paged : Nat → List String → Prop
+  toolResult : Nat → Nat → String → Prop
+
+structure SdkAssumptions (p : SdkPort) (epoch rpc : Nat) (names : List String) (structured : String) : Prop where
+  negotiated : p.handshake epoch supported true
+  catalog : p.paged epoch names
+  returned : p.toolResult epoch rpc structured
+
+structure Contract : Prop where
+  reviewInert : ∀ s live row approve,
+    (review s live row approve).scope = row.scope ∧ (review s live row approve).id = row.id
+  exactIssue : ∀ s live row core ok next scope, issue s live row core ok = (next, some scope) →
+    ok = true ∧ next.status = .issued ∧ scope = row.scope ∧ scope.owner.session = core ∧
+      live scope.owner = true ∧ current s scope = true
+  noReplay : ∀ s live row core ok,
+    row.status = .issued → (issue s live (retire row) core ok).2 = none
+  fenced : ∀ generation captured epoch old rpc reply row,
+    (generation ≠ captured ∨ epoch ≠ old ∨ rpc ≠ reply) →
+    accepts generation captured epoch old rpc reply row = false
+  retiredRejects : ∀ g c e old q reply row value, row.status = .issued →
+    settle g c e old q reply (retire row) value = none
+  freshEpoch : ∀ before after, nextEpoch before = some after → before < after ∧ after ≤ maxEpoch
+  validSuccess : ∀ schema value result, checkedSuccess schema value = some result →
+    AgentTool.validates 32 schema value = true ∧ result = .ok value
+
+theorem verified : Contract := by
+  constructor
+  · intro s live row a; unfold review; split <;> exact ⟨rfl,rfl⟩
+  · intro s live row core ok next scope h
+    unfold issue at h
+    split at h <;> try (have bad := congrArg Prod.snd h; contradiction)
+    rename_i yes
+    cases h
+    simp only [Bool.and_eq_true, beq_iff_eq] at yes
+    exact ⟨yes.1.1.1.1, rfl, rfl, yes.1.1.2, yes.1.2, yes.2⟩
+  · intros s live row core ok issued; simp [issue, retire, issued]
+  · intro g c e old rpc reply row bad
+    rcases bad with bad | bad | bad <;> simp [accepts, bad]
+  · intro g c e old q reply row value issued
+    simp [settle, accepts, retire, issued]
+  · intro before after h
+    unfold nextEpoch at h
+    split at h <;> try contradiction
+    cases h
+    omega
+  · intro schema value result h
+    unfold checkedSuccess at h
+    split at h <;> try contradiction
+    cases h
+    exact ⟨by assumption, rfl⟩
+
+end StdioHost
+
+namespace StreamableHttp
+
+structure Binding where
+  endpoint : String
+  epoch : Nat
+  session : Option String
+  deriving DecidableEq
+
+inductive Purpose where
+  | initialize | request (rpc : Nat) | notification | response
+  deriving DecidableEq
+
+def Purpose.expected : Purpose → Option Nat
+  | .initialize => some 1
+  | .request q => some q
+  | _ => none
+
+def protocolHeader : Purpose → Option Version
+  | .initialize => none
+  | _ => some supported
+
+def sessionHeader (binding : Binding) : Purpose → Option String
+  | .initialize => none
+  | _ => binding.session
+
+def validSession (value : String) : Bool :=
+  !value.isEmpty && value.utf8ByteSize ≤ 4096 &&
+    value.toList.all (fun c => c.toNat ≥ 0x21 && c.toNat ≤ 0x7e)
+
+/-- Normalized host-supplied URL only; plaintext is limited to loopback IPs.
+    Userinfo, query strings and fragments are not accepted as credentials. -/
+def endpointAllowed (https http loopback hasUserinfo hasQuery hasFragment : Bool) : Bool :=
+  (https || (http && loopback)) && !hasUserinfo && !hasQuery && !hasFragment
+
+inductive Bootstrap where | initializing | awaitingInitializedAck | discovering
+  deriving DecidableEq
+
+def startCatalog (phase : Bootstrap) (epoch ackEpoch status : Nat) : Option (Bootstrap × Send) :=
+  if phase == .awaitingInitializedAck && epoch == ackEpoch && status == 202 then
+    some (.discovering, .listTools 2 none)
+  else none
+
+inductive Frame where
+  | serverMessage
+  | reply (rpc : Nat)
+
+inductive Encoding where | json | eventStream
+
+/-- A POST response cannot settle another POST's invocation, even within the
+    same HTTP session. Only an SSE stream carrying a non-initialize request
+    may deliver intervening server messages. Redirects are never followed. -/
+def admit (expected actual : Binding) (purpose : Purpose) (encoding : Encoding) (frame : Frame) : Bool :=
+  expected == actual && match frame with
+  | .reply rpc => purpose.expected == some rpc
+  | .serverMessage => match encoding, purpose with
+    | .eventStream, .request _ => true
+    | _, _ => false
+
+def expires (binding : Binding) (purpose : Purpose) (status : Nat) : Bool :=
+  status == 404 && (sessionHeader binding purpose).isSome
+
+/-- A 404 for a session creates a new initialization, never another tool POST.
+    The writer retires outstanding sends before installing this new binding.
+    Transport failure without an expiry response does not trigger a retry. -/
+def replacement (binding : Binding) (purpose : Purpose) (status : Nat) : Option (Binding × Purpose) := do
+  if !expires binding purpose status then none else
+  let epoch ← StdioHost.nextEpoch binding.epoch
+  pure ({binding with epoch, session := none}, .initialize)
+
+def maxBodyBytes : Nat := 1048576
+def maxSends : Nat := 24
+
+structure PeerPort where
+  received : Binding → Purpose → Encoding → Frame → Prop
+  emittedFor : Binding → Purpose → Encoding → Frame → Prop
+  expiredResponse : Binding → Prop
+  sessionWasExpired : Binding → Prop
+
+/-- Observe both independent SDK server encodings against a sessionful route.
+    Wire attribution is about the actual HTTP exchange, not IDs in JSON. -/
+structure PeerAssumptions (p : PeerPort) : Prop where
+  postBound : ∀ b q e f, p.received b q e f → p.emittedFor b q e f
+  expiry : ∀ b, p.expiredResponse b → p.sessionWasExpired b
+
+structure Contract : Prop where
+  replyExact : ∀ expected actual purpose encoding rpc,
+    admit expected actual purpose encoding (.reply rpc) = true →
+    expected = actual ∧ purpose.expected = some rpc
+  serverMessages : ∀ expected actual purpose encoding,
+    admit expected actual purpose encoding .serverMessage = true →
+    expected = actual ∧ ∃ q, purpose = .request q ∧ (match encoding with | .eventStream => True | .json => False)
+  freshAfterExpiry : ∀ binding purpose status next action,
+    replacement binding purpose status = some (next, action) →
+    status = 404 ∧ (sessionHeader binding purpose).isSome = true ∧ next.endpoint = binding.endpoint ∧
+    binding.epoch < next.epoch ∧ next.session = none ∧ action = .initialize ∧
+    sessionHeader next action = none ∧ protocolHeader action = none
+  noInitExpiryLoop : ∀ b status, replacement b .initialize status = none
+  noPlaintextRemote : ∀ http u q f, endpointAllowed false http false u q f = false
+  waitForInitialization : ∀ phase epoch observed status next action,
+    startCatalog phase epoch observed status = some (next, action) →
+    phase = .awaitingInitializedAck ∧ epoch = observed ∧ status = 202 ∧
+    next = .discovering ∧ action = .listTools 2 none
+  noReplayOnExpiry : ∀ peer live row core ok, row.status = .issued →
+    (StdioHost.issue peer live (StdioHost.retire row) core ok).2 = none
+
+theorem verified : Contract := by
+  constructor
+  · intro expected actual purpose encoding rpc h
+    simpa [admit, Bool.and_eq_true, beq_iff_eq] using h
+  · intro expected actual purpose encoding h
+    cases encoding <;> cases purpose <;> simp_all [admit]
+  · intro binding purpose status next action h
+    unfold replacement at h
+    split at h <;> try contradiction
+    rename_i active
+    cases fresh : StdioHost.nextEpoch binding.epoch with
+    | none => simp [fresh] at h
+    | some epoch =>
+      simp [fresh] at h
+      obtain ⟨rfl, rfl⟩ := h
+      have reason : expires binding purpose status = true := by
+        cases e : expires binding purpose status <;> simp_all
+      simp only [expires, Bool.and_eq_true, beq_iff_eq] at reason
+      exact ⟨reason.1, reason.2, rfl, (StdioHost.verified.freshEpoch _ _ fresh).1, rfl, rfl, rfl, rfl⟩
+  · intros; simp [replacement, expires, sessionHeader]
+  · intros; simp [endpointAllowed]
+  · intro phase epoch observed status next action h
+    unfold startCatalog at h
+    split at h <;> try contradiction
+    rename_i ready
+    cases h
+    simp only [Bool.and_eq_true, beq_iff_eq] at ready
+    exact ⟨ready.1.1, ready.1.2, ready.2, rfl, rfl⟩
+  · exact StdioHost.verified.noReplay
+
+end StreamableHttp
+
+namespace WorkerNative
+
+open StdioHost
+
+structure Ticket where
+  request : Request
+  turn : Turn
+  generation : Nat
+
+structure Reply where
+  alias : String
+  arguments : Value
+
+def alias (id : Nat) : String := "dl_mcp_" ++ toString id
+
+def child : Request → Bool
+  | .root .. => false
+  | .child .. => true
+
+/-- Host-only approvals do not consent to sending arguments to a model. -/
+def offerable (peer : Connection) (ticket : Ticket) (row : Row) (workerApproved : Bool) : Bool :=
+  workerApproved && child ticket.request && row.status == .approved && row.scope.owner.session == ticket.request.core &&
+    row.scope.owner.worker == ticket.turn.actor && current peer row.scope
+
+/-- Lookup in the actual offer snapshot first, then consult the same
+    immutable approval under the writer. Compare decoded JSON values (no
+    coercion or duplicate keys); the send uses the durable row, not the reply.
+    `owned` also checks the foreground live turn, lineage and Session. -/
+noncomputable def admit (peer : Connection) (ticket : Ticket) (generation : Nat)
+    (owned : Bool) (offered : List Nat) (row : Row) (workerApproved : Bool) (reply : Reply) : Bool := by
+  classical
+  exact owned && ticket.generation == generation && offered.contains row.id &&
+    offerable peer ticket row workerApproved && reply.alias == alias row.id && decide (reply.arguments = row.scope.arguments)
+
+inductive WorkerCommit where
+  | unchanged
+  | issued (row : Row) (request : Request) (send : Scope)
+
+/-- Attach the Worker request and mark the original approval issued in one
+    transaction. Only successful commit creates the send capability. -/
+noncomputable def commitCall (peer : Connection) (ticket : Ticket) (generation : Nat)
+    (owned : Bool) (offered : List Nat) (row : Row) (workerApproved : Bool) (reply : Reply) (committed : Bool) : WorkerCommit :=
+  if committed && admit peer ticket generation owned offered row workerApproved reply then
+    .issued {row with status := .issued} ticket.request row.scope
+  else .unchanged
+
+def maxOffers : Nat := 8
+def maxPerRequest : Nat := 8
+def maxReceiptBytes : Nat := 8192
+
+inductive Resume where | awaitReceipt | outcomeUnknown | returnReceipt | invalid
+
+/-- Recovery consults only the durable association. No response state can
+    return a send command or recreate the original captured Actor turn. -/
+def resume : Status → Resume
+  | .issued => .awaitReceipt
+  | .unknown => .outcomeUnknown
+  | .settled => .returnReceipt
+  | _ => .invalid
+
+inductive Wire where | chatCompletions | messages | responses | codexEvents
+  deriving DecidableEq
+
+/-- Correlation IDs are all from decoded Provider calls, never MCP RPC IDs.
+    A completed invocation is eligible for disclosure only to the same
+    Provider, model, wire and effective inference endpoint. Old rows without
+    an endpoint have no authority to disclose. The Provider may reject a request. -/
+structure ProviderBinding where
+  provider : String
+  model : String
+  wire : Wire
+  endpoint : Option String := none
+  deriving DecidableEq
+
+def nativeHistory (captured current : ProviderBinding) : Bool :=
+  captured.endpoint.isSome && captured == current
+
+/-- Digest of the canonical POST URL, not the configured name or OAuth base
+    before route resolution. The digest avoids persisting the raw URL. -/
+structure EndpointPort where
+  identity : String → String
+
+structure EndpointAssumptions (p : EndpointPort) (captured current : String) : Prop where
+  noCollision : p.identity captured = p.identity current → captured = current
+
+def bindEndpoint (p : EndpointPort) (binding : ProviderBinding) (target : String) : ProviderBinding :=
+  { binding with endpoint := some (p.identity target) }
+
+/-- Prepare the actual transport target once, then use it both to construct
+    the binding and to send. Denied history contributes neither arguments nor
+    a receipt, including to ordinary context. -/
+def disclose (old now : ProviderBinding) (arguments result : Value) : Option (Value × Value) :=
+  if nativeHistory old now then some (arguments,result) else none
+
+def continuationAllowed (history : List ProviderBinding) (current : ProviderBinding) : Bool :=
+  history.all (nativeHistory · current)
+
+theorem continuationContainsOnlyBound {history current old}
+    (allowed : continuationAllowed history current = true) (member : old ∈ history) :
+    nativeHistory old current = true :=
+  List.all_eq_true.mp allowed old member
+
+/-- Chat Completions must leave native tool selection available. The Worker
+    still validates ordinary text answers locally; provider JSON-object mode
+    is not part of admission and is disabled while an MCP offer is present. -/
+def forceTextJson (mcpOffers : Nat) : Bool := mcpOffers == 0
+
+structure ProviderPort where
+  offered : ProviderBinding → String → Prop
+  selected : ProviderBinding → String → Value → String → Prop
+  returned : ProviderBinding → String → Prop
+  accepted : ProviderBinding → String → Prop
+
+structure ProviderAssumptions (p : ProviderPort) : Prop where
+  /-- Native tool support on a configured route must be observed at the
+      Provider, including acceptance of a matched tool-result continuation. -/
+  continuation : ∀ binding name args callId, p.offered binding name →
+    p.selected binding name args callId → p.returned binding callId → p.accepted binding callId
+
+structure Contract : Prop where
+  exact : ∀ p t g own offered row consent reply ok next request send,
+    commitCall p t g own offered row consent reply ok = .issued next request send →
+    ok = true ∧ own = true ∧ t.generation = g ∧ row.id ∈ offered ∧
+    consent = true ∧ child t.request = true ∧ row.status = .approved ∧ next.status = .issued ∧
+    send = row.scope ∧ request = t.request ∧ send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
+    current p send = true ∧ reply.alias = alias row.id ∧ reply.arguments = send.arguments
+  rollback : ∀ p t g own offered row consent reply, commitCall p t g own offered row consent reply false = .unchanged
+  cannotReuse : ∀ p t g own offered row consent reply ok,
+    row.status ≠ .approved → commitCall p t g own offered row consent reply ok = .unchanged
+  hostOnly : ∀ p t g own offered row reply ok,
+    commitCall p t g own offered row false reply ok = .unchanged
+  retiredDoesNotResume : ∀ row, row.status = .issued → resume (StdioHost.retire row).status = .outcomeUnknown
+  historyBound : ∀ old now, nativeHistory old now = true → old = now
+  legacyWithheld : ∀ old now args result, old.endpoint = none → disclose old now args result = none
+  changedWithheld : ∀ p a b, EndpointAssumptions p a b → ∀ old now args result, a ≠ b →
+    disclose (bindEndpoint p old a) (bindEndpoint p now b) args result = none
+  toolsWithoutTextConstraint : ∀ n, 0 < n → forceTextJson n = false
+
+theorem verified : Contract := by
+  constructor
+  · intro p t g own offered row consent reply ok next request send h
+    unfold commitCall at h
+    split at h <;> try contradiction
+    rename_i yes
+    cases h
+    simp only [admit, offerable, Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem, decide_eq_true_eq] at yes
+    obtain ⟨ok, ⟨⟨⟨⟨own, gen⟩, mem⟩, scope⟩, name⟩, args⟩ := yes
+    obtain ⟨⟨⟨⟨⟨consent, worker⟩, approved⟩, session⟩, actor⟩, cur⟩ := scope
+    exact ⟨ok, own, gen, mem, consent, worker, approved, rfl, rfl, rfl, session, actor, cur, name, args⟩
+  · intros; simp [commitCall]
+  · intro p t g own offered row consent reply ok no; simp [commitCall, admit, offerable, no]
+  · intros; simp [commitCall, admit, offerable]
+  · intro row issued; simp [StdioHost.retire, issued, resume]
+  · intro old now h; exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+  · intro old now args result h; simp [disclose,nativeHistory,h]
+  · intro p a b laws old now args result changed
+    have different : bindEndpoint p old a ≠ bindEndpoint p now b := by
+      intro same
+      apply changed
+      apply laws.noCollision
+      simpa [bindEndpoint] using congrArg ProviderBinding.endpoint same
+    simp [disclose,nativeHistory,different]
+  · intro n nonempty; simp [forceTextJson, Nat.ne_of_gt nonempty]
+
+end WorkerNative
+
 end DL.AgentMcp
 
 namespace DL.AgentGithub
@@ -275,5 +716,159 @@ structure Contract : Prop where
     ∀ other, other ≠ c.id → out.cursor other = s.cursor other
   postNeedsGrant : ∀ c rev gs owner pull spec body, postAllowed c rev gs owner pull spec body = true →
     AgentTool.permits gs owner (toolId c rev .postComment) (required pull .postComment) = true ∧ spec = false
+
+namespace NativeIngress
+
+structure Binding where
+  core : Actor
+  connection : Nat
+  instanceId : Nat
+  repository : Nat
+  apiBase : String
+  deriving DecidableEq
+
+structure Candidate where
+  repository : Nat
+  associatedRepository : Nat
+  number : Nat
+  kind : Kind
+  object : Nat
+  revision : String
+  body : String
+
+def maxItems : Nat := 32
+def apiWindow : Nat := 20
+def maxPayload : Nat := 2097152
+
+def fixedBinding (stored proposed : Option Binding) : Bool :=
+  stored.isNone || stored == proposed
+
+def authenticatedWebhook (hasSecret signatureVerified withinLimit : Bool) : Bool :=
+  hasSecret && signatureVerified && withinLimit
+
+/-- Source-specific decoders supply both repository anchors. For API these
+    are the requested numeric repository and the response's PR base repo;
+    for PR/review/check webhooks use the signed repo and the signed PR ref.
+    Issue comments require the signed PR marker and use that issue's repo. -/
+def normalize (binding : Binding) (row : Candidate) : Option Event :=
+  if row.repository == binding.repository && row.associatedRepository == binding.repository &&
+      row.number > 0 && row.object > 0 && !row.revision.isEmpty && !row.body.isEmpty then
+    some ⟨binding.connection, ⟨binding.instanceId, binding.repository, row.number⟩,
+      row.kind, row.object, row.revision, row.body⟩
+  else none
+
+/-- Both PR decoders use the same policy for identity. The authenticated
+    timestamp, head SHA, state and draft flag describe a snapshot (not the
+    delivery attempt or action string). -/
+def pullRevision (updated head state : String) (draft : Bool) : String :=
+  updated ++ "/" ++ head ++ "/" ++ state ++ "/" ++ (if draft then "draft" else "ready")
+
+structure IngressKey where
+  core : Actor
+  event : EventKey
+  deriving DecidableEq
+
+def scopedKey (binding : Binding) (observed : Event) : IngressKey := ⟨binding.core, key observed⟩
+
+def stage (expected captured : Binding) (generation capturedGeneration : Nat)
+    (active authenticated : Bool) (items : List Candidate) : Option (List Event) := do
+  if expected == captured && generation == capturedGeneration && active && authenticated &&
+      items.length ≤ maxItems then items.mapM (normalize expected) else none
+
+structure Journal where
+  seen : List IngressKey := []
+  triggers : List (Actor × Event) := []
+
+def add (binding : Binding) (s : Journal) (e : Event) : Journal :=
+  let k := scopedKey binding e
+  if s.seen.contains k then s else
+    { seen := k :: s.seen, triggers := s.triggers ++ [(binding.core, e)] }
+
+def commit (s : Journal) (binding : Binding) (staged : Option (List Event)) (ok : Bool) : Journal :=
+  if ok then (staged.map (fun rows => rows.foldl (add binding) s)).getD s else s
+
+/-- A REST poll reads one bounded page per host request. `none` starts a
+    fresh sweep. Page numbers are traversal state, not a consistent snapshot
+    of a changing repository. Signed webhooks do not modify this cursor. -/
+def pageNumber (cursor : Option Nat) : Nat := cursor.getD 1
+
+def validNext (previous next : Option Nat) (count : Nat) : Bool :=
+  count ≤ apiWindow && (match next with
+  | none => true
+  | some n => count > 0 && n == pageNumber previous + 1 && n ≤ 9223372036854775807)
+
+def commitPoll (s : Journal) (binding : Binding) (current previous next : Option Nat)
+    (staged : Option (List Event)) (ok : Bool) : Option (Journal × Option Nat) := do
+  let items ← staged
+  if ok && current == previous && validNext previous next items.length then
+    some (commit s binding (some items) true, next) else none
+
+/-- Network/codec boundary. Authenticate bytes before decoding; signature
+    verification itself is not a predicate supplied by models. GitHub TLS
+    responses for numeric repo routes have corresponding PR base IDs.
+    Neither platform property replaces normalization or deduplication. -/
+structure ExternalPort where
+  platformSigned : Binding → ByteArray → ByteArray → Prop
+  verified : Binding → ByteArray → ByteArray → Prop
+  receivedRest : Binding → List Candidate → Prop
+  baseScoped : Binding → List Candidate → Prop
+
+structure ExternalAssumptions (p : ExternalPort) : Prop where
+  realDelivery : ∀ b body tag, p.platformSigned b body tag → p.verified b body tag
+  restIdentity : ∀ b items, p.receivedRest b items → p.baseScoped b items
+
+structure Contract : Prop where
+  normalizedScope : ∀ b c e, normalize b c = some e →
+    c.repository = b.repository ∧ c.associatedRepository = b.repository ∧ e.connection = b.connection ∧
+    e.pull.instanceId = b.instanceId ∧ e.pull.repositoryId = b.repository ∧ e.pull.number = c.number ∧
+    e.objectId = c.object ∧ e.revision = c.revision
+  staleOrUnauthenticated : ∀ expected captured gen old active authenticated items,
+    (expected ≠ captured ∨ gen ≠ old ∨ active = false ∨ authenticated = false) →
+    stage expected captured gen old active authenticated items = none
+  rejectedPageAtomic : ∀ s b, commit s b none true = s
+  failedCommitAtomic : ∀ s b rows, commit s b rows false = s
+  duplicateInert : ∀ s b e, scopedKey b e ∈ s.seen → add b s e = s
+  sameObjectSameKey : ∀ a b x y, a.core = b.core → key x = key y → scopedKey a x = scopedKey b y
+  isolatedSession : ∀ a b x y, a.core ≠ b.core → scopedKey a x ≠ scopedKey b y
+  noRebind : ∀ stored proposed, fixedBinding (some stored) (some proposed) = true → stored = proposed
+  verifyBeforeDecode : ∀ secret signature size, authenticatedWebhook secret signature size = true →
+    secret = true ∧ signature = true ∧ size = true
+  pollAtomic : ∀ s b current previous next staged ok out saved,
+    commitPoll s b current previous next staged ok = some (out, saved) →
+    ∃ items, staged = some items ∧ ok = true ∧ current = previous ∧
+      validNext previous next items.length = true ∧ out = commit s b staged true ∧ saved = next
+
+theorem verified : Contract := by
+  constructor
+  · intro b c e h
+    unfold normalize at h
+    split at h <;> try contradiction
+    rename_i guard
+    cases h
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guard
+    exact ⟨guard.1.1.1.1.1, guard.1.1.1.1.2, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · intro expected captured gen old active authenticated items no
+    rcases no with bad | bad | bad | bad <;> simp [stage, bad]
+  · intros; rfl
+  · intros; rfl
+  · intro s b e h; simp [add, h]
+  · intro a b x y owner id; simp [scopedKey, owner, id]
+  · intro a b x y different h; exact different (congrArg IngressKey.core h)
+  · intro stored proposed h; simpa [fixedBinding] using h
+  · intro secret signature size h
+    simp [authenticatedWebhook, Bool.and_eq_true] at h
+    exact ⟨h.1.1, h.1.2, h.2⟩
+  · intro s b current previous next staged ok out saved h
+    cases staged with
+    | none => simp [commitPoll] at h
+    | some items =>
+      simp only [commitPoll, bind, Option.bind] at h
+      split at h <;> try contradiction
+      rename_i guard
+      cases h
+      simp only [Bool.and_eq_true, beq_iff_eq] at guard
+      exact ⟨items, rfl, guard.1.1, guard.1.2, guard.2, rfl, rfl⟩
+
+end NativeIngress
 
 end DL.AgentGithub

@@ -240,12 +240,23 @@ impl Exit {
 }
 
 pub type Output = Box<dyn Read + Send>;
+pub type Input = Box<dyn io::Write + Send>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Pipes,
+    BrokerPipes,
+    Pty,
+}
 
 trait Process: Send {
     fn poll(&mut self) -> io::Result<Option<Exit>>;
     fn stop(&mut self) -> io::Result<()>;
     fn take_stdout(&mut self) -> Option<Output>;
     fn take_stderr(&mut self) -> Option<Output>;
+    fn take_stdin(&mut self) -> Option<Input> {
+        None
+    }
 }
 
 pub struct Child {
@@ -260,8 +271,16 @@ impl Child {
     /// Windows uses the OS account's default environment. Drain both output
     /// pipes concurrently when observing a child.
     pub fn spawn(policy: &Policy, invocation: Invocation) -> io::Result<Self> {
+        Self::spawn_with_transport(policy, invocation, Transport::Pipes)
+    }
+
+    pub fn spawn_with_transport(
+        policy: &Policy,
+        invocation: Invocation,
+        transport: Transport,
+    ) -> io::Result<Self> {
         let plan = Plan::compile(policy, invocation)?;
-        let process = native::launch(&plan)?;
+        let process = native::launch(&plan, transport)?;
         Ok(Self {
             process,
             state: State::Owned,
@@ -291,6 +310,10 @@ impl Child {
 
     pub fn take_stdout(&mut self) -> Option<Output> {
         self.process.take_stdout()
+    }
+
+    pub fn take_stdin(&mut self) -> Option<Input> {
+        self.process.take_stdin()
     }
 
     pub fn take_stderr(&mut self) -> Option<Output> {

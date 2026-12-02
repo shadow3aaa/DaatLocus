@@ -234,6 +234,34 @@ def fixedInference : Native.ProviderKind → Option String
 def inferenceBase (kind : Native.ProviderKind) (configured : String) : String :=
   (fixedInference kind).getD configured
 
+def codexAccountHeaderName : String := "chatgpt-account-id"
+
+def validCodexAccount (account : String) : Bool :=
+  !account.isEmpty && account.utf8ByteSize ≤ 256 &&
+    account.toList.all (fun c => 33 ≤ c.toNat && c.toNat ≤ 126)
+
+/-- `resolved` is the account field of the same captured OAuth credential as
+    the bearer token, after resolution/renewal. Never infer it from a request
+    option, a configured base, or a token string. An absent or invalid field
+    leaves the header absent; API-key and compatible routes never get it. -/
+def codexAccountHeader (kind : Native.ProviderKind) (resolved : Option String) :
+    Option (String × String) := do
+  if kind != .codex then none else
+  let account ← resolved
+  if validCodexAccount account then some (codexAccountHeaderName, account) else none
+
+theorem codexAccountHeader_iff {kind resolved name account} :
+    codexAccountHeader kind resolved = some (name, account) ↔
+    kind = .codex ∧ resolved = some account ∧ validCodexAccount account = true ∧
+      name = codexAccountHeaderName := by
+  cases kind <;> cases resolved <;>
+    simp [codexAccountHeader]
+  constructor
+  · rintro ⟨valid, rfl, rfl⟩
+    exact ⟨rfl, valid, rfl⟩
+  · rintro ⟨rfl, valid, rfl⟩
+    exact ⟨valid, rfl, rfl⟩
+
 /-- OpenCode endpoints are constructed from the plan and wire, never from
     catalog URLs or model options. Compatible Messages bases accept `/v1`
     once; the provider continues to own the authentication header. -/
@@ -383,6 +411,10 @@ structure Contract : Prop where
     retainRuntimeBinding kind configured oldFile newFile = false
   fixedInferenceIgnoresConfig : ∀ kind fixed configured, fixedInference kind = some fixed →
     inferenceBase kind configured = fixed
+  codexAccountOnlyResolved : ∀ kind resolved name account,
+    codexAccountHeader kind resolved = some (name, account) ↔
+    kind = .codex ∧ resolved = some account ∧ validCodexAccount account = true ∧
+      name = codexAccountHeaderName
   clientIdentityValid : openCodeClientIdentity.all (fun entry => HeaderTemplate.valid entry.2) = true
   noOtherClientIdentity : ∀ kind, isOpenCode kind = false → clientIdentity kind = []
   consoleRootReference : ∀ base reference, reference.startsWith "/" = true →
@@ -426,6 +458,7 @@ theorem verified : Contract := by
   · intro kind file; cases kind <;> rfl
   · intro kind configured oldFile newFile changed; simp [retainRuntimeBinding, changed]
   · intro kind fixed configured h; simp [inferenceBase, h]
+  · intros; exact codexAccountHeader_iff
   · native_decide
   · intro kind h; cases kind <;> simp_all [clientIdentity, isOpenCode]
   · intro base ref root; simp [consoleReferencePath, root]

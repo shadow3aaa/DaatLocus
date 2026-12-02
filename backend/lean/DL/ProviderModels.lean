@@ -313,7 +313,8 @@ structure Settings where
 def reservedHeaders : List String :=
   ["authorization", "proxy-authorization", "x-api-key", "api-key", "cookie", "host",
    "connection", "proxy-connection", "content-type", "content-length", "content-encoding",
-   "transfer-encoding", "expect", "trailer", "upgrade", "te", "accept", "anthropic-version"]
+   "transfer-encoding", "expect", "trailer", "upgrade", "te", "accept", "anthropic-version",
+   ProviderAuth.codexAccountHeaderName]
 
 def reservedBody : List String :=
   ["model", "messages", "input", "stream", "stream_options", "tools", "tool_choice",
@@ -553,6 +554,9 @@ structure Contract : Prop where
   promptsKeepProtocol : ∀ settings kind,
     systemPrompt settings kind = editablePrompt settings kind ++ promptProtocol kind
   conversationPromptsRoute : conversationPromptKind false = .main ∧ conversationPromptKind true = .worker
+  codexAccountHeaderReserved : ∀ openCode settings name value,
+    (name, value) ∈ settings.headers → name.toLower = ProviderAuth.codexAccountHeaderName →
+    extensionsAllowed openCode settings = false
 
 theorem verified : Contract := by
   constructor
@@ -669,5 +673,12 @@ theorem verified : Contract := by
     cases kind <;> native_decide
   · intros; rfl
   · exact ⟨rfl, rfl⟩
+  · intro openCode settings name value member reserved
+    cases allowed : extensionsAllowed openCode settings with
+    | false => rfl
+    | true =>
+      simp only [extensionsAllowed, Bool.and_eq_true] at allowed
+      have header := List.all_eq_true.mp allowed.1.1 (name, value) member
+      simp [reserved, reservedHeaders] at header
 
 end DL.Runtime.ProviderModels

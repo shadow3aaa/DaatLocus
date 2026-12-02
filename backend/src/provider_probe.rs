@@ -207,6 +207,9 @@ fn run(
                 let body = String::from_utf8_lossy(&bytes);
                 let mut response_secrets = request_secrets.clone();
                 response_secrets.extend(auth.token.as_deref());
+                response_secrets.extend(auth.headers.iter().filter_map(|(name, value)| {
+                    (name == crate::provider_auth::CODEX_ACCOUNT_HEADER).then_some(value.as_str())
+                }));
                 let response = response_detail(
                     status.as_u16(),
                     &body,
@@ -231,11 +234,13 @@ fn run(
             match result {
                 Ok(response) => ProbeStatus::Passed(response),
                 Err(error) => {
-                    request_secrets.extend(
-                        auth.as_ref()
-                            .and_then(|result| result.as_ref().ok())
-                            .and_then(|auth| auth.token.as_deref()),
-                    );
+                    if let Some(Ok(auth)) = auth.as_ref() {
+                        request_secrets.extend(auth.token.as_deref());
+                        request_secrets.extend(auth.headers.iter().filter_map(|(name, value)| {
+                            (name == crate::provider_auth::CODEX_ACCOUNT_HEADER)
+                                .then_some(value.as_str())
+                        }));
+                    }
                     ProbeStatus::Failed {
                         reason: diagnostic_preview(&format!("{error:#}"), &request_secrets),
                         response: detail,

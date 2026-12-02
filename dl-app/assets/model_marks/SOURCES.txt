@@ -1,3 +1,0 @@
-The Gemini sparkle comes from https://gemini.google.com/ (its public gstatic brand asset, cropped and resized).
-The remaining marks are supplied by the OpenCode site at https://opencode.ai/providers/<name>.svg.
-These marks identify model families and remain trademarks of their owners.

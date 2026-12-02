@@ -345,6 +345,9 @@ impl Kernel {
                 .get(r)
                 .is_some_and(|j| (j.actor, j.slot) == (t.actor, t.slot))
     }
+    pub(crate) fn online(&self) -> bool {
+        !self.offline
+    }
     pub fn destination(&self, r: &Request) -> Option<Destination> {
         match r.parent() {
             None => Some(Destination::Owner(r.core)),

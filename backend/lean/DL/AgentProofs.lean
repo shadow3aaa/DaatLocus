@@ -69,6 +69,8 @@ theorem verified : Contract := by
     | some selected =>
       simp [terminalArgs, found] at h
       exact ⟨congrArg some h.2, h.2 ▸ h.1⟩
+  · intro tool revision args yes
+    exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp yes).1
 
 end DL.AgentTool
 
@@ -189,6 +191,64 @@ private theorem gateThread {p e subs t} (h : gate p e subs = .thread t) :
     exact chooseThread selected
   · split at h <;> contradiction
 
+private theorem ownerSource {position fact event} (h : ownerTrigger position fact = some event) :
+    event.origin = .human 0 := by
+  cases fact <;> simp [ownerTrigger] at h
+  all_goals subst event; rfl
+
+private theorem ownerStage {d s ts history fact out}
+    (h : stageOwnerIngress d s ts history fact = some out) :
+    ∃ event, ownerTrigger history.length fact = some event ∧ event.core = s.core ∧
+      priority event = true ∧ out.active = none ∧ out.epoch = s.epoch + 1 ∧
+      out.backlog = activeEvents s ++ s.backlog ++ [⟨s.nextId, event⟩] ∧
+      out.committed = s.committed ∧ out.outbox = s.outbox ∧
+      callbackCurrent out (some (ownerHead s)) = false := by
+  cases got : ownerTrigger history.length fact with
+  | none => simp [stageOwnerIngress, got] at h
+  | some event =>
+    have source := ownerSource got
+    have human : priority event = true := by simp [priority, source]
+    by_cases rejected : event.core ≠ s.core ∨ event.sourceId.isEmpty = true ∨ key event ∈ s.seen
+    · have rejected' : (event.core != s.core || event.sourceId.isEmpty ||
+          !accepted ownerPolicy event || s.seen.contains (key event)) = true := by
+        simpa [ownerPolicy, accepted, List.contains_iff_mem, or_assoc] using rejected
+      have ignored : ingest ownerPolicy s event (fun _ => false) = (s, .ignored) := by
+        unfold ingest
+        rw [ite_eq_left rejected']
+      by_cases writable : Thread.mayWrite d s.core = true <;>
+        by_cases index : indexable s = true <;>
+        simp [stageOwnerIngress, got, localIngress, commitIngress, ignored, writable, index] at h
+    · have admitted : event.core = s.core ∧ event.sourceId.isEmpty = false ∧ key event ∉ s.seen := by
+        simpa [not_or] using rejected
+      let next := interrupt { s with nextId := s.nextId + 1, seen := key event :: s.seen }
+        ⟨s.nextId, event⟩
+      have routed : ingest ownerPolicy s event (fun _ => false) = (next, .queued) := by
+        simp [ingest, admitted.1, admitted.2.1, admitted.2.2, ownerPolicy, accepted, gate, human, next]
+      by_cases writable : Thread.mayWrite d s.core = true <;>
+        by_cases index : indexable next = true <;>
+        simp [stageOwnerIngress, got, localIngress, commitIngress, routed, writable, index] at h
+      subst out
+      refine ⟨event, rfl, admitted.1, human, rfl, rfl, rfl, rfl, rfl, ?_⟩
+      have newer : ownerHead next = some event.sourceId := by
+        simp [ownerHead, next, interrupt, key, source, admitted.1]
+      have different : ownerHead s ≠ some event.sourceId := by
+        intro same
+        unfold ownerHead at same
+        obtain ⟨k, found, text⟩ := Option.map_eq_some_iff.mp same
+        obtain ⟨sameCore, origin⟩ := Bool.and_eq_true_iff.mp
+          (List.find?_some (p := fun k : EventKey => k.1 == s.core && k.2.1 == .human 0) found)
+        obtain ⟨core, src, id⟩ := k
+        change (src == .human 0) = true at origin
+        change (core == s.core) = true at sameCore
+        change id = event.sourceId at text
+        have srcEq := beq_iff_eq.mp origin
+        subst src; subst id
+        have mem := List.mem_of_find?_eq_some found
+        change (core, Source.human 0, event.sourceId) ∈ s.seen at mem
+        have coreEq : core = event.core := (beq_iff_eq.mp sameCore).trans admitted.1.symm
+        exact admitted.2.2 (by simpa [key, source, coreEq] using mem)
+      simp [callbackCurrent, newer, different]
+
 theorem verified : Contract := by
   constructor
   · exact Thread.verified
@@ -283,6 +343,13 @@ theorem verified : Contract := by
     cases h
     rfl
   · intros; rfl
+  · intro dev dir ts history s fact success after out h
+    cases h with
+    | unchanged no => simp [no]
+    | committed yes guard staged =>
+      simp only [yes, ite_true, true_and]
+      exact ⟨guard, ownerStage staged⟩
+  · intro s; rfl
   · intro s row mem pending
     exact List.mem_map.mpr ⟨row, mem, by simp [recoverAction, pending]⟩
   · intro s row mem issued
@@ -314,10 +381,14 @@ theorem verified : Contract := by
         · exact eq
         · simp [eq] at key
       simp [same]
-  · intro dev d ts history s key next out h
+  · intro dev d ts history s key next out result h
     cases h with
     | delegated p r w goal b sr _ core _ _ guard => exact .inr ⟨p, r, w, b, sr, rfl, core, guard⟩
     | observed => exact .inl rfl
+  · intro d ts history core link row h
+    cases valid : Thread.resolves d ts core .router link
+    · simp [observeLink, valid] at h
+    · rfl
   · intros; simp [allowedDecision, proactive]
   · intro p e target h
     simp only [stopAllowed, Bool.and_eq_true, beq_iff_eq] at h
@@ -341,6 +412,14 @@ private theorem transferShape {s old direction out} (h : transfer s old directio
       exact ⟨ok, next, rfl, rfl⟩
     · simp [transfer, current, ok] at h
 
+private theorem oldLeaseFenced {s old direction out} (h : transfer s old direction = some out) :
+    current out.state old = false := by
+  obtain ⟨rfl, _, _, hs⟩ := transferShape h
+  rw [hs]
+  apply Bool.eq_false_iff.mpr
+  intro same
+  exact Nat.ne_of_lt (Nat.lt_succ_self _) (congrArg Lease.epoch (beq_iff_eq.mp same))
+
 theorem verified (tools : AgentTool.Contract) : Contract := by
   constructor
   · intro s a b ha hb
@@ -356,12 +435,8 @@ theorem verified (tools : AgentTool.Contract) : Contract := by
     cases h
     exact ⟨rfl, rfl, rfl, rfl⟩
   · intro s old direction out h
-    obtain ⟨rfl, next, _, hs⟩ := transferShape h
-    rw [hs]
-    refine ⟨?_, rfl, rfl⟩
-    apply Bool.eq_false_iff.mpr
-    intro same
-    exact Nat.ne_of_lt (Nat.lt_succ_self _) (congrArg Lease.epoch (beq_iff_eq.mp same))
+    obtain ⟨_, _, _, hs⟩ := transferShape h
+    exact ⟨oldLeaseFenced h, by rw [hs], by rw [hs]⟩
   · intro s old direction out h
     obtain ⟨_, _, _, hs⟩ := transferShape h
     rw [hs]
@@ -374,14 +449,12 @@ theorem verified (tools : AgentTool.Contract) : Contract := by
   · intro s token dir role defn call row seen
     simp [stageCall, seen]
   · intro s old direction out dir threadDir id port receipt actions epoch key notice authentic h
-    obtain ⟨rfl, next, _, hs⟩ := transferShape h
-    have stale : current out.state s.lease = false := by
-      rw [hs]
-      apply Bool.eq_false_iff.mpr
-      intro same
-      exact Nat.ne_of_lt (Nat.lt_succ_self _) (congrArg Lease.epoch (beq_iff_eq.mp same))
+    have stale := oldLeaseFenced h
     simp [registerCall, issueCall, settleCall, releaseRouterBatch, claimRouterNotice,
-      settleRouterNotice, settleRouterLocal, stale]
+      settleRouterNotice, stale]
+  · intro s old direction out dev dir key before next after result h localStep
+    cases localStep with
+    | commit allowed _ _ => simp [oldLeaseFenced h] at allowed
   · intro p laws dev token revision h
     obtain ⟨commit, durable⟩ := laws.runnerFenced dev token revision h
     exact ⟨laws.conditionalCommit token revision commit, durable⟩
@@ -418,7 +491,18 @@ end DL.AgentWatchdog
 namespace DL.SuperAgent
 
 theorem verified : Contract :=
-  ⟨AgentRouting.verified, AgentTool.verified, AgentMcp.verified, AgentGithub.verified,
-    AgentDeployment.verified AgentTool.verified, AgentWatchdog.verified, Terminal.verified⟩
+  ⟨AgentRouting.verified, AgentTeam.verified AgentRouting.verified, AgentTeamDevice.verified, AgentNativeNote.verified, AgentNativePermission.verified,
+    AgentNativeRead.verified, AgentNativeTerminal.verified, AgentNativeDelegate.verified, AgentNativeParallel.verified, AgentRouterNative.verified, AgentDispatchRoute.verified, AgentRouterRead.verified,
+    AgentTimer.verified, AgentGroupChat.verified, AgentInboundMail.verified, AgentCalendar.verified,
+    AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
+    AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, AgentDispatchOutbox.verified,
+    AgentNoticeOutbox.verified, AgentEmailNotice.verified, AgentPullComment.verified, AgentPermission.verified,
+    AgentAutoReview.verified, AgentWorkerDeletion.verified,
+    AgentTool.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
+     AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,
+    AgentDeployment.verified AgentTool.verified, AgentDeployment.WorkspaceHandoff.verified,
+    AgentDeployment.RemoteAuthority.verified, AgentDeviceDaemon.verified, AgentDeviceDaemon.Scheduling.verified,
+      AgentWatchdog.verified, AgentWatchdog.Production.verified, AgentWatchdog.Recovery.verified,
+     AgentDeployment.PortableExecution.verified AgentTool.verified, Terminal.verified⟩
 
 end DL.SuperAgent

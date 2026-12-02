@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["backend", "dl-app", "crates/daat-locus-sandbox", "crates/tessera-markdown"]
+members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/daat-locus-sandbox", "crates/tessera-markdown"]
 
 [profile.dev]
 debug = 0

@@ -266,6 +266,12 @@ def terminalArgs (offered : List Terminal.Tool) (alias : Nat) (args : Value) : O
   let tool ← offered[alias]?
   if validates 32 (terminalInput tool) args then some tool else none
 
+/-- Calls generated through the native offer retain the revision when written
+    to the existing terminal ledger. Old rows without a revision belong to
+    revision 1 and are read only for receipt reconciliation. -/
+def terminalDispatchable (tool : Terminal.Tool) (revision : Nat) (args : Value) : Bool :=
+  revision == (terminalOffer tool).revision && validates 32 (terminalInput tool) args
+
 structure Contract : Prop where
   routerTools : ∀ d, visible .router d = true → d.id.origin = .core ∧
     (d.effect = .coordination ∨ d.effect = .observation)
@@ -293,5 +299,7 @@ structure Contract : Prop where
     ∃ alias, p.nativeCall wire alias args ∧ p.advertised (p.encode defs) alias d.id
   terminalArgsBound : ∀ offered alias args tool, terminalArgs offered alias args = some tool →
     offered[alias]? = some tool ∧ validates 32 (terminalInput tool) args = true
+  terminalRevisionBound : ∀ tool revision args, terminalDispatchable tool revision args = true →
+    revision = (terminalOffer tool).revision
 
 end DL.AgentTool

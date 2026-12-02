@@ -1,0 +1,252 @@
+use super::*;
+use crate::{Body, Event, SessionBinding, kernel::Turn, store::Store};
+use std::fs;
+
+const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+const CORE: crate::Actor = 1;
+
+// Use a freshly built dl-bash artifact. Explicit native runs fail rather than
+// passing silently on hosts without the required sandbox or command image.
+struct Fixture {
+    terminal: Terminal,
+    store: Store,
+    request: Request,
+    turn: Turn,
+    serial: u64,
+    work: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("project");
+        let cwd = work.join("nested cwd");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(cwd.join("input.txt"), "inside-fixture\n").unwrap();
+        fs::write(root.path().join("outside.txt"), "outside-fixture\n").unwrap();
+        let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE")
+            .expect("Set DL_TEST_BASH_IMAGE to a freshly built dl-bash executable");
+        let mut store = Store::memory().unwrap();
+        store.activate().unwrap();
+        store
+            .configure_terminal(TerminalOptions {
+                bash_image: bash_image.into(),
+                workspace: work.clone(),
+                runtime_reads: runtime_reads(),
+                writable: false,
+            })
+            .unwrap();
+        let g = store.generation;
+        let body = Body::from("Observe the native terminal boundary".to_owned());
+        store
+            .dispatch(
+                g,
+                Event::CreateProject(
+                    1,
+                    "Native terminal fixture".into(),
+                    work.to_str().unwrap().into(),
+                ),
+            )
+            .unwrap();
+        store
+            .dispatch(g, Event::MoveSession(CORE, SessionBinding::Folder(1)))
+            .unwrap();
+        let parent = Request::root(CORE, store.kernel.length);
+        store
+            .dispatch(
+                g,
+                Event::Accept(CORE, parent.key, body.clone(), parent.clone()),
+            )
+            .unwrap();
+        store.dispatch(g, Event::Tick(CORE)).unwrap();
+        let src = store.kernel.queues[&CORE].active.unwrap();
+        let worker = store.kernel.highest + 1;
+        store.dispatch(g, Event::Spawn(CORE, worker)).unwrap();
+        let request = parent.child(0);
+        store
+            .dispatch(
+                g,
+                Event::Delegate(parent, request.clone(), worker, body, src),
+            )
+            .unwrap();
+        store.dispatch(g, Event::Tick(worker)).unwrap();
+        let turn = store.kernel.queues[&worker].active.unwrap();
+        Self {
+            terminal: Terminal::default(),
+            store,
+            request,
+            turn,
+            serial: 0,
+            work,
+            _root: root,
+        }
+    }
+
+    fn call(&mut self, name: &str, arguments: Value) -> Value {
+        let invocation = Invocation {
+            name: name.into(),
+            revision: terminal_tool_revision(),
+            arguments,
+        };
+        let scope = self
+            .store
+            .terminal
+            .as_ref()
+            .unwrap()
+            .required(&invocation)
+            .unwrap();
+        let id = self
+            .store
+            .submit_permission(
+                self.store.generation,
+                &self.request,
+                self.turn,
+                &scope,
+                "Exercise native sandbox behavior under an explicit grant",
+            )
+            .unwrap();
+        self.store
+            .review_permission(CORE, id, true, |_| true)
+            .unwrap()
+            .unwrap();
+        let call = Call {
+            request: self.request.clone(),
+            serial: self.serial,
+            resource: RESOURCE,
+            action: serde_json::to_string(&invocation).unwrap(),
+        };
+        self.serial += 1;
+        let g = self.store.generation;
+        let selection = crate::native_terminal::Selection {
+            invocation,
+            alias: format!(
+                "dl_tool_{}",
+                TOOLS.iter().position(|tool| tool.name == name).unwrap()
+            ),
+            correlation: crate::agent_tool::McpCorrelation {
+                binding: crate::agent_tool::McpProviderBinding {
+                    provider: "native-supervisor-probe".into(),
+                    model: "supervisor".into(),
+                    wire: crate::provider_auth::ProviderWire::ChatCompletions,
+                    endpoint: None,
+                },
+                call_id: format!("call_{}", call.serial),
+            },
+        };
+        let issued = self
+            .store
+            .issue_terminal(g, self.turn, call, &selection)
+            .unwrap();
+        let (call, wait) = self
+            .terminal
+            .invoke_issued(self.store.terminal.as_ref().unwrap(), issued);
+        let wait = wait.unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        let outcome = observe(|| self.terminal.poll(&wait).unwrap());
+        self.store
+            .record_terminal(g, self.turn, &call, &outcome)
+            .unwrap();
+        match outcome {
+            Outcome::Success(body) => serde_json::from_str(&body.text).unwrap(),
+            other => panic!("{name} could not observe the native workload: {other:?}"),
+        }
+    }
+
+    fn output_when(&self, ready: impl Fn(&TerminalOutput) -> bool) -> TerminalOutput {
+        observe(|| {
+            let out = self.terminal.output(CORE).pop()?;
+            assert_ne!(
+                out.status,
+                TerminalStatus::Failed,
+                "Native workload failed: {out:?}"
+            );
+            if ready(&out) {
+                Some(out)
+            } else {
+                assert_ne!(
+                    out.status,
+                    TerminalStatus::Exited,
+                    "Native workload exited before the expected observation: {out:?}"
+                );
+                None
+            }
+        })
+    }
+}
+
+fn observe<T>(mut poll: impl FnMut() -> Option<T>) -> T {
+    let until = Instant::now() + OBSERVATION_TIMEOUT;
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(
+            Instant::now() < until,
+            "Timed out observing the native terminal boundary"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn runtime_reads() -> Vec<PathBuf> {
+    if let Some(paths) = std::env::var_os("DL_TEST_RUNTIME_READS") {
+        return std::env::split_paths(&paths).collect();
+    }
+    #[cfg(target_os = "linux")]
+    let paths = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let paths = ["/usr/lib", "/System/Library"].map(PathBuf::from);
+    #[cfg(windows)]
+    let paths = [PathBuf::from(std::env::var_os("SystemRoot").unwrap())];
+    paths
+        .into_iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+#[test]
+#[ignore = "requires native sandbox with PTY and DL_TEST_BASH_IMAGE; no mock or fallback"]
+fn confined_pty_relays_native_input_and_bundle_output() {
+    // DL.Terminal.PlatformAssumptions.liveRelay/inputRelay/bundleVisible and
+    // DL.Sandbox.PlatformAssumptions.enforceScopes at the combined native PTY,
+    // sandbox and embedded-shell boundary. Their separate API docs do not
+    // establish this composition (notably the confined ConPTY broker).
+    // Refuted by buffering the prompt until input, losing the input or
+    // embedded applet output, reading the neighbor, or writing the local file.
+    let mut fixture = Fixture::new();
+    let command = r#"
+        printf 'ready-for-native-input\n'
+        IFS= read -r word || exit 40
+        test "$word" = relay-fixture || exit 41
+        command tty -s || exit 42
+        command cat input.txt | command rg -F inside-fixture || exit 43
+        command cat ../../outside.txt && exit 44
+        (printf changed > input.txt) && exit 45
+        printf 'native-input:%s\n' "$word"
+    "#;
+    let launch = fixture.call(
+        "exec_command",
+        json!({"cmd":command,"workdir":"nested cwd","tty":true,"yield_time_ms":100}),
+    );
+    let id = launch["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("No native PTY continuation: {launch}"));
+    fixture.output_when(|out| out.output.contains("ready-for-native-input"));
+    fixture.call(
+        "write_stdin",
+        json!({"session_id":id, "chars":"relay-fixture\r", "yield_time_ms":250}),
+    );
+    let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
+    assert!(
+        out.output.contains("inside-fixture")
+            && out.output.contains("native-input:relay-fixture")
+            && !out.output.contains("outside-fixture"),
+        "{out:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.work.join("nested cwd/input.txt")).unwrap(),
+        "inside-fixture\n"
+    );
+}
