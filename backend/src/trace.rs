@@ -211,6 +211,7 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
         all.extend(history);
     }
     all.extend(crate::github::read::history(db, r, worker)?.unwrap_or_default());
+    all.extend(crate::github::login::receipt(db, r, worker)?);
     all.extend(crate::github::write::receipts(db, r, worker)?);
     all.extend(crate::native_note::receipt(db, r, worker)?);
     all.extend(crate::native_timer::receipts(db, r, worker)?);

@@ -486,9 +486,7 @@ fn constraint_field(model: Model<ComposerModel>, core: Actor, revision: u64) {
         });
 }
 
-/// Sandbox access for this session's Workers: whether the main model reviews
-/// requests for paths outside the workspace. Pending requests appear in the
-/// conversation.
+/// Who reviews this session's GitHub writes and extra sandbox write permissions.
 #[tessera]
 fn permission_menu(model: Model<ComposerModel>, core: Actor) {
     let revision = remember(|| 0_u64);

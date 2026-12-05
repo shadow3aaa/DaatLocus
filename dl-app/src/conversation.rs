@@ -1183,6 +1183,7 @@ fn user_message(
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
     let style = chat_style(theme.typography.body_large, prefs);
+    let text_height = remember(|| None::<Px>);
     column()
         .modifier(
             Modifier::new()
@@ -1202,9 +1203,21 @@ fn user_message(
             } else {
                 let content = body.clone();
                 let source = source.clone();
+                let line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
+                let one_line_px = line_height.to_pixels_f32().ceil() as i32;
+                // Use measured text so soft wraps and font scaling change the shape too.
+                let shape = if !content.text.is_empty()
+                    && content.attachments.is_empty()
+                    && content.constraints.is_empty()
+                    && text_height.get() == Some(Px(one_line_px))
+                {
+                    Shape::CAPSULE
+                } else {
+                    theme.shapes.extra_large
+                };
                 surface()
                     .modifier(Modifier::new().constrain(Some(message_width()), None))
-                    .shape(theme.shapes.extra_large)
+                    .shape(shape)
                     .style(theme.color_scheme.surface_container_high.into())
                     .block_input(false)
                     .child(move || {
@@ -1215,6 +1228,11 @@ fn user_message(
                             .children(move || {
                                 if !content.text.is_empty() {
                                     text(content.text.clone())
+                                        .modifier(Modifier::new().on_layout_size_changed(
+                                            move |size: PxSize| {
+                                                text_height.set_if_changed(Some(size.height));
+                                            },
+                                        ))
                                         .style(style)
                                         .color(theme.color_scheme.on_surface);
                                 }

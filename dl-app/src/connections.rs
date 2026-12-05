@@ -13,19 +13,9 @@ use std::{
 const FILE: &str = "connections.json";
 const KEYCHAIN: &str = "DaatLocus";
 
+// Ignore retired connection fields in older files.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct SessionConnections {
-    /// Superseded by the app-wide routes in `notices.json`; read only so that
-    /// older files still load.
-    #[serde(default, skip_serializing)]
-    pub ntfy: Option<NtfyRoute>,
-    #[serde(default, skip_serializing)]
-    pub smtp: Option<SmtpRoute>,
-    /// Superseded by the app-wide route in `mcp.json`; read only so that
-    /// older files still load.
-    #[serde(default, skip_serializing)]
-    pub mcp: Option<McpRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubRoute>,
 }
@@ -48,25 +38,6 @@ const GITHUB_INSTANCE: u64 = 1;
 pub(crate) const GITHUB_CONNECTION: u64 = 1;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NtfyRoute {
-    pub server: String,
-    pub topic: String,
-    pub token: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SmtpRoute {
-    pub relay: String,
-    pub port: Option<u16>,
-    pub starttls: bool,
-    pub sender: String,
-    pub recipient: String,
-    pub username: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum McpRoute {
     Stdio { program: String, args: Vec<String> },
@@ -75,8 +46,6 @@ pub(crate) enum McpRoute {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Secret {
-    Ntfy,
-    Smtp,
     Mcp,
     Github,
 }
@@ -84,8 +53,6 @@ pub(crate) enum Secret {
 impl Secret {
     fn name(self) -> &'static str {
         match self {
-            Self::Ntfy => "ntfy",
-            Self::Smtp => "smtp",
             Self::Mcp => "mcp",
             Self::Github => "github",
         }
@@ -115,11 +82,7 @@ pub(crate) fn session(core: Actor) -> SessionConnections {
 }
 
 fn account(_core: Actor, kind: Secret) -> String {
-    match kind {
-        Secret::Mcp | Secret::Ntfy | Secret::Smtp | Secret::Github => {
-            format!("global-{}", kind.name())
-        }
-    }
+    format!("global-{}", kind.name())
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -182,29 +145,6 @@ fn commit_secret(core: Actor, kind: Secret, edit: &SecretEdit) -> Result<()> {
     }
 }
 
-fn ntfy_options(route: &NtfyRoute, token: Option<String>) -> dl_backend::NtfyNoticeOptions {
-    dl_backend::NtfyNoticeOptions {
-        server: route.server.clone(),
-        topic: route.topic.clone(),
-        bearer: token,
-    }
-}
-
-fn smtp_options(route: &SmtpRoute, password: Option<String>) -> dl_backend::SmtpNoticeOptions {
-    dl_backend::SmtpNoticeOptions {
-        relay: route.relay.clone(),
-        port: route.port,
-        tls: if route.starttls {
-            dl_backend::SmtpTls::StartTls
-        } else {
-            dl_backend::SmtpTls::Implicit
-        },
-        sender: route.sender.clone(),
-        recipient: route.recipient.clone(),
-        credentials: route.username.clone().zip(password),
-    }
-}
-
 fn connect_mcp(
     backend: &mut Backend,
     core: Actor,
@@ -237,11 +177,7 @@ pub(crate) fn apply_all(backend: &mut Backend) {
     if let Ok(mut connected) = CONNECTED.lock() {
         connected.clear();
     }
-    if let Ok(mut done) = NOTIFIED.lock() {
-        done.clear();
-    }
     ensure_mcp(backend);
-    ensure_notices(backend);
     if let Err(error) =
         github_token().and_then(|token| backend.set_github_account(token.as_deref()))
     {
@@ -269,196 +205,6 @@ pub(crate) fn apply_all(backend: &mut Backend) {
         if let Some(route) = &routes.github {
             report("GitHub", connect_github(backend, core, route));
         }
-    }
-}
-
-/// App-wide notification routes, applied to every active session.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Notices {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ntfy: Option<NtfyRoute>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub smtp: Option<SmtpRoute>,
-    #[serde(default)]
-    pub ntfy_paused: bool,
-    #[serde(default)]
-    pub smtp_paused: bool,
-}
-
-const NOTICES_FILE: &str = "notices.json";
-
-pub(crate) fn notices() -> Notices {
-    crate::host::data_dir()
-        .ok()
-        .flatten()
-        .and_then(|dir| std::fs::read(dir.join(NOTICES_FILE)).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
-
-fn store_notices(edit: impl FnOnce(&mut Notices)) -> Result<()> {
-    let Some(dir) = crate::host::data_dir()? else {
-        return Ok(());
-    };
-    let mut all = notices();
-    edit(&mut all);
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(NOTICES_FILE);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&all)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
-/// Sessions that already have the current app-wide notice routes.
-static NOTIFIED: std::sync::Mutex<std::collections::BTreeSet<Actor>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn apply_notices(backend: &mut Backend, core: Actor, routes: &Notices) -> Result<()> {
-    let ntfy = routes
-        .ntfy
-        .as_ref()
-        .filter(|_| !routes.ntfy_paused)
-        .map(|r| secret(APP, Secret::Ntfy).map(|token| ntfy_options(r, token)))
-        .transpose()?;
-    backend.configure_ntfy_notice(core, ntfy)?;
-    let smtp = routes
-        .smtp
-        .as_ref()
-        .filter(|_| !routes.smtp_paused)
-        .map(|r| secret(APP, Secret::Smtp).map(|password| smtp_options(r, password)))
-        .transpose()?;
-    backend.configure_smtp_notice(core, smtp)
-}
-
-/// Give sessions created since the last call the app-wide notice routes.
-pub(crate) fn ensure_notices(backend: &mut Backend) {
-    let routes = notices();
-    if routes == Notices::default() {
-        return;
-    }
-    let Ok(mut done) = NOTIFIED.lock() else {
-        return;
-    };
-    for core in active_sessions(backend) {
-        if done.insert(core)
-            && let Err(error) = apply_notices(backend, core, &routes)
-        {
-            eprintln!("DL connections: session {core} notices: {error:#}");
-        }
-    }
-}
-
-/// Validate on the first active session, persist, then apply everywhere.
-fn set_notices(
-    backend: &mut Backend,
-    kind: Secret,
-    edit: impl FnOnce(&mut Notices),
-    secret_edit: &SecretEdit,
-) -> Result<()> {
-    let mut next = notices();
-    edit(&mut next);
-    let sessions = active_sessions(backend);
-    // A secret being replaced is used before it is stored.
-    let value = resolve(APP, kind, secret_edit)?;
-    if let Some(&first) = sessions.first() {
-        let ntfy = next
-            .ntfy
-            .as_ref()
-            .filter(|_| !next.ntfy_paused)
-            .map(|r| {
-                if matches!(kind, Secret::Ntfy) {
-                    Ok(ntfy_options(r, value.clone()))
-                } else {
-                    secret(APP, Secret::Ntfy).map(|t| ntfy_options(r, t))
-                }
-            })
-            .transpose()?;
-        backend.configure_ntfy_notice(first, ntfy)?;
-        let smtp = next
-            .smtp
-            .as_ref()
-            .filter(|_| !next.smtp_paused)
-            .map(|r| {
-                if matches!(kind, Secret::Smtp) {
-                    Ok(smtp_options(r, value.clone()))
-                } else {
-                    secret(APP, Secret::Smtp).map(|p| smtp_options(r, p))
-                }
-            })
-            .transpose()?;
-        backend.configure_smtp_notice(first, smtp)?;
-    }
-    commit_secret(APP, kind, secret_edit)?;
-    store_notices(|all| *all = next.clone())?;
-    if let Ok(mut done) = NOTIFIED.lock() {
-        done.clear();
-    }
-    // Apply to every session, including ones that lost a route.
-    for core in sessions {
-        if let Err(error) = apply_notices(backend, core, &next) {
-            eprintln!("DL connections: session {core} notices: {error:#}");
-        }
-        if let Ok(mut done) = NOTIFIED.lock() {
-            done.insert(core);
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn set_ntfy(
-    backend: &mut Backend,
-    route: Option<(NtfyRoute, SecretEdit, bool)>,
-) -> Result<()> {
-    match route {
-        Some((mut route, token, enabled)) => {
-            route.token = resolve(APP, Secret::Ntfy, &token)?.is_some();
-            set_notices(
-                backend,
-                Secret::Ntfy,
-                |n| {
-                    n.ntfy = Some(route);
-                    n.ntfy_paused = !enabled;
-                },
-                &token,
-            )
-        }
-        None => set_notices(
-            backend,
-            Secret::Ntfy,
-            |n| {
-                n.ntfy = None;
-                n.ntfy_paused = false;
-            },
-            &SecretEdit::Clear,
-        ),
-    }
-}
-
-pub(crate) fn set_smtp(
-    backend: &mut Backend,
-    route: Option<(SmtpRoute, SecretEdit, bool)>,
-) -> Result<()> {
-    match route {
-        Some((route, password, enabled)) => set_notices(
-            backend,
-            Secret::Smtp,
-            |n| {
-                n.smtp = Some(route);
-                n.smtp_paused = !enabled;
-            },
-            &password,
-        ),
-        None => set_notices(
-            backend,
-            Secret::Smtp,
-            |n| {
-                n.smtp = None;
-                n.smtp_paused = false;
-            },
-            &SecretEdit::Clear,
-        ),
     }
 }
 
@@ -811,9 +557,12 @@ pub(crate) fn apply_github_refresh(backend: &mut Backend, refresh: GithubRefresh
 
 pub(crate) fn github_device_start() -> Result<DeviceCode> {
     let started = Instant::now();
+    // GitHub presents these scopes for consent. Existing OAuth tokens retain
+    // their previous scopes until the user signs in again.
+    const SCOPES: &str = "repo workflow gist admin:org admin:org_hook project notifications user admin:public_key admin:gpg_key admin:ssh_signing_key delete_repo";
     let body = github_login_request(
         "https://github.com/login/device/code",
-        &[("client_id", GITHUB_CLIENT_ID), ("scope", "repo")],
+        &[("client_id", GITHUB_CLIENT_ID), ("scope", SCOPES)],
     )?;
     let verification_uri = body["verification_uri"]
         .as_str()

@@ -24,7 +24,6 @@ mod native_timer;
 mod notice;
 mod permission;
 pub mod portable_execution;
-pub mod postmark;
 mod stream_preview;
 mod trace;
 pub use permission::{PermissionApplication, PermissionResource, PermissionScope};
@@ -52,6 +51,7 @@ pub use config::{
 pub use deployment::{ExecutionController, ExecutionLease};
 pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};
+pub use github::api::{GithubApiMethod, GithubApiRequest};
 pub use github::automation::{GithubEventSettings, GithubEventTask, GithubPullFilter};
 pub use github::comment::{GithubCommentProgress, GithubCommentTarget};
 pub use github::read::{GithubReadOperation, GithubReadScope, GithubReadState};
@@ -72,8 +72,6 @@ pub use mcp::{
 pub use model_discovery::{
     CatalogError, CatalogStage, CatalogTransport, DiscoveredModel, ModelCapability, ModelDiscovery,
 };
-pub use notice::NtfyNoticeOptions;
-pub use notice::email::{SmtpNoticeOptions, SmtpTls};
 pub use prompts::{PromptKind, PromptSettings};
 pub use provider_auth::{
     AuthRealm, AuthSlot, Credential, DeviceChallenge, PollState, ProviderAuthorization,
@@ -260,7 +258,6 @@ impl Backend {
         self.mcp_stdio = mcp::Stdio::default();
         self.github = github::Github::default();
         self.calendar = calendar::Calendar::default();
-        self.runner.notices.clear_smtp();
         self.store.suspend();
         self.store.checkpoint()
     }
@@ -330,7 +327,7 @@ impl Backend {
         self.store.review_permission(core, id, approve)
     }
 
-    /// Persistent, default-off opt-in for automatic write review in one Session.
+    /// Persistent override for automatic write review, enabled by default in each Session.
     /// When enabled, requests may send their scope and reason to the
     /// configured main model. Disabling fences in-flight review but does not
     /// revoke existing grants. No review runs a tool or resumes a task.
@@ -813,34 +810,6 @@ impl Backend {
         self.github.comment_progress(core, key)
     }
 
-    /// Set the trusted IM destination for one Session. Pending IM notices are
-    /// not issued without a destination; disabling it does not unsend a POST.
-    pub fn configure_ntfy_notice(
-        &mut self,
-        core: Actor,
-        options: Option<NtfyNoticeOptions>,
-    ) -> Result<()> {
-        ensure!(
-            self.store.kernel.session_records.contains_key(&core),
-            "Unknown notification session"
-        );
-        self.runner.notices.configure(core, options)
-    }
-
-    /// Set or change SMTP submission for a Session. Relay and credentials stay
-    /// in memory; a pending notice uses the current recipient, an issued one
-    /// keeps its own. Disabling cannot unsend a message. Supply options again
-    /// after reopening.
-    pub fn configure_smtp_notice(
-        &mut self,
-        core: Actor,
-        options: Option<SmtpNoticeOptions>,
-    ) -> Result<()> {
-        self.runner
-            .notices
-            .configure_smtp(&mut self.store, core, options)
-    }
-
     /// Indexed session inbox of successfully delivered Conversation notices.
     pub fn conversation_notices(
         &self,
@@ -1272,7 +1241,7 @@ impl Backend {
         self.runner.pump(
             &mut self.store,
             &mut self.mcp_stdio,
-            &self.github,
+            &mut self.github,
             remote_advance,
         )?;
         let mcp_changed = mcp_changed?;

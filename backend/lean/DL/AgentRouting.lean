@@ -244,11 +244,15 @@ def begin (s : Router) : Option (Router × Batch) :=
 
 def proactive (n : Notice) : Bool := n != .progress
 
+def Channel.deliverable : Channel → Bool
+  | .conversation | .pullComment => true
+  | .im | .email => false
+
 def allowedDecision (d : Thread.Directory) (ts : Thread.State) (core : Actor) (reactive : Bool) : Decision → Bool
   | .delegate request w goal => request.core == core && Thread.belongs d core w && !goal.isEmpty
   | .idleDispatch event goal => event > 0 && Thread.fits 16384 goal
   | .read link => Thread.resolves d ts core .router link
-  | .tell n _ text => !text.isEmpty && (reactive || proactive n)
+  | .tell n ch text => ch.deliverable && !text.isEmpty && (reactive || proactive n)
 
 def commit (d : Thread.Directory) (ts : Thread.State) (s : Router) (epoch : Nat) (actions : List Decision) :
     Option (Router × List Decision) :=

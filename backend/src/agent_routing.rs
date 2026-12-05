@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 
 pub(crate) const LIMIT: u32 = 32;
 
+// Retire legacy external notices without dropping their history or blocking the next action.
+pub(crate) const RETIRE_REMOVED_NOTICES: &str = "
+UPDATE agent_actions SET stage=2 WHERE stage IN (0,1)
+    AND json_extract(body,'$.tell.channel') IN ('im','email');";
+
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agent_routers(
     core INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, epoch INTEGER NOT NULL, active INTEGER);
@@ -77,6 +82,7 @@ pub enum GithubKind {
 pub enum Source {
     Human(u64),
     Chat(u64),
+    // Historical inbound mail records.
     Mail(u64),
     Calendar(u64),
     Github {
@@ -97,6 +103,7 @@ pub enum Source {
 pub enum Channel {
     Conversation,
     Im,
+    // Historical mail records; IM is still used for Telegram ingress.
     Email,
     PullComment,
 }
@@ -284,7 +291,6 @@ pub(crate) enum IdleAnswer {
     },
     Tell {
         notice: IdleNoticeKind,
-        channel: IdleNoticeChannel,
         text: String,
     },
 }
@@ -297,22 +303,8 @@ pub(crate) enum IdleNoticeKind {
     Blocked,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum IdleNoticeChannel {
-    Conversation,
-    Im,
-    Email,
-}
-
-#[derive(Clone, Copy, Default, Serialize)]
-pub(crate) struct NoticeRoutesReady {
-    pub im: bool,
-    pub email: bool,
-}
-
 impl IdleAnswer {
-    fn actions(&self, routes: NoticeRoutesReady) -> Option<Vec<Decision>> {
+    fn actions(&self) -> Option<Vec<Decision>> {
         Some(match self {
             Self::Ignore => Vec::new(),
             Self::Dispatch { event, goal }
@@ -326,25 +318,15 @@ impl IdleAnswer {
             Self::Read { links } if links.len() <= LIMIT as usize => {
                 links.iter().cloned().map(Decision::Read).collect()
             }
-            Self::Tell {
-                notice,
-                channel,
-                text,
-            } if (1..=4096).contains(&text.len()) => {
+            Self::Tell { notice, text } if (1..=4096).contains(&text.len()) => {
                 let kind = match notice {
                     IdleNoticeKind::Ready => Notice::Ready,
                     IdleNoticeKind::Decision => Notice::Decision,
                     IdleNoticeKind::Blocked => Notice::Blocked,
                 };
-                let channel = match channel {
-                    IdleNoticeChannel::Conversation => Channel::Conversation,
-                    IdleNoticeChannel::Im if routes.im => Channel::Im,
-                    IdleNoticeChannel::Email if routes.email => Channel::Email,
-                    _ => return None,
-                };
                 vec![Decision::Tell {
                     kind,
-                    channel,
+                    channel: Channel::Conversation,
                     text: text.clone(),
                 }]
             }
@@ -414,8 +396,14 @@ impl Decision {
                 goal,
             } => request.core == access.core && access.belongs(*worker) && !goal.is_empty(),
             Self::Read(link) => access.resolves(db, ThreadPrincipal::Router, link)?,
-            Self::Tell { kind, text, .. } => {
-                !text.is_empty() && (reactive || *kind != Notice::Progress)
+            Self::Tell {
+                kind,
+                channel,
+                text,
+            } => {
+                matches!(channel, Channel::Conversation | Channel::PullComment)
+                    && !text.is_empty()
+                    && (reactive || *kind != Notice::Progress)
             }
         })
     }
@@ -709,41 +697,6 @@ pub(crate) fn stage_group_chat(
             thread: Some(thread),
             channel: Channel::Im,
             content: text.to_owned(),
-            links: vec![ThreadLink::Thread(thread)],
-            changes_goal: false,
-        },
-        policy,
-    )?;
-    Ok(())
-}
-
-pub(crate) fn stage_inbound_mail(
-    tx: &Connection,
-    kernel: &Kernel,
-    binding: &crate::postmark::Binding,
-    message: &str,
-    text: &str,
-) -> Result<()> {
-    let core = binding.core;
-    let access = threads::Access { kernel, core };
-    let origin = Source::Mail(binding.connection);
-    let policy = assessment_policy(tx, access, &origin)?;
-    if !policy.accepts()
-        || trigger_seen(tx, core as i64, &serde_json::to_string(&origin)?, message)?
-    {
-        return Ok(());
-    }
-    let thread = threads::open_topic(tx, core, &binding.topic())?;
-    ingest_in(
-        tx,
-        access,
-        Trigger {
-            origin,
-            source_id: message.into(),
-            core,
-            thread: Some(thread),
-            channel: Channel::Email,
-            content: text.into(),
             links: vec![ThreadLink::Thread(thread)],
             changes_goal: false,
         },
@@ -1047,16 +1000,11 @@ impl Router<'_> {
         self.commit_actions(epoch, actions, Capture::Manual)
     }
 
-    pub(crate) fn commit_idle(
-        &mut self,
-        ticket: IdleTicket,
-        answer: &IdleAnswer,
-        routes: NoticeRoutesReady,
-    ) -> Result<bool> {
+    pub(crate) fn commit_idle(&mut self, ticket: IdleTicket, answer: &IdleAnswer) -> Result<bool> {
         if ticket.core != self.core || ticket.generation != self.generation {
             return Ok(false);
         }
-        let Some(actions) = answer.actions(routes) else {
+        let Some(actions) = answer.actions() else {
             return Ok(false);
         };
         self.commit_actions(ticket.epoch, &actions, Capture::Idle)
@@ -1138,30 +1086,13 @@ impl Router<'_> {
             .transpose()
     }
 
-    pub(crate) fn claim_notice(
+    pub(crate) fn claim_conversation_notice(
         &mut self,
         key: ActionKey,
         generation: u64,
-        route: impl FnOnce(Notice, Channel, &str) -> bool,
     ) -> Result<Option<NoticePermit>> {
-        self.claim_notice_checked(key, generation, |_, kind, channel, text| {
-            Ok(
-                matches!(channel, Channel::Conversation | Channel::Im)
-                    && route(kind, channel, text),
-            )
-        })
-    }
-
-    pub(crate) fn claim_email(
-        &mut self,
-        key: ActionKey,
-        generation: u64,
-        envelope: &crate::notice::email::Envelope,
-    ) -> Result<Option<NoticePermit>> {
-        self.claim_notice_checked(key, generation, |db, kind, channel, text| {
-            Ok(channel == Channel::Email
-                && crate::notice::email::allowed(kind, text)
-                && crate::notice::email::stage(db, key, envelope)?)
+        self.claim_notice_checked(key, generation, |_, _, channel, text| {
+            Ok(channel == Channel::Conversation && !text.is_empty())
         })
     }
 
@@ -1266,13 +1197,12 @@ fn action_by_key(db: &Connection, key: ActionKey) -> Result<Option<ActionRow>> {
 /// For Conversation this row *is* the inbox delivery. It becomes visible at
 /// the same commit as the settlement. A remote id is never sourced from a
 /// model or a caller-supplied authenticity flag.
-pub(crate) fn confirm_notice(
+pub(crate) fn confirm_conversation_notice(
     db: &mut Connection,
     permit: &NoticePermit,
-    remote_id: Option<&str>,
 ) -> Result<bool> {
-    confirm_notice_checked(db, permit, remote_id, |_, channel| {
-        Ok(matches!(channel, Channel::Conversation | Channel::Im))
+    confirm_notice_checked(db, permit, None, |_, channel| {
+        Ok(channel == Channel::Conversation)
     })
 }
 
@@ -1286,16 +1216,6 @@ pub(crate) fn confirm_pull_comment(
         Ok(channel == Channel::PullComment
             && grant.matches(permit.key, permit.kind, &permit.text)
             && crate::github::comment::grant(tx, permit.key)?.as_ref() == Some(grant))
-    })
-}
-
-pub(crate) fn confirm_email(
-    db: &mut Connection,
-    permit: &NoticePermit,
-    envelope: &crate::notice::email::Envelope,
-) -> Result<bool> {
-    confirm_notice_checked(db, permit, Some(&envelope.message_id), |tx, channel| {
-        Ok(channel == Channel::Email && crate::notice::email::confirms(tx, permit.key, envelope)?)
     })
 }
 

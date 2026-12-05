@@ -56,7 +56,6 @@ const EXECUTION_TABLES: &[&str] = &[
     "agent_router_queue",
     "agent_timer_schedules",
     "telegram_groups",
-    "postmark_mailboxes",
     "calendar_bindings",
     "calendar_observations",
     "agent_batches",
@@ -78,9 +77,8 @@ const EXECUTION_TABLES: &[&str] = &[
     "github_poll_cursors",
     "github_event_tasks",
     "github_worker_reads",
+    "github_login_receipts",
     "github_comment_grants",
-    "agent_email_bindings",
-    "agent_email_issues",
     "device_tasks",
     "device_worker_runs",
     "watchdog_alerts",
@@ -268,6 +266,7 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
             crate::dispatch_route::LEGACY_TABLE
                 | "github_poll_cursors"
                 | "github_worker_reads"
+                | "github_login_receipts"
                 | "github_event_tasks"
         ) && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM origin.sqlite_schema WHERE type='table' AND name=?1)",
@@ -294,11 +293,17 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_timer_schedules','origin') WHERE name='manual_pause')",
             [], |row| row.get::<_, bool>(0),
         )?;
+        let legacy_review = table == "worker_permission_auto_policy" && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('worker_permission_auto_policy','origin') WHERE name='enabled')",
+            [], |row| row.get::<_, bool>(0),
+        )?;
         let select = columns
             .iter()
             .map(|name| {
                 if legacy_timer && name == "\"manual_pause\"" {
                     "0".into()
+                } else if legacy_review && name == "\"enabled\"" {
+                    "1".into()
                 } else {
                     format!("src.{name}")
                 }
@@ -315,6 +320,7 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
         tx.execute("DELETE FROM main.sqlite_sequence WHERE name=?1", [table])?;
         tx.execute("INSERT INTO main.sqlite_sequence SELECT name,seq FROM origin.sqlite_sequence WHERE name=?1", [table])?;
     }
+    tx.execute_batch(crate::agent_routing::RETIRE_REMOVED_NOTICES)?;
     tx.execute(
         "INSERT INTO main.execution_authority VALUES(1,?1,?2,?3,?4,?5)",
         params![

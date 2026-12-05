@@ -23,9 +23,11 @@ structure Lease where
 structure Ticket extends Lease where
   deadline : Nat
 
+def policyEnabled (override : Option Bool) : Bool := override.getD true
+
 structure State where
   ledger : AgentPermission.State
-  enabled : Actor → Bool := fun _ => false
+  enabled : Actor → Bool := fun _ => policyEnabled none
   claims : Key → Option Lease := fun _ => none
   deferred : Key → Bool := fun _ => false
   next : Nat := 1
@@ -68,7 +70,7 @@ def stage (s : State) (foreground online active : Bool) (generation now : Nat)
 def recover (s : State) : State := {s with claims := fun _ => none}
 
 /-- The durable writer clears the matching lease along with manual settlement,
-    Worker deletion, or a change to the matching host opt-in rule. This
+    Worker deletion, or a change to the Session's review mode. This
     projection describes the lease invalidation, not the other ledger writes. -/
 def fence (s : State) (key : Key) : State := {s with claims := Thread.put s.claims key none}
 
@@ -104,6 +106,10 @@ structure SQLiteAssumptions (j : Journal) : Prop where
     j.observed old staged ok visible → visible = commit old (some staged) ok
 
 structure Contract : Prop where
+  defaultPolicy : policyEnabled none = true
+  manualOnly : ∀ s fg up active cfg gen now key,
+    s.enabled key.1 = policyEnabled (some false) →
+    claim s fg up active cfg gen now key = none
   claimExact : ∀ s fg up active cfg gen now key out t,
     claim s fg up active cfg gen now key = some (out, t) →
     pending s.ledger key = some t.original ∧ Application.key t.original = key ∧ t.generation = gen ∧
@@ -153,6 +159,9 @@ private theorem consumed (s : AgentPermission.State) (a : Application) (allow : 
 
 theorem verified : AgentAutoReview.Contract := by
   constructor
+  · rfl
+  · intro s fg up active cfg gen now key disabled
+    cases found : pending s.ledger key <;> simp [claim, found, disabled, policyEnabled]
   · intro s fg up active cfg gen now key out t h
     cases found : pending s.ledger key with
     | none => simp [claim, found] at h

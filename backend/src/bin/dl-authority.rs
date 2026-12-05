@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use dl_backend::{
-    AppConfig, Backend, ExecutionController, ExecutionLease,
-    remote_authority::{HostProvision, SessionNoticeOptions},
+    AppConfig, Backend, ExecutionController, ExecutionLease, remote_authority::HostProvision,
 };
 use std::{
     fs::{File, OpenOptions},
@@ -10,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "Usage:\n  dl-authority bootstrap <workspace-dir> <cloud-account-id> <new-private-lease-file>\n  dl-authority serve <leased-workspace-dir> <loopback-ip:port> [current-private-lease-file host-config-dir]\n  host-config-dir may contain a private notice-routes.json array of {core, ntfy?, smtp?} entries.";
+const USAGE: &str = "Usage:\n  dl-authority bootstrap <workspace-dir> <cloud-account-id> <new-private-lease-file>\n  dl-authority serve <leased-workspace-dir> <loopback-ip:port> [current-private-lease-file host-config-dir]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -40,7 +39,6 @@ fn main() -> Result<()> {
             Some(HostProvision {
                 lease: read_lease(Path::new(&lease))?,
                 config: AppConfig::load(&settings)?,
-                notices: read_notice_routes(&settings)?,
             })
         }
         None => None,
@@ -86,21 +84,4 @@ fn read_lease(path: &Path) -> Result<ExecutionLease> {
     File::open(path)?.take(4097).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 4096, "Invalid execution lease file");
     serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid execution lease file"))
-}
-
-fn read_notice_routes(settings: &Path) -> Result<Vec<SessionNoticeOptions>> {
-    const MAX_BYTES: u64 = 65_536;
-    let file = match File::open(settings.join("notice-routes.json")) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error).context("Cannot open host notice-routes.json"),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "Host notice configuration is too large"
-    );
-    // Do not expose parsing errors containing credential values.
-    serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("Invalid host notice-routes.json"))
 }

@@ -159,6 +159,19 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             };
             (outlined::LINK_SVG, I18N.text(key), target)
         }
+        "dl_github_read" | "dl_github_api_read" | "dl_github_search" | "dl_github_write_draft"
+            if call
+                .result
+                .as_ref()
+                .and_then(|result| result["code"].as_str())
+                == Some("github_login_required") =>
+        {
+            (
+                outlined::CODE_SVG,
+                I18N.text("github-sign-in"),
+                String::new(),
+            )
+        }
         "dl_github_read" => {
             let number = args.get("number").or_else(|| args.get("pull"));
             let number = || number.map(Value::to_string).unwrap_or_default().into();
@@ -203,13 +216,22 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             }
             (outlined::CODE_SVG, title, detail)
         }
+        "dl_github_api_read" => (
+            outlined::CODE_SVG,
+            I18N.text("tool-github-api-read"),
+            text_arg(args, "endpoint"),
+        ),
+        "dl_github_search" => (
+            outlined::CODE_SVG,
+            I18N.text("tool-github-search"),
+            text_arg(args, "query"),
+        ),
         "dl_github_write_draft" => (
             outlined::CODE_SVG,
             I18N.text("tool-github-write-draft"),
             args["number"]
                 .as_u64()
                 .map(|n| format!("#{n}"))
-                .or_else(|| args["branch"].as_str().map(str::to_owned))
                 .unwrap_or_default(),
         ),
         "dl_run_device_profile" => (

@@ -29,13 +29,10 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-pub use crate::notice::SessionNoticeOptions;
-
 /// Private authority-host startup input. Not serialized over the wire.
 pub struct HostProvision {
     pub lease: ExecutionLease,
     pub config: AppConfig,
-    pub notices: Vec<SessionNoticeOptions>,
 }
 
 const PATH: &str = "/v1/execution";
@@ -135,10 +132,6 @@ pub enum Command {
     ProvisionTelegram {
         core: Actor,
         chat: i64,
-    },
-    ProvisionPostmark {
-        core: Actor,
-        recipient: String,
     },
     CreateTimer {
         core: Actor,
@@ -261,9 +254,6 @@ pub enum Reply {
     },
     TelegramProvisioned {
         webhook: crate::telegram::Webhook,
-    },
-    PostmarkProvisioned {
-        webhook: crate::postmark::Webhook,
     },
     TimerCreated {
         id: u64,
@@ -486,12 +476,6 @@ enum Work {
         body: Bytes,
         reply: oneshot::Sender<crate::telegram::Delivery>,
     },
-    Postmark {
-        connection: u64,
-        password: String,
-        body: Bytes,
-        reply: oneshot::Sender<crate::postmark::Delivery>,
-    },
 }
 enum Answer<T> {
     Reply(T),
@@ -617,21 +601,6 @@ pub async fn serve(
                         let _ =
                             reply.send(result.unwrap_or(crate::telegram::Delivery::Unavailable));
                     }
-                    Work::Postmark {
-                        connection,
-                        password,
-                        body,
-                        reply,
-                    } => {
-                        let result = backend
-                            .store
-                            .postmark_delivery(connection, &password, &body);
-                        if backend.store.leave_remote().is_err() {
-                            return;
-                        }
-                        let _ =
-                            reply.send(result.unwrap_or(crate::postmark::Delivery::Unavailable));
-                    }
                 }
             }
         })?;
@@ -663,10 +632,6 @@ pub async fn serve(
             crate::telegram::PATH,
             post(handle_telegram).layer(DefaultBodyLimit::max(crate::telegram::MAX_BODY)),
         )
-        .route(
-            crate::postmark::PATH,
-            post(handle_postmark).layer(DefaultBodyLimit::max(crate::postmark::MAX_BODY)),
-        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST))
         .with_state(sender);
     let result = axum::serve(listener, app).await;
@@ -679,21 +644,12 @@ fn open_service(dir: &Path, provision: Option<HostProvision>) -> Result<Backend>
     let store = Store::open_authority_service(&dir.join("dl.sqlite"))?;
     let mut backend = Backend::from_store(store)?;
     backend.store.install_remote_guard()?;
-    if let Some(HostProvision {
-        lease,
-        config,
-        notices,
-    }) = provision
-    {
+    if let Some(HostProvision { lease, config }) = provision {
         ensure!(
             backend.store.enter_remote(&lease)?,
             "Provision requires the current execution lease"
         );
         backend.save_config(config)?;
-        backend
-            .runner
-            .notices
-            .provision(&mut backend.store, notices)?;
         backend.store.leave_remote()?;
     }
     Ok(backend)
@@ -880,9 +836,6 @@ fn apply(backend: &mut Backend, request: WireRequest) -> Result<Reply> {
         },
         ProvisionTelegram { core, chat } => Reply::TelegramProvisioned {
             webhook: backend.store.provision_telegram(epoch, core, chat)?,
-        },
-        ProvisionPostmark { core, recipient } => Reply::PostmarkProvisioned {
-            webhook: backend.store.provision_postmark(epoch, core, recipient)?,
         },
         CreateTimer { core, schedule } => Reply::TimerCreated {
             id: backend.store.create_timer(core, schedule)?,
@@ -1141,44 +1094,6 @@ async fn handle_telegram(
     }
     match result.await {
         Ok(Delivery::Accepted) => StatusCode::NO_CONTENT,
-        Ok(Delivery::Denied) => StatusCode::FORBIDDEN,
-        Ok(Delivery::Malformed) => StatusCode::BAD_REQUEST,
-        Ok(Delivery::Unavailable) | Err(_) => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
-
-async fn handle_postmark(
-    State(sender): State<mpsc::Sender<Work>>,
-    RoutePath(connection): RoutePath<u64>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> StatusCode {
-    use crate::postmark::{self, Delivery};
-    let mut credentials = headers.get_all(header::AUTHORIZATION).iter();
-    let Some(password) = credentials
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .and_then(postmark::basic_password)
-    else {
-        return StatusCode::FORBIDDEN;
-    };
-    if credentials.next().is_some() {
-        return StatusCode::FORBIDDEN;
-    }
-    let (reply, result) = oneshot::channel();
-    if sender
-        .try_send(Work::Postmark {
-            connection,
-            password,
-            body,
-            reply,
-        })
-        .is_err()
-    {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    }
-    match result.await {
-        Ok(Delivery::Accepted) => StatusCode::OK,
         Ok(Delivery::Denied) => StatusCode::FORBIDDEN,
         Ok(Delivery::Malformed) => StatusCode::BAD_REQUEST,
         Ok(Delivery::Unavailable) | Err(_) => StatusCode::SERVICE_UNAVAILABLE,

@@ -1,8 +1,11 @@
 //! Settings pages for agent capabilities, app-wide connections, automations and
 //! archived sessions.
-use super::{column, setting_card, settings_group, settings_panel, settings_save_error, surface};
+use super::{
+    column, setting_card, settings_dialog, settings_group, settings_panel, settings_save_error,
+    surface,
+};
 use crate::{
-    connections::{self, McpRoute, NtfyRoute, SecretEdit, SmtpRoute},
+    connections::{self, McpRoute, SecretEdit},
     host::{conversation_updates, with_backend},
     providers::{
         authorization_buttons, authorization_card, authorization_display, github_auth_cover,
@@ -10,17 +13,20 @@ use crate::{
     res::I18N,
 };
 use dl_backend::{Actor, GithubEventSettings, GithubEventTask, GithubPullFilter};
+use std::{sync::Arc, time::Duration};
 use tessera_components::{
-    alignment::{Alignment, CrossAxisAlignment},
+    alignment::CrossAxisAlignment,
     flow_row::flow_row,
     md3::{
         button::{ButtonVariant, button},
         button_groups::{
             ButtonGroupsController, ButtonGroupsSize, ButtonGroupsStyle, button_groups,
         },
+        card::card,
         chip::chip,
         dialog::{basic_dialog, dialog},
         icon_button::{IconButtonSize, icon_button},
+        lazy_staggered_grid::{StaggeredGridCells, lazy_vertical_staggered_grid},
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
         material_icons::outlined,
         modifier::ModifierExt as _,
@@ -73,8 +79,7 @@ pub(super) fn notes_content() {
 pub(super) fn mcp_content() {
     let revision = remember(|| 0_u64);
     let refresh = Callback::new(move || revision.with_mut(|r| *r += 1));
-    let shape = use_context::<MaterialTheme>().unwrap().get().shapes.large;
-    key(revision.get(), move || mcp_card(shape, refresh));
+    key(revision.get(), move || mcp_directory(refresh));
 }
 
 #[tessera]
@@ -117,7 +122,7 @@ fn field(
     placeholder: Option<String>,
 ) {
     let input = text_field()
-        .outlined()
+        .filled()
         .modifier(Modifier::new().fill_max_width())
         .min_width(Dp::ZERO)
         .label(label.clone())
@@ -197,25 +202,7 @@ fn failure(error: anyhow::Error) -> String {
     )
 }
 
-// ---------------------------------------------------------------- notices
-
-#[derive(Clone, Default, PartialEq)]
-struct NtfyDraft {
-    server: String,
-    topic: String,
-    token: String,
-}
-
-#[derive(Clone, Default, PartialEq)]
-struct SmtpDraft {
-    relay: String,
-    port: String,
-    starttls: bool,
-    sender: String,
-    recipient: String,
-    username: String,
-    password: String,
-}
+// ---------------------------------------------------------------- MCP
 
 fn secret_edit(value: &str) -> SecretEdit {
     if value.is_empty() {
@@ -225,227 +212,194 @@ fn secret_edit(value: &str) -> SecretEdit {
     }
 }
 
-#[tessera]
-fn ntfy_form(refresh: Callback, configured: bool) {
-    let notices = connections::notices();
-    let saved = notices.ntfy;
-    let enabled = remember(move || !notices.ntfy_paused);
-    let draft = remember({
-        let saved = saved.clone();
-        move || {
-            saved.map_or(
-                NtfyDraft {
-                    server: "https://ntfy.sh".into(),
-                    ..Default::default()
-                },
-                |r| NtfyDraft {
-                    server: r.server,
-                    topic: r.topic,
-                    token: String::new(),
-                },
-            )
-        }
-    });
-    let error = remember(|| None::<String>);
-    let has_token = saved.as_ref().is_some_and(|r| r.token);
-    {
-        let current = draft.get();
-        if configured {
-            toggle_row(
-                Shape::RECTANGLE,
-                I18N.text("connection-notify-ntfy"),
-                enabled.get(),
-                CallbackWith::new(move |value| enabled.set(value)),
-            );
-        }
-        field(
-            I18N.text("notice-ntfy-server"),
-            current.server.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.server = v)),
-        );
-        field(
-            I18N.text("notice-ntfy-topic"),
-            current.topic.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.topic = v)),
-        );
-        field(
-            I18N.text("notice-token"),
-            String::new(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.token = v)),
-        )
-        .secret(true)
-        .placeholder_optional(has_token.then(|| I18N.text("connection-secret-saved")));
-        let save = Callback::new(move || {
-            let d = draft.get();
-            let route = NtfyRoute {
-                server: d.server.trim().into(),
-                topic: d.topic.trim().into(),
-                token: false,
-            };
-            let result = with_backend(|b| {
-                connections::set_ntfy(b, Some((route, secret_edit(&d.token), enabled.get())))
-            });
-            match result {
-                Ok(()) => refresh.call(),
-                Err(e) => error.set(Some(failure(e))),
-            }
-        });
-        actions(
-            I18N.text(if configured {
-                "drawer-save"
-            } else {
-                "connection-connect"
-            }),
-            save,
-            !current.topic.trim().is_empty() && !current.server.trim().is_empty(),
-        );
-        if let Some(message) = error.get() {
-            status_line(message, true);
-        }
-    }
+/// Workers see only the first tools of a catalog (DL.AgentMcp.WorkerNative.maxOffers).
+const MCP_OFFERS: usize = 32;
+
+#[derive(PartialEq, Eq)]
+struct McpCards {
+    total: usize,
+    tools: Vec<(String, String)>,
+}
+
+fn mcp_cards(backend: &dl_backend::Backend) -> Option<Arc<McpCards>> {
+    let catalog = connections::mcp_catalog(backend)?;
+    Some(Arc::new(McpCards {
+        total: catalog.tools.len(),
+        tools: catalog
+            .tools
+            .into_iter()
+            .take(MCP_OFFERS)
+            .map(|tool| (tool.name, tool.description))
+            .collect(),
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum McpOverlay {
+    Configure,
+    Disconnect,
 }
 
 #[tessera]
-fn smtp_form(refresh: Callback, configured: bool) {
-    let notices = connections::notices();
-    let saved = notices.smtp;
-    let enabled = remember(move || !notices.smtp_paused);
-    let draft = remember({
-        let saved = saved.clone();
-        move || {
-            saved.map_or(
-                SmtpDraft {
-                    starttls: true,
-                    ..Default::default()
-                },
-                |r| SmtpDraft {
-                    relay: r.relay,
-                    port: r.port.map(|p| p.to_string()).unwrap_or_default(),
-                    starttls: r.starttls,
-                    sender: r.sender,
-                    recipient: r.recipient,
-                    username: r.username.unwrap_or_default(),
-                    password: String::new(),
-                },
-            )
+fn mcp_directory(refresh: Callback) {
+    let configured = connections::mcp().is_some();
+    let catalog = remember(|| {
+        if configured {
+            with_backend(|b| Ok(mcp_cards(b))).ok().flatten()
+        } else {
+            None
         }
     });
-    let error = remember(|| None::<String>);
-    {
-        let current = draft.get();
-        if configured {
-            toggle_row(
-                Shape::RECTANGLE,
-                I18N.text("connection-notify-mail"),
-                enabled.get(),
-                CallbackWith::new(move |value| enabled.set(value)),
-            );
+    // Discovery completes asynchronously and does not change the conversation revision.
+    let backend = remember(|| conversation_updates().map(|(backend, _)| backend));
+    launch_once(async move {
+        if configured && let Some(backend) = backend.get() {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(backend) = backend.upgrade() else {
+                    break;
+                };
+                if let Ok(backend) = backend.try_lock() {
+                    catalog.set_if_changed(mcp_cards(&backend));
+                }
+            }
         }
-        field(
-            I18N.text("notice-smtp-recipient"),
-            current.recipient.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.recipient = v)),
-        );
-        field(
-            I18N.text("notice-smtp-sender"),
-            current.sender.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.sender = v)),
-        );
-        field(
-            I18N.text("notice-smtp-relay"),
-            current.relay.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.relay = v)),
-        );
-        field(
-            I18N.text("notice-smtp-port"),
-            current.port.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.port = v)),
-        )
-        .placeholder(if current.starttls { "587" } else { "465" }.to_owned());
-        let method = remember(tessera_components::md3::menus::MenuController::new);
-        tessera_components::md3::menus::menu_anchor()
-            .controller(method)
-            .anchor_content(move || {
-                button()
-                    .variant(ButtonVariant::Outlined)
-                    .on_click(move || method.with_mut(|menu| menu.open()))
-                    .child(move || {
-                        text(I18N.format(
-                            "connection-encryption",
-                            [(
-                                "method",
-                                (if current.starttls { "STARTTLS" } else { "TLS" }).into(),
-                            )],
-                        ))
-                    });
-            })
-            .menu_content(move |_| {
-                for (value, label) in [(true, "STARTTLS"), (false, "TLS")] {
-                    super::default_models::menu_choice(
-                        method,
-                        label.to_owned(),
-                        value == current.starttls,
-                        move || draft.with_mut(|d| d.starttls = value),
+    });
+    let overlay = remember(|| None::<McpOverlay>);
+    let error = remember(|| None::<String>);
+    let close = Callback::new(move || overlay.set(None));
+    let cards = catalog.get();
+    let status = match cards.as_deref() {
+        Some(cards) => I18N.format("mcp-connected", [("count", (cards.total as i64).into())]),
+        None if configured => I18N.text("mcp-connecting"),
+        None => I18N.text("mcp-not-connected"),
+    };
+    let action_label = if configured {
+        "mcp-configure"
+    } else {
+        "mcp-connect"
+    };
+    column()
+        .modifier(Modifier::new().fill_max_size())
+        .children(move || {
+            let status = status.clone();
+            row()
+                .modifier(Modifier::new().fill_max_width())
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    let theme = use_context::<MaterialTheme>().unwrap().get();
+                    text(status.clone())
+                        .modifier(Modifier::new().weight(1.0))
+                        .style(theme.typography.body_medium)
+                        .color(theme.color_scheme.on_surface_variant);
+                    spacer().modifier(Modifier::new().width(Dp(12.0)));
+                    button()
+                        .variant(if configured {
+                            ButtonVariant::Tonal
+                        } else {
+                            ButtonVariant::Filled
+                        })
+                        .on_click(move || overlay.set(Some(McpOverlay::Configure)))
+                        .child(move || text(I18N.text(action_label)));
+                });
+            if let Some(message) = error.get() {
+                status_line(message, true);
+            }
+            if let Some(cards) = &cards {
+                if cards.total > MCP_OFFERS {
+                    status_line(
+                        I18N.format("mcp-offer-limit", [("count", (MCP_OFFERS as i64).into())]),
+                        false,
                     );
                 }
-            });
-        field(
-            I18N.text("notice-smtp-username"),
-            current.username.clone(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.username = v)),
-        );
-        field(
-            I18N.text("notice-smtp-password"),
-            String::new(),
-            CallbackWith::new(move |v: String| draft.with_mut(|d| d.password = v)),
-        )
-        .secret(true)
-        .placeholder_optional(configured.then(|| I18N.text("connection-secret-saved")));
-        spacer().modifier(Modifier::new().height(Dp(12.0)));
-        let port = current.port.trim().parse::<u16>().ok();
-        let port_ok = current.port.trim().is_empty() || port.is_some();
-        let save = Callback::new(move || {
-            let d = draft.get();
-            let username = d.username.trim();
-            let route = SmtpRoute {
-                relay: d.relay.trim().into(),
-                port: d.port.trim().parse().ok(),
-                starttls: d.starttls,
-                sender: d.sender.trim().into(),
-                recipient: d.recipient.trim().into(),
-                username: (!username.is_empty()).then(|| username.into()),
-            };
-            let password = if username.is_empty() {
-                SecretEdit::Clear
-            } else {
-                secret_edit(&d.password)
-            };
-            match with_backend(|b| connections::set_smtp(b, Some((route, password, enabled.get()))))
-            {
-                Ok(()) => refresh.call(),
-                Err(e) => error.set(Some(failure(e))),
+                if !cards.tools.is_empty() {
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    mcp_tool_grid(cards.clone());
+                }
             }
         });
-        let ready = port_ok
-            && ![&current.relay, &current.sender, &current.recipient]
-                .iter()
-                .any(|v| v.trim().is_empty());
-        actions(
-            I18N.text(if configured {
-                "drawer-save"
-            } else {
-                "connection-connect"
-            }),
-            save,
-            ready,
-        );
-        if let Some(message) = error.get() {
-            status_line(message, true);
+    match overlay.get() {
+        Some(McpOverlay::Configure) => {
+            let title = I18N.text(action_label);
+            let saved = Callback::new(move || {
+                close.call();
+                refresh.call();
+            });
+            let disconnect = Callback::new(move || overlay.set(Some(McpOverlay::Disconnect)));
+            settings_dialog(close, title.clone(), move || {
+                basic_dialog()
+                    .headline(title.clone())
+                    .content(move || {
+                        mcp_form(saved).disconnect_optional(configured.then_some(disconnect));
+                    })
+                    .dismiss_button(move || {
+                        button()
+                            .variant(ButtonVariant::Text)
+                            .on_click_shared(close)
+                            .child(|| text(I18N.text("drawer-cancel")));
+                    });
+            });
         }
+        Some(McpOverlay::Disconnect) => {
+            let disconnect = Callback::new(move || {
+                close.call();
+                match with_backend(|b| connections::set_mcp(b, None)) {
+                    Ok(()) => refresh.call(),
+                    Err(e) => error.set(Some(failure(e))),
+                }
+            });
+            confirm_disconnect(
+                I18N.text("mcp-title"),
+                "mcp-confirm-disconnect".to_owned(),
+                close,
+                disconnect,
+            );
+        }
+        None => {}
     }
 }
 
-// ---------------------------------------------------------------- MCP
+#[tessera]
+fn mcp_tool_grid(cards: Arc<McpCards>) {
+    let keys = cards.clone();
+    lazy_vertical_staggered_grid()
+        .modifier(Modifier::new().fill_max_width().weight(1.0))
+        .columns(StaggeredGridCells::adaptive(Dp(252.0)))
+        .main_axis_spacing(Dp(12.0))
+        .cross_axis_spacing(Dp(12.0))
+        .estimated_item_size(Dp(100.0))
+        .items_with_key(
+            cards.tools.len(),
+            move |index| keys.tools[index].0.clone(),
+            move |index| {
+                let (name, description) = &cards.tools[index];
+                mcp_tool_card(name.clone(), description.clone());
+            },
+        );
+}
+
+#[tessera]
+fn mcp_tool_card(name: String, description: String) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    card()
+        .modifier(Modifier::new().fill_max_width())
+        .shape(theme.shapes.large)
+        .content(move || {
+            let name = name.clone();
+            let description = description.clone();
+            column()
+                .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                .children(move || {
+                    text(name.clone()).style(theme.typography.title_medium);
+                    if !description.trim().is_empty() {
+                        spacer().modifier(Modifier::new().height(Dp(6.0)));
+                        text(description.clone())
+                            .style(theme.typography.body_medium)
+                            .color(theme.color_scheme.on_surface_variant);
+                    }
+                });
+        });
+}
 
 #[derive(Clone, Default, PartialEq)]
 struct McpDraft {
@@ -457,7 +411,7 @@ struct McpDraft {
 }
 
 #[tessera]
-fn mcp_card(shape: Shape, refresh: Callback) {
+fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
     let saved = connections::mcp();
     let draft = remember({
         let saved = saved.clone();
@@ -483,12 +437,8 @@ fn mcp_card(shape: Shape, refresh: Callback) {
         controller
     });
     let error = remember(|| None::<String>);
-    let configured = saved.is_some();
     let has_token = matches!(saved, Some(McpRoute::Http { token: true, .. }));
-    let catalog = with_backend(|b| Ok(connections::mcp_catalog(b)))
-        .ok()
-        .flatten();
-    setting_card(shape, move || {
+    {
         let current = draft.get();
         let group = button_groups()
             .style(ButtonGroupsStyle::Connected)
@@ -517,12 +467,12 @@ fn mcp_card(shape: Shape, refresh: Callback) {
                 CallbackWith::new(move |v: String| draft.with_mut(|d| d.endpoint = v)),
             );
             field(
-                I18N.text("notice-token"),
+                I18N.text("mcp-token"),
                 String::new(),
                 CallbackWith::new(move |v: String| draft.with_mut(|d| d.token = v)),
             )
             .secret(true)
-            .placeholder_optional(has_token.then(|| I18N.text("notice-secret-kept")));
+            .placeholder_optional(has_token.then(|| I18N.text("mcp-token-kept")));
         } else {
             field(
                 I18N.text("mcp-program"),
@@ -567,53 +517,26 @@ fn mcp_card(shape: Shape, refresh: Callback) {
                 )
             };
             match with_backend(|b| connections::set_mcp(b, Some((route, token)))) {
-                Ok(()) => refresh.call(),
+                Ok(()) => saved_callback.call(),
                 Err(e) => error.set(Some(failure(e))),
             }
         });
-        let remove = Callback::new(
-            move || match with_backend(|b| connections::set_mcp(b, None)) {
-                Ok(()) => refresh.call(),
-                Err(e) => error.set(Some(failure(e))),
-            },
-        );
-        actions(I18N.text("mcp-connect"), save, ready)
-            .remove_label_optional(configured.then(|| I18N.text("mcp-disconnect")))
-            .remove_optional(configured.then_some(remove));
+        actions(
+            I18N.text(if disconnect.is_some() {
+                "drawer-save"
+            } else {
+                "mcp-connect"
+            }),
+            save,
+            ready,
+        )
+        .remove_label_optional(disconnect.map(|_| I18N.text("mcp-disconnect")))
+        .remove_optional(disconnect);
         if let Some(message) = error.get() {
             status_line(message, true);
-        } else if let Some(catalog) = &catalog {
-            status_line(
-                I18N.format(
-                    "mcp-connected",
-                    [("count", (catalog.tools.len() as i64).into())],
-                ),
-                false,
-            );
-            if !catalog.tools.is_empty() {
-                let mut names = Vec::with_capacity(catalog.tools.len().min(MCP_OFFERS));
-                for tool in catalog.tools.iter().take(MCP_OFFERS) {
-                    names.push(tool.name.as_str());
-                }
-                status_line(
-                    I18N.format("mcp-tools", [("names", names.join(", ").into())]),
-                    false,
-                );
-            }
-            if catalog.tools.len() > MCP_OFFERS {
-                status_line(
-                    I18N.format("mcp-offer-limit", [("count", (MCP_OFFERS as i64).into())]),
-                    false,
-                );
-            }
-        } else if configured {
-            status_line(I18N.text("mcp-connecting"), false);
         }
-    });
+    }
 }
-
-/// Workers see only the first tools of a catalog (DL.AgentMcp.WorkerNative.maxOffers).
-const MCP_OFFERS: usize = 32;
 
 // ---------------------------------------------------------------- timers
 
@@ -871,20 +794,11 @@ fn github_account_card(refresh: Callback) {
     }
 }
 
-// ---------------------------------------------------------------- notices
-
-/// App-wide connections shown under the user's profile.
 #[tessera]
-pub(super) fn notice_settings() {
+pub(super) fn connection_settings() {
     let revision = remember(|| 0_u64);
     let refresh = Callback::new(move || revision.with_mut(|r| *r += 1));
-    key(revision.get(), move || {
-        github_account_card(refresh);
-        spacer().modifier(Modifier::new().height(Dp(12.0)));
-        notice_connection(true, refresh);
-        spacer().modifier(Modifier::new().height(Dp(12.0)));
-        notice_connection(false, refresh);
-    });
+    key(revision.get(), move || github_account_card(refresh));
 }
 
 #[tessera]
@@ -898,156 +812,22 @@ fn connection_identity(title: String) {
 #[tessera]
 fn confirm_disconnect(service: String, message: String, close: Callback, confirm: Callback) {
     let title = I18N.format("connection-disconnect-title", [("service", service.into())]);
-    dialog(close)
-        .accessibility_label(title.clone())
-        .content(move || {
-            basic_dialog()
-                .headline(title.clone())
-                .supporting_text(I18N.text(&message))
-                .dismiss_button(move || {
-                    button()
-                        .variant(ButtonVariant::Text)
-                        .on_click_shared(close)
-                        .child(|| text(I18N.text("drawer-cancel")));
-                })
-                .confirm_button(move || {
-                    button()
-                        .on_click_shared(confirm)
-                        .child(|| text(I18N.text("connection-disconnect")));
-                });
-        });
-}
-
-#[tessera]
-fn notice_connection(mail: bool, refresh: Callback) {
-    let notices = connections::notices();
-    let identity = if mail {
-        notices.smtp.map(|r| r.recipient)
-    } else {
-        notices.ntfy.map(|r| r.topic)
-    };
-    let configured = identity.is_some();
-    let paused = if mail {
-        notices.smtp_paused
-    } else {
-        notices.ntfy_paused
-    };
-    let label = if mail {
-        "connection-mail"
-    } else {
-        "notice-ntfy"
-    };
-    let title = I18N.text(label);
-    let edit = remember(|| false);
-    let disconnect = remember(|| false);
-    let error = remember(|| None::<String>);
-    let theme = use_context::<MaterialTheme>().unwrap().get();
-    let scheme = theme.color_scheme;
-    authorization_card(title.clone(), move || {
-        if let Some(identity) = &identity {
-            list_item()
-                .modifier(Modifier::new().fill_max_width())
-                .headline(I18N.text(label))
-                .supporting_text(format!(
-                    "{} · {}",
-                    identity,
-                    I18N.text(if paused {
-                        "connection-notify-off"
-                    } else {
-                        "connection-notify-on"
-                    })
-                ))
-                .trailing(|| {
-                    tessera_components::md3::icon::icon().painter(outlined::CHEVRON_RIGHT_SVG)
-                })
-                .on_click(move || edit.set(true));
-        } else {
-            connection_identity(I18N.text(label));
-        }
-        if let Some(message) = error.get() {
-            status_line(message, true);
-        }
-        authorization_buttons(move || {
-            if configured {
+    settings_dialog(close, title.clone(), move || {
+        basic_dialog()
+            .headline(title.clone())
+            .supporting_text(I18N.text(&message))
+            .dismiss_button(move || {
                 button()
-                    .variant(ButtonVariant::Outlined)
-                    .on_click(move || disconnect.set(true))
+                    .variant(ButtonVariant::Text)
+                    .on_click_shared(close)
+                    .child(|| text(I18N.text("drawer-cancel")));
+            })
+            .confirm_button(move || {
+                button()
+                    .on_click_shared(confirm)
                     .child(|| text(I18N.text("connection-disconnect")));
-            } else {
-                button()
-                    .on_click(move || edit.set(true))
-                    .child(|| text(I18N.text("connection-connect")));
-            }
-        });
-    })
-    .heading_content(move || {
-        let cover = surface()
-            .modifier(Modifier::new().fill_max_width().height(Dp(132.0)))
-            .style(scheme.secondary_container.into())
-            .content_alignment(Alignment::Center);
-        if configured {
-            cover.on_click(move || edit.set(true)).accessibility_label(
-                I18N.format("connection-manage", [("service", I18N.text(label).into())]),
-            );
-        }
-        cover.child(move || {
-            tessera_components::md3::icon::icon()
-                .painter(if mail {
-                    outlined::MAIL_SVG
-                } else {
-                    outlined::NOTIFICATIONS_SVG
-                })
-                .size(Dp(52.0))
-                .tint(scheme.on_secondary_container);
-        });
-    });
-    if edit.get() {
-        let close = Callback::new(move || edit.set(false));
-        let save = Callback::new(move || {
-            edit.set(false);
-            refresh.call();
-        });
-        let title = I18N.format("connection-manage", [("service", title.clone().into())]);
-        dialog(close)
-            .accessibility_label(title.clone())
-            .content(move || {
-                basic_dialog()
-                    .headline(title.clone())
-                    .content(move || {
-                        if mail {
-                            smtp_form(save, configured);
-                        } else {
-                            ntfy_form(save, configured);
-                        }
-                    })
-                    .dismiss_button(move || {
-                        button()
-                            .variant(ButtonVariant::Text)
-                            .on_click_shared(close)
-                            .child(|| text(I18N.text("drawer-cancel")));
-                    });
             });
-    }
-    if disconnect.get() {
-        confirm_disconnect(
-            title,
-            "connection-disconnect-notice".to_owned(),
-            Callback::new(move || disconnect.set(false)),
-            Callback::new(move || {
-                disconnect.set(false);
-                match with_backend(|b| {
-                    if mail {
-                        connections::set_smtp(b, None)
-                    } else {
-                        connections::set_ntfy(b, None)
-                    }
-                }) {
-                    Ok(()) => refresh.call(),
-                    Err(e) => error.set(Some(failure(e))),
-                }
-            }),
-        );
-    }
+    });
 }
 
 // ---------------------------------------------------------------- automations
@@ -1327,11 +1107,9 @@ pub(super) fn automations_content() {
     // A background task can refresh the list while this editor is open.
     if let Some(title) = draft.with(|draft| draft.as_ref().map(Draft::dialog_title)) {
         let close = Callback::new(move || draft.set(None));
-        dialog(close)
-            .accessibility_label(I18N.text(title))
-            .content(move || {
-                draft_editor(editor_sessions.clone(), draft, refresh);
-            });
+        settings_dialog(close, I18N.text(title), move || {
+            draft_editor(editor_sessions.clone(), draft, refresh);
+        });
     }
 }
 
@@ -1397,6 +1175,8 @@ fn automation_card(
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = theme.color_scheme;
+    let github_connected =
+        !matches!(&item, Automation::Github(_)) || connections::github_signed_in();
     surface()
         .modifier(Modifier::new().fill_max_width())
         .shape(theme.shapes.large)
@@ -1462,11 +1242,11 @@ fn automation_card(
                             text(I18N.text(github_filter_label(task.settings.filter)))
                                 .style(theme.typography.body_medium)
                                 .color(scheme.on_surface_variant);
-                            if task.paused || !connections::github_signed_in() || task.failed {
-                                text(I18N.text(if task.paused {
-                                    "automation-paused"
-                                } else if !connections::github_signed_in() {
+                            if task.paused || !github_connected || task.failed {
+                                text(I18N.text(if !github_connected {
                                     "automation-reconnect"
+                                } else if task.paused {
+                                    "automation-paused"
                                 } else {
                                     "automation-poll-failed"
                                 }))
@@ -1548,6 +1328,10 @@ fn automation_card(
                                     task_pause_button(
                                         paused,
                                         Callback::new(move || {
+                                            if paused && !connections::github_signed_in() {
+                                                error.set(Some(I18N.text("github-login-required")));
+                                                return;
+                                            }
                                             match with_backend(|b| {
                                                 b.pause_github_event_task(id, !paused)
                                             }) {
@@ -1555,7 +1339,8 @@ fn automation_card(
                                                 Err(e) => error.set(Some(failure(e))),
                                             }
                                         }),
-                                    );
+                                    )
+                                    .enabled(!paused || github_connected);
                                     icon_button()
                                         .standard()
                                         .size(IconButtonSize::Small)
@@ -1575,10 +1360,11 @@ fn automation_card(
 }
 
 #[tessera]
-fn task_pause_button(paused: bool, action: Callback) {
+fn task_pause_button(paused: bool, action: Callback, enabled: Option<bool>) {
     icon_button()
         .standard()
         .size(IconButtonSize::Small)
+        .enabled(enabled.unwrap_or(true))
         .icon(if paused {
             outlined::PLAY_ARROW_SVG
         } else {
@@ -1604,6 +1390,8 @@ fn draft_editor(sessions: Vec<(Actor, String)>, draft: State<Option<Draft>>, ref
     });
     let error = remember(|| None::<String>);
     let close = Callback::new(move || draft.set(None));
+    let router = use_router();
+    let github_connected = !current.is_event() || connections::github_signed_in();
     let panel = basic_dialog()
         .headline(I18N.text(current.dialog_title()))
         .dismiss_button(move || {
@@ -1658,7 +1446,8 @@ fn draft_editor(sessions: Vec<(Actor, String)>, draft: State<Option<Draft>>, ref
         settings, interval, ..
     } = &current
     {
-        let ready = core.get().is_some()
+        let ready = github_connected
+            && core.get().is_some()
             && settings.repository.trim().contains('/')
             && interval
                 .parse::<u64>()
@@ -1667,6 +1456,10 @@ fn draft_editor(sessions: Vec<(Actor, String)>, draft: State<Option<Draft>>, ref
             button()
                 .enabled(ready)
                 .on_click(move || {
+                    if !connections::github_signed_in() {
+                        error.set(Some(I18N.text("github-login-required")));
+                        return;
+                    }
                     let (
                         Some(core),
                         Some(Draft::Github {
@@ -1706,8 +1499,19 @@ fn draft_editor(sessions: Vec<(Actor, String)>, draft: State<Option<Draft>>, ref
             Draft::Github {
                 settings, interval, ..
             } => {
-                event_type_picker();
-                github_event_fields(draft, settings, interval);
+                if github_connected {
+                    event_type_picker();
+                    github_event_fields(draft, settings, interval);
+                } else {
+                    status_line(I18N.text("automation-github-login"), false);
+                    button()
+                        .variant(ButtonVariant::Tonal)
+                        .on_click(move || {
+                            close.call();
+                            router.with_mut(super::open_connections);
+                        })
+                        .child(|| text(I18N.text("github-sign-in")));
+                }
             }
             Draft::Timer {
                 content,
@@ -1719,8 +1523,10 @@ fn draft_editor(sessions: Vec<(Actor, String)>, draft: State<Option<Draft>>, ref
                 timer_fields(draft, content, at_ms, custom).every_optional(every);
             }
         });
-        section_label(I18N.text("automation-destination"));
-        session_picker(sessions.clone(), core, false);
+        if github_connected {
+            section_label(I18N.text("automation-destination"));
+            session_picker(sessions.clone(), core, false);
+        }
         if let Some(message) = error.get() {
             status_line(message, true);
         }

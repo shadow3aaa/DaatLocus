@@ -1,6 +1,6 @@
-//! Worker reads over the built-in GitHub adapter. Objects in a repository
-//! connected to the Session is readable without a grant (AgentGithubRead.admits).
-use super::{Binding, Github, Route, decode, live, positive};
+//! Worker reads over the built-in GitHub adapter. Repository reads and account
+//! search share the same durable allowance (AgentGithubRead.ReadScope).
+use super::{Binding, Github, Route, decode, live, positive, search};
 use crate::{
     Actor, Request, agent_tool::McpCorrelation, kernel::Turn, mcp::WorkerReceipt, store::Store,
 };
@@ -15,25 +15,31 @@ use std::{
     time::Duration,
 };
 
+// Retired attestation calls cannot be replayed. Settle only their old pending
+// rows as failures so their original Provider correlations can still resume.
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS github_worker_reads(
  core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,
  seq INTEGER NOT NULL, generation INTEGER NOT NULL, turn TEXT NOT NULL,
- scope TEXT NOT NULL, correlation TEXT NOT NULL, result TEXT,
- PRIMARY KEY(core,request,worker,seq), UNIQUE(core,request,worker,correlation)) WITHOUT ROWID;
-DROP TABLE IF EXISTS github_worker_read_grants;";
+  scope TEXT NOT NULL, correlation TEXT NOT NULL, result TEXT,
+  PRIMARY KEY(core,request,worker,seq), UNIQUE(core,request,worker,correlation)) WITHOUT ROWID;
+ UPDATE github_worker_reads SET result='null'
+ WHERE result IS NULL
+   AND CASE WHEN json_valid(scope) THEN json_type(scope,'$.attestation') IS NOT NULL ELSE 0 END;
+ DROP TABLE IF EXISTS github_worker_read_grants;";
 const REVISION: u64 = 1;
 const MAX_CALLS: u64 = 8;
-const MAX_OUTPUT: usize = 16384;
+pub(super) const MAX_OUTPUT: usize = 16384;
 const PAGE_SIZE: usize = 20;
 const MAX_PATH: usize = 1024;
 const MAX_REF: usize = 255;
 const DIRECTORY_LIMIT: usize = 1000;
 const FILE_PAGE_BYTES: usize = 6000;
-const LIST_TEXT: usize = 240;
-const LIST_SMALL_TEXT: usize = 96;
-const JSON: &str = "application/vnd.github+json";
+pub(super) const LIST_TEXT: usize = 240;
+pub(super) const LIST_SMALL_TEXT: usize = 96;
+pub(super) const JSON: &str = "application/vnd.github+json";
 pub(crate) const TOOL: &str = "dl_github_read";
+const LEGACY_ATTESTATION_ALIAS: &str = "dl_github_verify_attestation";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,7 +144,7 @@ impl GithubReadScope {
     }
 }
 
-fn bounded_id(n: u64) -> bool {
+pub(super) fn bounded_id(n: u64) -> bool {
     (1..=i64::MAX as u64).contains(&n)
 }
 
@@ -158,6 +164,13 @@ pub(crate) struct Selection {
     pub scope: GithubReadScope,
     pub correlation: McpCorrelation,
     pub named: Option<(String, String)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ApiSelection {
+    pub request: super::api::GithubApiRequest,
+    pub epoch: String,
+    pub correlation: McpCorrelation,
 }
 
 /// One repository connected to the Session, offered for reads.
@@ -240,13 +253,21 @@ impl Github {
         &self,
         s: &Store,
         r: &Request,
-        worker: Actor,
+        turn: Turn,
     ) -> Result<Option<String>> {
-        Ok(if read_count(s.mcp_db(), r, worker)? < MAX_CALLS {
-            self.account.as_ref().map(|account| account.epoch.clone())
-        } else {
-            None
-        })
+        let Some(account) = &self.account else {
+            return Ok(None);
+        };
+        Ok(
+            if current(s, r, turn, s.generation)
+                && s.idle_task_source(r)?.is_none()
+                && read_count(s.mcp_db(), r, turn.actor)? < MAX_CALLS
+            {
+                Some(account.epoch.clone())
+            } else {
+                None
+            },
+        )
     }
     fn read_route(&self, core: Actor, scope: &GithubReadScope) -> Option<&Route> {
         self.routes
@@ -304,11 +325,9 @@ impl Github {
             (
                 route.binding.api.clone(),
                 route.token.clone(),
-                ReadFence::Binding(route.identity.clone()),
+                ReadFence::Binding(selected.scope.clone(), route.identity.clone()),
             )
         };
-        let db = s.mcp_db();
-        let request = serde_json::to_string(r)?;
         let mut args = serde_json::to_value(&selected.scope)?;
         if let Some((slug, _)) = &selected.named {
             let props = args.as_object_mut().unwrap();
@@ -317,46 +336,134 @@ impl Github {
             }
             props.insert("repository".into(), json!(slug));
         }
-        let scope = serde_json::to_string(&args)?;
-        let correlation = serde_json::to_string(&selected.correlation)?;
-        let tx = db.unchecked_transaction()?;
-        let seq = read_count(&tx, r, turn.actor)?;
-        if seq >= MAX_CALLS {
-            return Ok(None);
-        }
-        let source = serde_json::to_string(&turn)?;
-        if tx.execute("INSERT INTO github_worker_reads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL) ON CONFLICT DO NOTHING",
-            params![r.core,request,turn.actor,seq,generation,source,scope,correlation])? != 1 { return Ok(None); }
-        tx.commit()?;
-        let (sender, receiver) = mpsc::channel();
-        let number_scope = selected.scope.clone();
-        let mut queried = number_scope.clone();
+        let mut queried = selected.scope.clone();
         let slug = selected.named.as_ref().map(|(slug, _)| slug.clone());
-        // A failed spawn disconnects the receiver and is recorded as failed.
-        let _ = std::thread::Builder::new()
-            .name("dl-github-read".into())
-            .spawn(move || {
-                let result = (|| {
-                    if let Some(slug) = slug {
-                        queried.repository = super::resolve_slug(
-                            auth.as_ref().context("GitHub account is unavailable")?,
-                            &slug,
-                        )?;
-                    }
-                    fetch(api, auth, queried)
-                })();
-                let _ = sender.send(result.ok());
-            });
-        Ok(Some(Pending {
-            seq,
-            selected: number_scope,
-            scope,
-            correlation,
+        start_read(
+            s,
+            r,
+            turn,
+            generation,
+            args,
+            &selected.correlation,
             route,
-            receiver,
-        }))
+            move || {
+                if let Some(slug) = slug {
+                    queried.repository = super::resolve_slug(
+                        auth.as_ref().context("GitHub account is unavailable")?,
+                        &slug,
+                    )?;
+                }
+                fetch(api, auth, queried)
+            },
+        )
     }
 
+    pub(crate) fn begin_api_read(
+        &self,
+        s: &Store,
+        r: &Request,
+        turn: Turn,
+        generation: u64,
+        selected: &ApiSelection,
+    ) -> Result<Option<Pending>> {
+        if !current(s, r, turn, generation) || s.idle_task_source(r)?.is_some() {
+            return Ok(None);
+        }
+        let Some(account) = self.account.as_ref().filter(|a| a.epoch == selected.epoch) else {
+            return Ok(None);
+        };
+        let request = selected.request.clone();
+        request.admits(true)?;
+        let auth = account.token.clone();
+        start_read(
+            s,
+            r,
+            turn,
+            generation,
+            json!({"api":request}),
+            &selected.correlation,
+            ReadFence::Account(account.epoch.clone()),
+            move || {
+                let result = request
+                    .execute(&auth, true)?
+                    .context("GitHub API response unavailable")?;
+                Ok(serde_json::to_string(&result)?)
+            },
+        )
+    }
+
+    pub(crate) fn begin_search(
+        &self,
+        s: &Store,
+        r: &Request,
+        turn: Turn,
+        generation: u64,
+        selected: &search::Selection,
+    ) -> Result<Option<Pending>> {
+        if !current(s, r, turn, generation)
+            || s.idle_task_source(r)?.is_some()
+            || !selected.query.valid()
+        {
+            return Ok(None);
+        }
+        let Some(account) = self.account.as_ref().filter(|a| a.epoch == selected.epoch) else {
+            return Ok(None);
+        };
+        let query = selected.query.clone();
+        let token = account.token.clone();
+        start_read(
+            s,
+            r,
+            turn,
+            generation,
+            json!({"search":query,"epoch":account.epoch}),
+            &selected.correlation,
+            ReadFence::Account(account.epoch.clone()),
+            move || search::fetch(token, query),
+        )
+    }
+}
+
+fn start_read(
+    s: &Store,
+    r: &Request,
+    turn: Turn,
+    generation: u64,
+    args: Value,
+    correlation: &McpCorrelation,
+    route: ReadFence,
+    fetch: impl FnOnce() -> Result<String> + Send + 'static,
+) -> Result<Option<Pending>> {
+    let db = s.mcp_db();
+    let request = serde_json::to_string(r)?;
+    let scope = serde_json::to_string(&args)?;
+    let correlation = serde_json::to_string(correlation)?;
+    let tx = db.unchecked_transaction()?;
+    let seq = read_count(&tx, r, turn.actor)?;
+    if seq >= MAX_CALLS {
+        return Ok(None);
+    }
+    let source = serde_json::to_string(&turn)?;
+    if tx.execute("INSERT INTO github_worker_reads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL) ON CONFLICT DO NOTHING",
+            params![r.core,request,turn.actor,seq,generation,source,scope,correlation])? != 1 { return Ok(None); }
+    tx.commit()?;
+    let (sender, receiver) = mpsc::channel();
+    // A failed spawn disconnects the receiver and is recorded as failed.
+    let _ = std::thread::Builder::new()
+        .name("dl-github-read".into())
+        .spawn(move || {
+            let _ = sender.send(fetch().ok());
+        });
+    Ok(Some(Pending {
+        seq,
+        scope,
+        correlation,
+        route,
+        receiver,
+    }))
+}
+
+impl Github {
     pub(crate) fn settle_read(
         &self,
         s: &Store,
@@ -368,8 +475,8 @@ impl Github {
     ) -> Result<()> {
         let current_route = match &pending.route {
             ReadFence::Account(epoch) => self.account.as_ref().is_some_and(|a| a.epoch == *epoch),
-            ReadFence::Binding(identity) => self
-                .read_route(r.core, &pending.selected)
+            ReadFence::Binding(scope, identity) => self
+                .read_route(r.core, scope)
                 .is_some_and(|route| Arc::ptr_eq(&route.identity, identity)),
         };
         if !current(s, r, turn, generation)
@@ -388,7 +495,6 @@ impl Github {
 
 pub(crate) struct Pending {
     seq: u64,
-    selected: GithubReadScope,
     correlation: String,
     scope: String,
     route: ReadFence,
@@ -397,7 +503,7 @@ pub(crate) struct Pending {
 
 enum ReadFence {
     Account(String),
-    Binding(Arc<()>),
+    Binding(GithubReadScope, Arc<()>),
 }
 
 fn current(s: &Store, r: &Request, turn: Turn, generation: u64) -> bool {
@@ -442,25 +548,70 @@ pub(crate) fn history(
         {
             return Ok(None);
         }
+        let scope: Value = serde_json::from_str(&scope)?;
+        let (alias, arguments, result, error) = if let Some(arguments) = scope.get("api") {
+            let result = text
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .unwrap_or_else(|| json!({"code":"github_api_unavailable"}));
+            let error = !result["status"]
+                .as_u64()
+                .is_some_and(|s| (200..300).contains(&s))
+                || result["body"]["errors"]
+                    .as_array()
+                    .is_some_and(|e| !e.is_empty());
+            (super::api::READ, arguments.clone(), result, error)
+        } else if let Some(arguments) = scope.get("search") {
+            let result = text
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .unwrap_or_else(|| json!({"code":"github_search_unavailable"}));
+            (search::ALIAS, arguments.clone(), result, text.is_none())
+        } else if let Some(arguments) = scope.get("attestation") {
+            let result = text
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()?
+                .unwrap_or_else(|| json!({"status":"verifier_unavailable"}));
+            let error = result["status"] != "verified";
+            (LEGACY_ATTESTATION_ALIAS, arguments.clone(), result, error)
+        } else {
+            (TOOL, scope, json!({"text":text}), text.is_none())
+        };
         history.push(WorkerReceipt {
-            alias: TOOL.into(),
+            alias: alias.into(),
             correlation: serde_json::from_str(&row.get::<_, String>(1)?)?,
-            arguments: serde_json::from_str(&scope)?,
-            error: text.is_none(),
-            result: json!({"text":text}),
+            arguments,
+            error,
+            result,
         });
     }
     Ok(Some(history))
 }
 
-struct ReadClient {
+pub(super) struct ReadClient {
     api: url::Url,
     token: Option<ureq::http::HeaderValue>,
     agent: ureq::Agent,
 }
 
 impl ReadClient {
-    fn get(
+    pub(super) fn new(api: url::Url, token: Option<ureq::http::HeaderValue>) -> Self {
+        Self {
+            api,
+            token,
+            agent: ureq::Agent::config_builder()
+                .https_only(true)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(15)))
+                .build()
+                .into(),
+        }
+    }
+
+    pub(super) fn get(
         &self,
         url: &url::Url,
         accept: &str,
@@ -573,7 +724,7 @@ fn window_start(page: u64, stride: usize, len: usize) -> usize {
         .min(len as u64) as usize
 }
 
-fn field(value: &Value, key: &str, limit: usize) -> String {
+pub(super) fn field(value: &Value, key: &str, limit: usize) -> String {
     excerpt(value[key].as_str().unwrap_or_default(), limit)
 }
 
@@ -659,16 +810,7 @@ fn fetch(
 ) -> Result<String> {
     let repo = scope.repository;
     let root = format!("repositories/{repo}");
-    let client = ReadClient {
-        api,
-        token,
-        agent: ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(15)))
-            .build()
-            .into(),
-    };
+    let client = ReadClient::new(api, token);
     use GithubReadOperation::*;
     let page = scope.page.unwrap_or(1);
     let state = Some(scope.state.unwrap_or(GithubReadState::All));

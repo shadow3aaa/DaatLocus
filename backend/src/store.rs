@@ -48,6 +48,7 @@ pub struct Store {
     pub terminal: Option<crate::terminal::Host>,
     pub config: AppConfig,
     pub(crate) session_reasoning: BTreeMap<Actor, Option<crate::ReasoningBudget>>,
+    review_revisions: BTreeMap<Actor, u64>,
     memory_oauth: BTreeMap<String, OAuthBinding>,
     pub frontend_settings: FrontendSettings,
     pub user_profile: UserProfile,
@@ -319,20 +320,22 @@ impl Store {
         tx.execute_batch(frontend_settings::SCHEMA)?;
         tx.execute_batch(crate::threads::SCHEMA)?;
         tx.execute_batch(crate::permission::SCHEMA)?;
+        crate::permission::ensure_auto_policy(&tx)?;
         tx.execute_batch(crate::native_permission::SCHEMA)?;
         tx.execute_batch(crate::permission::RETIRE_LEGACY_REVIEWS)?;
         tx.execute_batch(crate::mcp::SCHEMA)?;
         tx.execute_batch(crate::trace::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
+        tx.execute_batch(crate::agent_routing::RETIRE_REMOVED_NOTICES)?;
         tx.execute_batch(crate::native_router::SCHEMA)?;
         tx.execute_batch(crate::dispatch_route::SCHEMA)?;
         tx.execute_batch(crate::native_router_read::SCHEMA)?;
         tx.execute_batch(crate::github::SCHEMA)?;
         tx.execute_batch(crate::github::automation::SCHEMA)?;
         tx.execute_batch(crate::github::read::SCHEMA)?;
+        tx.execute_batch(crate::github::login::SCHEMA)?;
         tx.execute_batch(crate::github::comment::SCHEMA)?;
         tx.execute_batch(crate::github::write::SCHEMA)?;
-        tx.execute_batch(crate::notice::email::SCHEMA)?;
         tx.execute_batch(crate::device_daemon::SCHEMA)?;
         tx.execute_batch(crate::watchdog::SCHEMA)?;
         tx.execute_batch(crate::team::SCHEMA)?;
@@ -344,7 +347,6 @@ impl Store {
         tx.execute_batch(crate::timer::SCHEMA)?;
         crate::timer::ensure_manual_pause(&tx)?;
         tx.execute_batch(crate::telegram::SCHEMA)?;
-        tx.execute_batch(crate::postmark::SCHEMA)?;
         tx.execute_batch(crate::calendar::SCHEMA)?;
         if !matches!(mode, crate::deployment::Open::Unmanaged) {
             crate::device_daemon::retire_issued(&tx)?;
@@ -433,6 +435,7 @@ impl Store {
             foreground: false,
             volatile: Vec::new(),
             session_reasoning: BTreeMap::new(),
+            review_revisions: BTreeMap::new(),
         })
     }
     pub fn boundary(&self) -> Boundary<'_> {
@@ -549,7 +552,60 @@ impl Store {
             self.foreground && self.kernel.session_records.contains_key(&core),
             "Automatic review policy is unavailable"
         );
-        crate::permission::set_auto_rule(&mut self.db, core, enabled)
+        let changed = crate::permission::auto_review_enabled(&self.db, core)? != enabled;
+        crate::permission::set_auto_rule(&mut self.db, core, enabled)?;
+        if changed {
+            let revision = self.review_revisions.entry(core).or_default();
+            *revision = revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn review_revision(&self, core: Actor) -> u64 {
+        self.review_revisions
+            .get(&core)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Only a submitted Owner message, not timer or connector text, can authorize an auto-review.
+    pub(crate) fn github_review_input(
+        &self,
+        request: &Request,
+    ) -> Result<Option<Vec<crate::Body>>> {
+        let root = Request::root(request.core, request.key);
+        let Some(fact) = root
+            .key
+            .checked_add(1)
+            .and_then(|id| i64::try_from(id).ok())
+        else {
+            return Ok(None);
+        };
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT body FROM facts WHERE id=?1", [fact], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(raw) = raw
+            && matches!(serde_json::from_str::<Event>(&raw)?, Event::Accept(core, key, _, request)
+                if core == root.core && key == root.key && request == root)
+            && let Some(job) = self.kernel.jobs.get(&root)
+        {
+            let mut captured = Vec::new();
+            let mut bytes = 0usize;
+            for input in self.kernel.inputs(&root, job) {
+                bytes = bytes.saturating_add(input.text.len());
+                if bytes > 16_384 {
+                    return Ok(None);
+                }
+                let mut input = input.into_owned();
+                input.attachments.clear();
+                captured.push(input);
+            }
+            return Ok(Some(captured));
+        }
+        Ok(None)
     }
 
     pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {
@@ -607,9 +663,8 @@ impl Store {
         &mut self.db
     }
 
-    pub(crate) fn github_push_source(&self, core: Actor) -> Option<(PathBuf, PathBuf)> {
-        let workspace = self.terminal.as_ref()?.workspace(&self.kernel, core)?;
-        Some((workspace, self.private_dir.clone()?))
+    pub(crate) fn github_workspace(&self, core: Actor) -> Option<PathBuf> {
+        self.terminal.as_ref()?.workspace(&self.kernel, core)
     }
 
     pub(crate) fn apply_github_webhook(
@@ -825,13 +880,11 @@ impl Store {
         &mut self,
         ticket: IdleTicket,
         answer: &agent_routing::IdleAnswer,
-        routes: agent_routing::NoticeRoutesReady,
     ) -> Result<bool> {
         if !self.foreground || !self.kernel.online() || !self.active_session(ticket.core) {
             return Ok(false);
         }
-        self.agent_router(ticket.core)
-            .commit_idle(ticket, answer, routes)
+        self.agent_router(ticket.core).commit_idle(ticket, answer)
     }
 
     pub(crate) fn abandon_idle_router(&mut self, ticket: IdleTicket) -> Result<bool> {
@@ -1009,14 +1062,13 @@ impl Store {
     pub(crate) fn next_notice(
         &self,
         after: Option<Actor>,
-        mut route: impl FnMut(Actor, agent_routing::Notice, agent_routing::Channel, &str) -> bool,
     ) -> Result<Option<agent_routing::ActionKey>> {
         if !self.foreground || !self.kernel.online() {
             return Ok(None);
         }
         agent_routing::next_local_head(&self.db, after, true, |core, decision| {
             self.active_session(core)
-                && matches!(decision, agent_routing::Decision::Tell { kind,channel,text } if route(core,*kind,*channel,text))
+                && matches!(decision, agent_routing::Decision::Tell { channel: agent_routing::Channel::Conversation, text, .. } if !text.is_empty())
         })
     }
 
@@ -1030,53 +1082,7 @@ impl Store {
         {
             return Ok(false);
         }
-        agent_routing::confirm_notice(&mut self.db, permit, None)
-    }
-
-    pub(crate) fn bind_email_recipient(&mut self, core: Actor, address: &str) -> Result<()> {
-        ensure!(
-            self.foreground && self.active_session(core),
-            "Email Session is unavailable"
-        );
-        crate::notice::email::bind(&mut self.db, core, address)
-    }
-
-    /// Startup-only binding, reached under the authority service's current
-    /// provisioning lease. Its write-time guard also covers this transaction.
-    pub(crate) fn bind_startup_notice_recipients<'a>(
-        &mut self,
-        recipients: impl Iterator<Item = (Actor, &'a str)>,
-    ) -> Result<()> {
-        let tx = self.db.transaction()?;
-        for (core, address) in recipients {
-            crate::notice::email::bind_in(&tx, core, address)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn settle_remote_notice(
-        &mut self,
-        completion: &crate::notice::RemoteCompletion,
-    ) -> Result<()> {
-        use crate::notice::RemoteReceipt;
-        let (key, fence) = completion.issue();
-        if !self.foreground || self.generation != fence {
-            return Ok(());
-        }
-        let confirmed = match completion.receipt() {
-            Some((permit, RemoteReceipt::Ntfy(id))) => {
-                agent_routing::confirm_notice(&mut self.db, permit, Some(id))?
-            }
-            Some((permit, RemoteReceipt::Smtp(envelope))) => {
-                agent_routing::confirm_email(&mut self.db, permit, envelope)?
-            }
-            None => false,
-        };
-        if !confirmed {
-            agent_routing::mark_notice_unknown(&self.db, key, fence)?;
-        }
-        Ok(())
+        agent_routing::confirm_conversation_notice(&mut self.db, permit)
     }
 
     pub(crate) fn conversation_notices(
@@ -1757,65 +1763,6 @@ impl Store {
             &self.kernel,
             &binding,
             message.message_id,
-            text,
-        )?;
-        crate::deployment::leave_remote(&tx)?;
-        tx.commit()?;
-        Ok(Delivery::Accepted)
-    }
-
-    pub(crate) fn provision_postmark(
-        &mut self,
-        epoch: u64,
-        core: Actor,
-        recipient: String,
-    ) -> Result<crate::postmark::Webhook> {
-        ensure!(
-            self.active_session(core),
-            "Postmark requires an active Session"
-        );
-        let tx = self.db.transaction()?;
-        let webhook = crate::postmark::provision(&tx, epoch, core, recipient)?;
-        tx.commit()?;
-        Ok(webhook)
-    }
-
-    pub(crate) fn postmark_delivery(
-        &mut self,
-        connection: u64,
-        password: &str,
-        body: &[u8],
-    ) -> Result<crate::postmark::Delivery> {
-        use crate::postmark::{self, Delivery};
-        let tx = self.db.transaction()?;
-        let Some(binding) = postmark::authenticate(&tx, connection, password)? else {
-            return Ok(Delivery::Denied);
-        };
-        let Ok(message) = serde_json::from_slice::<postmark::Message<'_>>(body) else {
-            return Ok(Delivery::Malformed);
-        };
-        let Some(text) = message.accepted_text(&binding) else {
-            return Ok(Delivery::Accepted);
-        };
-        if !self.kernel.online() {
-            return Ok(Delivery::Unavailable);
-        }
-        if !self
-            .kernel
-            .session_records
-            .get(&binding.core)
-            .is_some_and(|s| s.status == SessionStatus::Active)
-        {
-            return Ok(Delivery::Accepted);
-        }
-        if !self.authority.enter_ingress(&tx)? {
-            return Ok(Delivery::Denied);
-        }
-        crate::agent_routing::stage_inbound_mail(
-            &tx,
-            &self.kernel,
-            &binding,
-            &message.provider_id,
             text,
         )?;
         crate::deployment::leave_remote(&tx)?;

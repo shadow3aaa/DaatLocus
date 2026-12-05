@@ -24,6 +24,7 @@ use tessera_components::{
         button_groups::{
             ButtonGroupsController, ButtonGroupsSize, ButtonGroupsStyle, button_groups,
         },
+        dialog::dialog,
         icon::icon,
         icon_button::{IconButtonSize, icon_button},
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
@@ -64,6 +65,15 @@ const SETTINGS_TOOLBAR_BOTTOM_INSET: Dp = Dp(12.0);
 // gap above it at the end of a scroll, not outside the viewport.
 pub(crate) const SETTINGS_TOOLBAR_SCROLL_TAIL: Dp =
     Dp(64.0 + SETTINGS_TOOLBAR_BOTTOM_INSET.0 + SETTINGS_CONTENT_PADDING.0);
+
+#[tessera]
+fn settings_dialog(close: Callback, title: String, content: RenderSlot) {
+    dialog(close).accessibility_label(title).content(move || {
+        boxed()
+            .modifier(Modifier::new().size_in(None, Some(Dp(400.0)), None, None))
+            .children_shared(content);
+    });
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Category {
@@ -164,6 +174,13 @@ pub(crate) fn settings_page() {
     settings_shell();
 }
 
+pub(super) fn open_connections(router: &mut RouterController) {
+    router.push(SettingsSubpageDestination {
+        category: Category::User,
+        page: Page::Connections,
+    });
+}
+
 #[shard]
 fn settings_category(category: Category) {
     settings_shell().active(category).detail(move || {
@@ -199,7 +216,7 @@ fn settings_subpage(category: Category, page: Page) {
                     user_content();
                 }
                 Page::Connections => {
-                    session_settings::notice_settings();
+                    session_settings::connection_settings();
                 }
                 Page::Defaults => {
                     default_models::models_form();
@@ -345,6 +362,7 @@ fn settings_shell(
                                 page == Some(Page::Profile),
                             )
                             .back_optional(page.map(|_| back))
+                            .bounded(page == Some(Page::Mcp))
                             .content_optional(detail);
                         } else {
                             scaffold()
@@ -372,6 +390,7 @@ fn settings_shell(
         )
         .back_shared(back)
         .standalone(true)
+        .bounded(page == Some(Page::Mcp))
         .content_optional(detail);
     } else {
         settings_directory(select).back_shared(back);
@@ -992,19 +1011,22 @@ fn settings_detail_page(
     content: Option<RenderSlot>,
     back: Option<Callback>,
     standalone: Option<bool>,
+    bounded: Option<bool>,
 ) {
     if profile {
         profile_messages(move || {
             settings_detail_panel(title.clone())
                 .content_optional(content)
                 .back_optional(back)
-                .standalone_optional(standalone);
+                .standalone_optional(standalone)
+                .bounded_optional(bounded);
         });
     } else {
         settings_detail_panel(title)
             .content_optional(content)
             .back_optional(back)
-            .standalone_optional(standalone);
+            .standalone_optional(standalone)
+            .bounded_optional(bounded);
     }
 }
 
@@ -1014,6 +1036,7 @@ fn settings_detail_panel(
     content: Option<RenderSlot>,
     back: Option<Callback>,
     standalone: Option<bool>,
+    bounded: Option<bool>,
 ) {
     settings_panel(title, move || {
         if let Some(content) = content {
@@ -1022,6 +1045,7 @@ fn settings_detail_panel(
     })
     .back_optional(back)
     .standalone_optional(standalone)
+    .bounded_optional(bounded)
     .window_chrome(true);
 }
 

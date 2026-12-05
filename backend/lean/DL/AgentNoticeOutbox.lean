@@ -6,28 +6,15 @@ open AgentRouting
 
 inductive Target where
   | conversation (core : Actor)
-  | ntfy (core : Actor) (endpoint topic : String)
-  | smtp (core : Actor) (sender recipient : String)
   deriving DecidableEq
 
 def Target.core : Target → Actor
-  | .conversation core | .ntfy core .. | .smtp core .. => core
+  | .conversation core => core
 
 def Target.channel : Target → Channel
   | .conversation _ => .conversation
-  | .ntfy .. => .im
-  | .smtp .. => .email
 
-def title : AgentRouting.Notice → String
-  | .ready => "DL: Result ready"
-  | .decision => "DL: Decision needed"
-  | .blocked => "DL: Unable to complete"
-  | .progress => "DL: Progress"
-
-def allowed (target : Target) (kind : AgentRouting.Notice) (text : String) : Bool :=
-  match target with
-  | .conversation _ => !text.isEmpty
-  | .ntfy .. | .smtp .. => proactive kind && Thread.fits 4096 text
+def allowed (text : String) : Bool := !text.isEmpty
 
 structure Permit where
   key : ActionKey
@@ -53,7 +40,7 @@ def stageIssue (dir : Thread.Directory) (online : Bool) (routes : Routes) (s : R
       match routes s.core channel with
       | none => none
       | some target =>
-        if target.core != key.core || target.channel != channel || !allowed target kind text then none else
+        if target.core != key.core || target.channel != channel || !allowed text then none else
         some (updateAction s key (fun r => {r with state := .issued, issuedAt := some generation}),
           ⟨key, generation, target, kind, text⟩)
     | _ => none
@@ -63,51 +50,18 @@ def stageIssue (dir : Thread.Directory) (online : Bool) (routes : Routes) (s : R
 def issueCommit (old : Router) (next : Option (Router × Permit)) (committed : Bool) : Router × Option Permit :=
   if committed then next.map (fun (s,p) => (s, some p)) |>.getD (old, none) else (old, none)
 
-structure NtfyReply where
-  id : String
-  event : String
-  topic : String
-  title : String
-  message : String
-
-def validId (id : String) : Bool := Thread.fits 128 id && id.toList.all (fun c => c.isAlpha || c.isDigit)
-
-def binds (p : Permit) (reply : NtfyReply) : Bool :=
-  match p.target with
-  | .conversation _ | .smtp .. => false
-  | .ntfy _ _ topic => validId reply.id && reply.event == "message" && reply.topic == topic &&
-      reply.title == title p.kind && reply.message == p.text
-
-structure Port where
-  responseOnExchange : Permit → NtfyReply → Prop
-  accepted : Permit → String → Prop
-
-/-- HTTP is HTTPS (or a trusted loopback server) with no redirects. The adapter
-    takes an HTTP 200 JSON response from the very POST that consumed the permit.
-    ntfy's returned ID refers to the accepted publication, not a read receipt
-    or a guarantee of delivery to any subscriber. -/
-structure NtfyAssumptions (remote : Port) : Prop where
-  acceptance : ∀ p reply, remote.responseOnExchange p reply → binds p reply = true → remote.accepted p reply.id
-
-def receipt (p : Permit) (reply : NtfyReply) : Option NoticeReceipt :=
-  if binds p reply then some ⟨p.key, p.fence, true⟩ else none
-
-def settle (foreground : Bool) (s : Router) (generation captured : Nat) (p : Permit)
-    (reply : NtfyReply) : Option Router := do
-  if !foreground || generation != captured || p.key.core != s.core then none else
-  let r ← receipt p reply
-  settleExternal s r (fun _ => true)
-
-/-- In the local adapter the durable conversation row supplies its own
-    authentic receipt, in the same transaction as settlement. Unlike a
-    verified remote receipt it cannot be installed from an old permit. -/
+/-- The durable conversation row supplies its receipt in the same transaction as settlement. -/
 def deliverLocal (foreground : Bool) (s : Router) (generation : Nat) (p : Permit) : Option (Router × Permit) := do
   if !foreground || p.fence != generation || p.target != .conversation s.core || p.key.core != s.core then none else
   let out ← settleExternal s ⟨p.key, p.fence, true⟩ (fun _ => true)
   pure (out, p)
 
-def ambiguous (s : Router) (key : ActionKey) (fence : Nat) : Router :=
-  updateAction s key (fun r => if r.state == .issued && r.issuedAt == some fence then {r with state := .unknown} else r)
+/-- Preserve old delivery history without letting obsolete destinations block the outbox. -/
+def retireRemoved (row : ActionRow) : ActionRow :=
+  match row.decision with
+  | .tell _ .im _ | .tell _ .email _ =>
+    if row.state == .pending || row.state == .issued then {row with state := .unknown} else row
+  | _ => row
 
 structure Contract : Prop where
   issueOrdered : ∀ dir up routes s gen captured key out permit,
@@ -119,11 +73,8 @@ structure Contract : Prop where
     (∀ row ∈ out.outbox, row.key = key → row.state = .issued ∧ row.issuedAt = some gen)
   commitBound : ∀ old next committed stored permit, issueCommit old next committed = (stored, some permit) →
     committed = true ∧ next = some (stored, permit)
-  receiptBound : AgentRouting.Contract → ∀ remote, NtfyAssumptions remote →
-    ∀ fg s gen captured p reply out, remote.responseOnExchange p reply → settle fg s gen captured p reply = some out →
-    remote.accepted p reply.id ∧ gen = captured ∧
-    (∃ row ∈ s.outbox, row.key = p.key ∧ row.issuedAt = some p.fence) ∧
-    ∀ row ∈ out.outbox, row.key = p.key → row.state = .settled ∧ row.noticeResult = some true
+  retireExact : ∀ row kind ch text, row.decision = .tell kind ch text → (ch = .im ∨ ch = .email) →
+    (row.state = .pending ∨ row.state = .issued) → retireRemoved row = {row with state := .unknown}
   restartNoResend : ∀ dir up routes s gen captured key,
     (∀ row ∈ s.outbox, row.key = key → row.state ≠ .pending) →
     stageIssue dir up routes (recover s) gen captured key = none
@@ -164,16 +115,8 @@ theorem verified : AgentNoticeOutbox.Contract := by
         by_cases eq : before.key = key <;> simp_all
   · intro s next ok out p h
     cases ok <;> cases next <;> simp_all [issueCommit, Prod.ext_iff]
-  · intro routing remote law fg s g c p reply out exchange h
-    have same : g = c := by by_cases eq : g = c <;> simp_all [settle]
-    by_cases valid : binds p reply = true
-    · have receiptOk : settleExternal s ⟨p.key, p.fence, true⟩ (fun _ => true) = some out := by
-        unfold settle at h
-        split at h <;> simp_all [receipt]
-      obtain ⟨found, settled⟩ := routing.externalReceiptBound _ _ _ _ receiptOk
-      obtain ⟨row, mem, key, fence, _⟩ := found
-      exact ⟨law.acceptance p reply exchange valid, same, ⟨row, mem, key, fence⟩, settled⟩
-    · simp [settle, receipt, valid] at h
+  · intro row kind ch text decision channel stage
+    rcases channel with rfl | rfl <;> rcases stage with h | h <;> simp [retireRemoved, decision, h]
   · intro dir up routes s gen cap key absent
     cases eq : stageIssue dir up routes (recover s) gen cap key with
     | none => rfl

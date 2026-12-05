@@ -1,4 +1,5 @@
 import DL.AgentGithubRead
+import DL.AgentAutoReview
 
 namespace DL.AgentGithubWrite
 
@@ -22,7 +23,8 @@ inductive Operation where
   | updateIssue (number : Nat) (title body : Option String) (state : Option IssueState)
   | createPull (head base title body : String) (draft : Bool)
   | mergePull (number : Nat) (headSha : String) (method : MergeMethod)
-  | pushBranch (branch commit : String)
+  | api (route : AgentGithubRead.Api.Route) (payload : String)
+  | clone (destination : String) (ref : Option String) (pull : Option Nat)
   deriving DecidableEq
 
 def safeText (limit : Nat) (s : String) : Bool :=
@@ -41,6 +43,21 @@ def branch (s : String) : Bool := Thread.fits maxBranch s && s != "@" &&
 def sha (s : String) : Bool := s.utf8ByteSize == 40 && s.toList.all
   (fun c => c.isDigit || "abcdefABCDEF".contains c)
 
+def workspaceName (name : String) : Bool :=
+  Thread.fits 128 name && !name.startsWith "." && !name.endsWith "." && name.toList.all
+    (fun c => c.isAlpha && c.toNat < 128 || c.isDigit || "-_.".contains c)
+
+def cloneTarget (name : String) (ref : Option String) (pull : Option Nat) : Bool :=
+  workspaceName name && ref.all (fun r => branch r && !r.startsWith "-") &&
+    pull.all AgentGithubRead.boundedId && !(ref.isSome && pull.isSome)
+
+structure ClonePlatform (Plan : Type) (started isolated published freshAtomic : Plan → Prop) : Prop where
+  /-- In-process clone sends credentials only to the fixed HTTPS upload-pack routes of the
+      approved repository, without redirects, inherited Git config, helpers or hooks. -/
+  isolatedClone : ∀ plan, started plan → isolated plan
+  /-- The staged clone is published atomically at the reviewed fresh destination, never over an existing path. -/
+  freshPublication : ∀ plan, published plan → freshAtomic plan
+
 def valid : Operation → Bool
   | .issueComment n text | .pullComment n text =>
     AgentGithubRead.boundedId n && safeText maxText text && !text.trimAscii.isEmpty
@@ -50,7 +67,8 @@ def valid : Operation → Bool
   | .createPull head base title text _ => branch head && branch base && head != base &&
     titleText title && safeText maxText text
   | .mergePull n head _ => AgentGithubRead.boundedId n && sha head
-  | .pushBranch ref commit => branch ref && sha commit
+  | .api route payload => AgentGithubRead.Api.admits route false && payload.utf8ByteSize ≤ 16384
+  | .clone name ref pull => cloneTarget name ref pull
 
 structure Target where
   core : Actor
@@ -72,9 +90,9 @@ def admits (p : Proposal) (live interactive bound unique : Bool) (used pending :
   live && interactive && bound && unique && p.target.core == p.request.core &&
     AgentMcp.WorkerNative.child p.request && valid p.operation && used < maxCalls && pending < maxPending
 
-def pushSource (p : Proposal) (current : Option String) : Bool :=
+def workspaceMatches (p : Proposal) (current : Option String) : Bool :=
   match p.operation with
-  | .pushBranch .. => p.workspace.isSome && p.workspace == current
+  | .clone .. => p.workspace.isSome && p.workspace == current
   | _ => p.workspace.isNone
 
 inductive Status where
@@ -107,7 +125,7 @@ def exchange : Operation → Option (Verb × List String × Nat)
   | .updateIssue n .. => some (.patch, ["issues", toString n], 200)
   | .createPull .. => some (.post, ["pulls"], 201)
   | .mergePull n .. => some (.put, ["pulls", toString n, "merge"], 200)
-  | .pushBranch .. => none
+  | .api .. | .clone .. => none
 
 def resultStatus (prepared : Bool) (http : Nat) (op : Operation) (receiptMatches : Bool) : Status :=
   if !prepared then .notSent
@@ -119,80 +137,53 @@ theorem confirmedReceipt {prepared http op matched}
   unfold resultStatus at h
   split at h <;> simp_all [Bool.and_eq_true]
 
-structure PushPlan where
-  branch : String
-  commit : String
-  refspec : String
-  force : Bool := false
-  deriving DecidableEq
-
-def pushPlan (p : Proposal) (current : Option String) : Option PushPlan := do
-  let .pushBranch ref commit := p.operation | none
-  if pushSource p current && valid p.operation then
-    some ⟨ref, commit, commit ++ ":refs/heads/" ++ ref, false⟩
-  else none
-
-def pushResult (prepared alreadyAtCommit receivedOk oneMatchingRef : Bool) : Status :=
-  if !prepared then .notSent
-  else if alreadyAtCommit || (receivedOk && oneMatchingRef) then .confirmed else .unknown
-
-theorem pushPlanExact {p current out} (h : pushPlan p current = some out) :
-    ∃ ref commit, p.operation = .pushBranch ref commit ∧
-      out = ⟨ref, commit, commit ++ ":refs/heads/" ++ ref, false⟩ ∧
-      p.workspace = current := by
-  cases hOp : p.operation <;> simp [pushPlan, pushSource, hOp] at h
-  exact ⟨_, _, rfl, h.2.symm, h.1.1.2⟩
-
-def maxPackBytes : Nat := 64 * 1024 * 1024
-
 /-- OAuth App tokens use the token as the Basic username for Git over HTTPS,
     not the GitHub App installation-token scheme. -/
 def oauthBasic (token : String) : String := token ++ ":x-oauth-basic"
-
-/-- The one command in a v0 receive-pack exchange names the exact observed
-    old commit (or zero to create the branch). A server checks it atomically. -/
-def updateCommand (old : String) (p : PushPlan) : String :=
-  old ++ " " ++ p.commit ++ " refs/heads/" ++ p.branch
-
-def acceptsPush (ref : String) (status : List String) : Bool :=
-  status == ["unpack ok", "ok refs/heads/" ++ ref]
-
-/-- Separate external Git assumptions from REST numeric endpoints. Trusted
-    local Git prepares just the pack and verifies ancestry. It gets neither
-    a GitHub credential nor a network destination. GitHub.com maps the verified
-    owner/name to the numeric repository throughout the authorized exchange.
-    The v0 smart-HTTP report-status confirms the single compare-and-swap branch
-    update; a GitHub rejected/stale old object cannot be reported as confirmed.
-    These are platform assumptions, not properties of Lean I/O. -/
-structure GitPlatform (Anchor : Target → String → Prop)
-    (PushEffect : Target → String → String → Prop)
-    (Exchange : PushPlan → String → Prop) : Prop where
-  exactRef : ∀ target slug plan,
-    Anchor target slug → Exchange plan slug → plan.force = false →
-    PushEffect target plan.branch plan.commit
-
-/-- Nontrivial local boundary: the installed Git can import a commit from a
-    canonical checkout path (including Windows verbatim paths) into a fresh
-    bare repository, and its v0 advertise/receive-pack accepts a single exact
-    old/new/ref command plus the pack. A stale old object cannot receive the
-    same positive `report-status` as a valid update. Authentication and GitHub
-    routing are separate from this local protocol compatibility premise. -/
-structure LocalGitPlatform (Packable : String → String → Prop)
-    (Reported : String → String → String → List String → Prop) : Prop where
-  canonicalCheckout : ∀ path commit, sha commit = true → Packable path commit →
-    ∃ report, Reported path commit "valid" report
-  staleRejected : ∀ path commit ref report, Reported path commit "stale" report →
-    acceptsPush ref report = false
 
 def reject (row : Row) (reviewed : Proposal) (onDevice committed : Bool) : Row :=
   if row.status == .pending && row.proposal == reviewed && onDevice && committed then
     {row with status := .rejected}
   else row
 
+def autoAuthorized (ownerInput active enabled unchanged : Bool) (now deadline : Nat)
+    (verdict : AgentAutoReview.Advice) : Bool :=
+  ownerInput && active && enabled && unchanged && now < deadline && decide (verdict = .approve)
+
+def ownerSubmission (request : Request) : Event → Bool
+  | .accept core key _ root => core == request.core && key == request.rootKey && root == .root core key
+  | _ => false
+
+theorem ownerSubmissionNotIngress (r : Request) (core : Actor) (key : Nat) (body : Body) :
+    ownerSubmission r (.commitInput core key body) = false := rfl
+
+def reviewInputs (owner : Bool) (inputs : List Body) : Option (List Body) :=
+  if owner && !inputs.isEmpty && (inputs.map fun b => b.text.utf8ByteSize).sum ≤ 16384 then
+    some (inputs.map fun b => {b with attachments := []})
+  else none
+
+theorem reviewDoesNotSendAttachments {owner inputs captured} (h : reviewInputs owner inputs = some captured) :
+    ∀ b ∈ captured, b.attachments = [] := by
+  unfold reviewInputs at h
+  split at h
+  · have eq := Option.some.inj h
+    rw [← eq]
+    intro b mem
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
+    rfl
+  · contradiction
+
+structure ReviewAuthorization where
+  ownerApproved : Bool := false
+  coreApproved : Bool := false
+
+def ReviewAuthorization.granted (a : ReviewAuthorization) : Bool := a.ownerApproved || a.coreApproved
+
 /-- Approval is an exact, single-use, durable transition. Only this transition
-    authorizes a network attempt, and there is no transition back to pending. -/
-def issue (row : Row) (reviewed : Proposal) (onDevice current explicit committed : Bool) : Option Row :=
-  if row.status == .pending && row.proposal == reviewed && onDevice && current && explicit && committed then
+     authorizes a network attempt, and there is no transition back to pending. -/
+def issue (row : Row) (reviewed : Proposal) (onDevice current : Bool)
+    (authorization : ReviewAuthorization) (committed : Bool) : Option Row :=
+  if row.status == .pending && row.proposal == reviewed && onDevice && current && authorization.granted && committed then
     some {row with status := .issued}
   else none
 
@@ -204,7 +195,7 @@ def settle (row : Row) (reported : Proposal) (receipt : Status) : Row :=
 
 def recover (row : Row) : Row := settle row row.proposal .unknown
 
-/-- No CLI, raw HTTP tool, or response-selected route. Within the bound numeric
+/-- For the fixed numeric operations (not the general GitHub API adapter), within the bound numeric
     repository, GitHub interprets each fixed request as its named operation.
     GET proves the issue/PR kind before a numbered write. For a pull merge,
     GitHub checks `sha` atomically with the merge. A create-pull names two live
@@ -215,28 +206,44 @@ structure Platform (Prepared Sent Confirmed : Proposal → Prop) : Prop where
     Sent p → Confirmed p → sha head = true
 
 structure Contract : Prop where
-  pushExact : ∀ p current out, pushPlan p current = some out →
-    ∃ ref commit, p.operation = .pushBranch ref commit ∧
-      out = ⟨ref, commit, commit ++ ":refs/heads/" ++ ref, false⟩ ∧ p.workspace = current
-  issueExact : ∀ row reviewed onDevice current explicit committed next,
-    issue row reviewed onDevice current explicit committed = some next →
+  cloneSourceExact : ∀ p destination ref pull current, p.operation = .clone destination ref pull →
+    valid p.operation = true → workspaceMatches p current = true →
+    cloneTarget destination ref pull = true ∧ p.workspace.isSome = true ∧ p.workspace = current
+  apiWriteNotRead : ∀ route payload, valid (.api route payload) = true → AgentGithubRead.Api.readOnly route = false
+  automaticExact : ∀ owner active enabled unchanged now deadline verdict,
+    autoAuthorized owner active enabled unchanged now deadline verdict = true →
+    owner = true ∧ active = true ∧ enabled = true ∧ unchanged = true ∧ now < deadline ∧ verdict = .approve
+  issueExact : ∀ row reviewed onDevice current authorization committed next,
+    issue row reviewed onDevice current authorization committed = some next →
     row.status = .pending ∧ row.proposal = reviewed ∧ onDevice = true ∧ current = true ∧
-    explicit = true ∧ committed = true ∧ next = {row with status := .issued}
+    (authorization.ownerApproved = true ∨ authorization.coreApproved = true) ∧
+    committed = true ∧ next = {row with status := .issued}
   rejectExact : ∀ row reviewed onDevice committed,
     reject row reviewed onDevice committed ≠ row →
     row.status = .pending ∧ row.proposal = reviewed ∧ onDevice = true ∧ committed = true
-  noRepeat : ∀ row reviewed onDevice current explicit committed,
-    row.status ≠ .pending → issue row reviewed onDevice current explicit committed = none
-  noRecoveryReplay : ∀ row reviewed onDevice current explicit committed,
-    row.status = .issued → issue (recover row) reviewed onDevice current explicit committed = none
+  noRepeat : ∀ row reviewed onDevice current authorization committed,
+    row.status ≠ .pending → issue row reviewed onDevice current authorization committed = none
+  noRecoveryReplay : ∀ row reviewed onDevice current authorization committed,
+    row.status = .issued → issue (recover row) reviewed onDevice current authorization committed = none
   resultScoped : ∀ row p receipt, settle row p receipt ≠ row →
     row.status = .issued ∧ row.proposal = p ∧ (receipt = .notSent ∨ receipt = .confirmed ∨ receipt = .unknown)
 
 theorem verified : Contract where
-  pushExact := by intro _ _ _ h; exact pushPlanExact h
+  cloneSourceExact := by
+    intro p destination ref pull current op validOp source
+    rw [op] at validOp
+    rw [workspaceMatches, op] at source
+    exact ⟨validOp, (Bool.and_eq_true_iff.mp source).1, beq_iff_eq.mp (Bool.and_eq_true_iff.mp source).2⟩
+  apiWriteNotRead := by
+    intro route payload h
+    have allowed := (Bool.and_eq_true_iff.mp h).1
+    simpa [AgentGithubRead.Api.admits, Bool.and_eq_true] using (Bool.and_eq_true_iff.mp allowed).2
+  automaticExact := by
+    intros
+    simpa [autoAuthorized, Bool.and_eq_true, and_assoc] using ‹autoAuthorized _ _ _ _ _ _ _ = true›
   issueExact := by
-    intro row reviewed onDevice current explicit committed next h
-    simp only [issue, Bool.and_eq_true, beq_iff_eq] at h
+    intro row reviewed onDevice current authorization committed next h
+    simp only [issue, ReviewAuthorization.granted, Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at h
     split at h <;> grind
   rejectExact := by
     intro row reviewed onDevice committed h

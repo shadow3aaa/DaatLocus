@@ -23,7 +23,6 @@ import DL.AgentAssessment
 import DL.AgentMailbox
 import DL.AgentDispatchOutbox
 import DL.AgentNoticeOutbox
-import DL.AgentEmailNotice
 import DL.AgentPullComment
 import DL.AgentGithubRead
 import DL.AgentGithubWrite
@@ -32,7 +31,6 @@ import DL.AgentAutoReview
 import DL.AgentWorkerDeletion
 import DL.AgentTimer
 import DL.AgentGroupChat
-import DL.AgentInboundMail
 import DL.AgentCalendar
 
 namespace DL.SuperAgent
@@ -65,7 +63,6 @@ structure Contract : Prop where
   routerRead : AgentRouterRead.Contract
   timer : AgentTimer.Contract
   groupChat : AgentGroupChat.Contract
-  inboundMail : AgentInboundMail.Contract
   calendar : AgentCalendar.Contract
   pump : AgentPump.Contract
   idle : AgentIdle.Contract
@@ -75,7 +72,6 @@ structure Contract : Prop where
   mailbox : AgentMailbox.Contract
   dispatchOutbox : AgentDispatchOutbox.Contract
   noticeOutbox : AgentNoticeOutbox.Contract
-  emailNotice : AgentEmailNotice.Contract
   pullComment : AgentPullComment.Contract
   permission : AgentPermission.Contract
   autoReview : AgentAutoReview.Contract

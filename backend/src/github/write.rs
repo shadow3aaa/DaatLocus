@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, io::Read, sync::mpsc, time::Duration};
 use ureq::http::HeaderValue;
 use url::Url;
 
-mod push;
+mod checkout;
 
 pub(crate) const ALIAS: &str = "dl_github_write_draft";
 const MAX_CALLS: u64 = 4;
@@ -30,7 +30,9 @@ CREATE TABLE IF NOT EXISTS github_write_drafts(
  UNIQUE(core,request,worker,correlation));
 CREATE INDEX IF NOT EXISTS github_write_recent ON github_write_drafts(core,id);
 CREATE INDEX IF NOT EXISTS github_write_pending ON github_write_drafts(core,status,route_epoch);
-UPDATE github_write_drafts SET status='unknown' WHERE status='issued';";
+UPDATE github_write_drafts SET status='unknown' WHERE status='issued';
+UPDATE github_write_drafts SET status='not_sent' WHERE status='pending'
+ AND json_extract(scope,'$.operation.operation') IN ('push_branch','clone_gist','upload_asset','download');";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,9 +85,15 @@ pub enum GithubWriteOperation {
         head_sha: String,
         method: GithubMergeMethod,
     },
-    PushBranch {
-        branch: String,
-        commit: String,
+    Api {
+        request: super::api::GithubApiRequest,
+    },
+    Clone {
+        destination: String,
+        #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+        git_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pull: Option<u64>,
     },
 }
 
@@ -98,8 +106,11 @@ pub(crate) fn schema(offer: &Offer) -> Value {
         "create_pull",
         "merge_pull",
     ];
-    if offer.workspace.is_some() {
-        operations.push("push_branch");
+    if offer.repository == 0 {
+        operations.push("api");
+        if offer.clone_root.is_some() {
+            operations.push("clone");
+        }
     }
     let mut schema = json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{
         "operation":{"type":"string","enum":operations},
@@ -107,13 +118,17 @@ pub(crate) fn schema(offer: &Offer) -> Value {
         "title":{"type":"string","maxLength":MAX_TITLE},"body":{"type":"string","maxLength":MAX_TEXT},
         "state":{"type":"string","enum":["open","closed"]},
         "head":{"type":"string","maxLength":MAX_BRANCH},"base":{"type":"string","maxLength":MAX_BRANCH},"draft":{"type":"boolean"},
-        "head_sha":{"type":"string","minLength":40,"maxLength":40},"method":{"type":"string","enum":["merge","squash","rebase"]},
-        "branch":{"type":"string","maxLength":MAX_BRANCH},"commit":{"type":"string","minLength":40,"maxLength":40}
+        "head_sha":{"type":"string","minLength":40,"maxLength":40},"method":{"type":"string","enum":["merge","squash","rebase"]}
     }});
     if offer.repository == 0 {
-        schema["required"] = json!(["operation", "repository"]);
-        schema["properties"]["repository"] =
-            json!({"type":"string","description":"GitHub owner/repo"});
+        schema["properties"]["repository"] = json!({"type":"string","description":"GitHub owner/repo, required except for operation=api"});
+        schema["properties"]["request"] = super::api::schema();
+        if offer.clone_root.is_some() {
+            schema["properties"]["destination"] = json!({"type":"string","description":"New directory name directly under the session workspace"});
+            schema["properties"]["ref"] =
+                json!({"type":"string","description":"Optional branch, tag or exact commit SHA"});
+            schema["properties"]["pull"] = json!({"type":"integer","minimum":1,"maximum":i64::MAX,"description":"Optional PR to check out into the new clone instead of ref"});
+        }
     }
     schema
 }
@@ -189,11 +204,32 @@ impl GithubWriteOperation {
             MergePull {
                 number, head_sha, ..
             } => id(*number) && sha(head_sha),
-            PushBranch {
-                branch: name,
-                commit,
-            } => branch(name) && sha(commit),
+            Api { request } => request.admits(false).is_ok(),
+            Clone {
+                destination,
+                git_ref,
+                pull,
+            } => {
+                checkout::valid_destination(destination)
+                    && git_ref
+                        .as_deref()
+                        .is_none_or(|name| branch(name) && !name.starts_with('-'))
+                    && pull.is_none_or(id)
+                    && !(git_ref.is_some() && pull.is_some())
+            }
         }
+    }
+
+    fn uses_workspace(&self) -> bool {
+        matches!(self, Self::Clone { .. })
+    }
+
+    fn account_only(&self) -> bool {
+        matches!(self, Self::Api { .. } | Self::Clone { .. })
+    }
+
+    pub(crate) fn needs_repository(&self) -> bool {
+        !matches!(self, Self::Api { .. })
     }
 }
 
@@ -209,7 +245,7 @@ pub(crate) struct Selection {
 pub(crate) struct Offer {
     pub repository: u64,
     epoch: String,
-    pub workspace: Option<std::path::PathBuf>,
+    pub clone_root: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,7 +289,9 @@ pub struct GithubWriteReceipt {
     pub comment_id: Option<u64>,
     pub merge_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pushed_commit: Option<String>,
+    pub api_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
 }
 
 struct Row {
@@ -292,14 +330,12 @@ impl Row {
         {
             return Ok(None);
         }
-        if matches!(scope.operation, GithubWriteOperation::PushBranch { .. })
-            && !s
-                .github_push_source(core)
-                .is_some_and(|(workspace, _)| scope.workspace.as_ref() == Some(&workspace))
+        if scope.operation.uses_workspace()
+            && (scope.workspace.is_none() || scope.workspace != s.github_workspace(core))
         {
             return Ok(None);
         }
-        if scope.slug.is_some() {
+        if scope.slug.is_some() || !scope.operation.needs_repository() {
             let Some(account) = github
                 .account
                 .as_ref()
@@ -376,10 +412,7 @@ impl Github {
                 .then(|| Offer {
                     repository: 0,
                     epoch: account.epoch.clone(),
-                    workspace: s
-                        .github_push_source(r.core)
-                        .map(|(path, _)| path)
-                        .filter(|path| path.join(".git").exists()),
+                    clone_root: s.github_workspace(r.core),
                 }));
         }
         let Some(route) = self.write_route(r.core) else {
@@ -390,13 +423,7 @@ impl Github {
             .then(|| Offer {
                 repository: route.binding.repository,
                 epoch: route.write_epoch.clone(),
-                workspace: if route.binding.api.as_str() == "https://api.github.com/" {
-                    s.github_push_source(r.core)
-                        .map(|(workspace, _)| workspace)
-                        .filter(|path| path.join(".git").exists())
-                } else {
-                    None
-                },
+                clone_root: None,
             }))
     }
 
@@ -407,21 +434,26 @@ impl Github {
         t: Turn,
         generation: u64,
         selection: &Selection,
-    ) -> Result<bool> {
+    ) -> Result<Option<GithubWriteDraft>> {
         if generation != s.generation
             || !selection.operation.valid()
             || self.write_offer(s, r, t)?.as_ref() != Some(&selection.offered)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let (connection, instance, repository) = if selection.offered.repository == 0 {
-            if !selection.slug.as_deref().is_some_and(super::valid_slug) {
-                return Ok(false);
+            if selection.operation.needs_repository()
+                && !selection.slug.as_deref().is_some_and(super::valid_slug)
+            {
+                return Ok(None);
             }
             (0, 0, 0)
         } else {
+            if selection.operation.account_only() {
+                return Ok(None);
+            }
             let Some(route) = self.write_route(r.core) else {
-                return Ok(false);
+                return Ok(None);
             };
             (
                 route.binding.connection,
@@ -429,14 +461,14 @@ impl Github {
                 route.binding.repository,
             )
         };
-        let workspace = if matches!(selection.operation, GithubWriteOperation::PushBranch { .. }) {
-            let Some(path) = &selection.offered.workspace else {
-                return Ok(false);
-            };
-            Some(path.clone())
-        } else {
-            None
-        };
+        let workspace = selection
+            .operation
+            .uses_workspace()
+            .then(|| selection.offered.clone_root.clone())
+            .flatten();
+        if selection.operation.uses_workspace() && workspace.is_none() {
+            return Ok(None);
+        }
         let scope = Scope {
             connection,
             instance,
@@ -449,8 +481,27 @@ impl Github {
         let inserted = tx.execute("INSERT INTO github_write_drafts(core,request,worker,correlation,scope,route_epoch,status)
             VALUES (?1,?2,?3,?4,?5,?6,'pending') ON CONFLICT DO NOTHING",
             params![r.core,serde_json::to_string(r)?,t.actor,serde_json::to_string(&selection.correlation)?,serde_json::to_string(&scope)?,selection.offered.epoch])?;
+        let id = tx.last_insert_rowid() as u64;
         tx.commit()?;
-        Ok(inserted == 1)
+        Ok((inserted == 1).then_some(GithubWriteDraft {
+            id,
+            repository: scope.repository,
+            slug: scope.slug,
+            operation: scope.operation,
+            workspace: scope.workspace,
+            status: GithubWriteStatus::Pending,
+            result: None,
+        }))
+    }
+
+    pub(crate) fn write_status(s: &Store, id: u64) -> Result<Option<String>> {
+        Ok(s.mcp_db()
+            .query_row(
+                "SELECT status FROM github_write_drafts WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub(crate) fn write_drafts(&self, s: &Store, core: Actor) -> Result<Vec<GithubWriteDraft>> {
@@ -460,7 +511,8 @@ impl Github {
         let db = s.mcp_db();
         let mut q = db.prepare_cached(
             "SELECT id,request,scope,route_epoch,status,result FROM github_write_drafts
-            WHERE core=?1 ORDER BY (status='pending' AND route_epoch=?2) DESC, id DESC LIMIT 32",
+            WHERE core=?1 AND json_extract(scope,'$.operation.operation') NOT IN ('push_branch','clone_gist','upload_asset','download')
+            ORDER BY (status='pending' AND route_epoch=?2) DESC, id DESC LIMIT 32",
         )?;
         let mut out = Vec::new();
         let epoch = self
@@ -524,9 +576,11 @@ impl Github {
             )
             .optional()?;
         let Some(row) = row else { return Ok(false) };
+        if row.status != "pending" {
+            return Ok(false);
+        }
         let scope: Scope = serde_json::from_str(&row.encoded)?;
-        if row.status != "pending"
-            || reviewed.repository != scope.repository
+        if reviewed.repository != scope.repository
             || reviewed.slug != scope.slug
             || reviewed.operation != scope.operation
             || reviewed.workspace != scope.workspace
@@ -537,15 +591,7 @@ impl Github {
             let Some((api, token)) = row.route(self, s, core, &scope)? else {
                 return Ok(false);
             };
-            let scratch = if scope.workspace.is_some() {
-                let Some((_, private)) = s.github_push_source(core) else {
-                    return Ok(false);
-                };
-                Some(private)
-            } else {
-                None
-            };
-            Some((api, token.clone(), scratch))
+            Some((api, token.clone()))
         } else {
             None
         };
@@ -559,12 +605,12 @@ impl Github {
         );
         tx.commit()?;
 
-        if let Some((api, token, scratch)) = prepared {
+        if let Some((api, token)) = prepared {
             let (send, recv) = mpsc::channel();
             match std::thread::Builder::new()
                 .name("dl-github-write".into())
                 .spawn(move || {
-                    let _ = send.send(execute(api, token, scope, scratch.as_deref()));
+                    let _ = send.send(execute(api, token, scope));
                 }) {
                 Ok(_) => {
                     self.writes.current.insert(row.id, recv);
@@ -618,21 +664,39 @@ fn settle(db: &Connection, id: u64, result: Completion) -> Result<()> {
 }
 
 pub(crate) fn receipts(db: &Connection, r: &Request, actor: Actor) -> Result<Vec<WorkerReceipt>> {
-    let mut q = db.prepare_cached("SELECT id,scope,correlation FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY id LIMIT ?4")?;
+    let mut q = db.prepare_cached("SELECT id,scope,correlation,status,result FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY id LIMIT ?4")?;
     let mut rows = q.query(params![r.core, serde_json::to_string(r)?, actor, MAX_CALLS])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let scope: Scope = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let mut arguments = serde_json::to_value(scope.operation)?;
-        let repository = if let Some(slug) = scope.slug {
+        // Replay retired tools without decoding their old operation into an executable draft.
+        let mut scope: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let mut arguments = scope["operation"].take();
+        let repository = if let Some(slug) = scope["slug"].as_str() {
             arguments["repository"] = json!(slug);
             json!(slug)
         } else {
-            json!(scope.repository)
+            scope["repository"].take()
         };
+        let state: String = row.get(3)?;
+        let message = match state.as_str() {
+            "pending" => {
+                "Only a draft was staged. Do not report this as published; the session owner must review it."
+            }
+            "confirmed" => "GitHub confirmed this exact operation.",
+            "rejected" => "The proposed operation was denied. Do not resubmit it.",
+            "not_sent" => {
+                "The approved request was not sent. Do not resubmit it unless the user asks."
+            }
+            _ => "No confirmed result is available. Do not report success or resend the operation.",
+        };
+        let receipt = row
+            .get::<_, Option<String>>(4)?
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?;
         out.push(WorkerReceipt {alias:ALIAS.into(),correlation:serde_json::from_str(&row.get::<_,String>(2)?)?,
             arguments,
-            result:json!({"draft":row.get::<_,u64>(0)?,"repository":repository,"state":"draft_staged","message":"Only a draft was staged. Do not report this as published; the session owner must review it."}),error:false});
+            result:json!({"draft":row.get::<_,u64>(0)?,"repository":repository,"state":state,"message":message,"receipt":receipt}),error:matches!(state.as_str(), "rejected" | "not_sent" | "unknown")});
     }
     Ok(out)
 }
@@ -801,7 +865,9 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
                 200,
             )
         }
-        PushBranch { .. } => anyhow::bail!("Git push is not a REST operation"),
+        Api { .. } | Clone { .. } => {
+            anyhow::bail!("Not a typed GitHub REST operation")
+        }
     };
     Ok(Exchange {
         verb,
@@ -819,7 +885,8 @@ fn receipt(scope: &Scope, exchange: &Exchange, row: &Value) -> Result<GithubWrit
         number: None,
         comment_id: None,
         merge_sha: None,
-        pushed_commit: None,
+        api_result: None,
+        checkout: None,
     };
     let body_eq = |want: &String| {
         row["body"].as_str() == Some(want) || (want.is_empty() && row["body"].is_null())
@@ -890,22 +957,51 @@ fn receipt(scope: &Scope, exchange: &Exchange, row: &Value) -> Result<GithubWrit
             out.number = Some(*number);
             out.merge_sha = Some(merge_sha.to_owned());
         }
-        PushBranch { .. } => anyhow::bail!("Git push requires a receive-pack receipt"),
+        Api { .. } | Clone { .. } => {
+            anyhow::bail!("Not a typed GitHub REST receipt")
+        }
     }
     Ok(out)
 }
 
-fn execute(
-    api: Url,
-    auth: HeaderValue,
-    mut scope: Scope,
-    scratch: Option<&std::path::Path>,
-) -> Completion {
+fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
+    if let GithubWriteOperation::Api { request } = &scope.operation {
+        return match request.execute(&auth, false) {
+            Ok(Some(result)) => Completion::Confirmed(GithubWriteReceipt {
+                number: None,
+                comment_id: None,
+                merge_sha: None,
+                api_result: Some(result),
+                checkout: None,
+            }),
+            Ok(None) => Completion::Unknown,
+            Err(_) => Completion::Unknown,
+        };
+    }
     if let Some(slug) = &scope.slug {
         let Ok(repository) = super::resolve_slug(&auth, slug) else {
             return Completion::NotSent;
         };
         scope.repository = repository;
+    }
+    if let GithubWriteOperation::Clone {
+        destination,
+        git_ref,
+        pull,
+    } = &scope.operation
+    {
+        let (Some(slug), Some(workspace)) = (scope.slug.as_deref(), scope.workspace.as_deref())
+        else {
+            return Completion::NotSent;
+        };
+        return checkout::execute(
+            &auth,
+            slug,
+            workspace,
+            destination,
+            git_ref.as_deref(),
+            *pull,
+        );
     }
     let client = Client {
         api,
@@ -917,19 +1013,6 @@ fn execute(
             .build()
             .into(),
     };
-    if let GithubWriteOperation::PushBranch { branch, commit } = &scope.operation {
-        let (Some(workspace), Some(scratch)) = (scope.workspace.as_deref(), scratch) else {
-            return Completion::NotSent;
-        };
-        return push::execute(
-            &client,
-            scope.repository,
-            workspace,
-            scratch,
-            branch,
-            commit,
-        );
-    }
     let Ok(exchange) = prepare(&client, &scope) else {
         return Completion::NotSent;
     };

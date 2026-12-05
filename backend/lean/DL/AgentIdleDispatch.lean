@@ -67,14 +67,14 @@ inductive Apply (dev : Runtime.Device) (s : State) (generation captured : Nat)
 def recover (s : State) : State := {s with router := AgentRouting.recover s.router, history := .restart :: s.history}
 
 structure Contract : Prop where
-  admitted : ∀ d ts s up g marker t channels event goal out,
-    AgentIdle.stage d ts s up g marker t channels (.dispatch event goal) = some out →
+  admitted : ∀ d ts s up g marker t event goal out,
+    AgentIdle.stage d ts s up g marker t (.dispatch event goal) = some out →
     AgentIdle.current s g marker t = true ∧ Thread.fits 16384 goal = true ∧
     (∃ b e, s.active = some b ∧ e ∈ AgentIdle.externalEvents b ∧ e.cause.core = s.core ∧ e.id = event) ∧
     out.outbox = s.outbox ++ actionRows s.core t.epoch [.idleDispatch event goal]
-  staleCapture : ∀ d ts s up g marker t channels event goal,
+  staleCapture : ∀ d ts s up g marker t event goal,
     (t.epoch ≠ s.epoch ∨ t.generation ≠ g ∨ marker ≠ some t.epoch) →
-    AgentIdle.stage d ts s up g marker t channels (.dispatch event goal) = none
+    AgentIdle.stage d ts s up g marker t (.dispatch event goal) = none
   atomic : ∀ dev s g c key up active busy ok out,
     Apply dev s g c key up active busy ok out → out = s ∨
       ok = true ∧ g = c ∧ ∃ event child goal, out.tasks key = some (event, child) ∧
@@ -90,12 +90,12 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
-  · intro d ts s up g marker t ch event goal out h
-    obtain ⟨current, _, _, rows, _, _⟩ := AgentIdle.verified.commit _ _ _ _ _ _ _ _ _ _ h
-    have valid : AgentIdle.admissible s ch (.dispatch event goal) = true := by
-      by_cases yes : AgentIdle.admissible s ch (.dispatch event goal) = true
+  · intro d ts s up g marker t event goal out h
+    obtain ⟨current, _, _, rows, _, _⟩ := AgentIdle.verified.commit _ _ _ _ _ _ _ _ _ h
+    have valid : AgentIdle.admissible s (.dispatch event goal) = true := by
+      by_cases yes : AgentIdle.admissible s (.dispatch event goal) = true
       · exact yes
-      · cases bad : AgentIdle.admissible s ch (.dispatch event goal) <;> simp_all [AgentIdle.stage]
+      · cases bad : AgentIdle.admissible s (.dispatch event goal) <;> simp_all [AgentIdle.stage]
     simp only [AgentIdle.admissible, Bool.and_eq_true] at valid
     refine ⟨current, valid.1, ?_, rows⟩
     cases batch : s.active with
@@ -104,7 +104,7 @@ theorem verified : Contract := by
       simp only [batch, Option.any_some, List.any_eq_true, Bool.and_eq_true, beq_iff_eq] at valid
       obtain ⟨e, mem, core, id⟩ := valid.2
       exact ⟨b,e,rfl,mem,core,id⟩
-  · intros; exact AgentIdle.verified.stale _ _ _ _ _ _ _ _ _ (by assumption)
+  · intros; exact AgentIdle.verified.stale _ _ _ _ _ _ _ _ (by assumption)
   · intro dev s g c key up active busy ok out h
     cases h with
     | abort => exact .inl rfl

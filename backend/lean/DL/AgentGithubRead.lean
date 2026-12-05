@@ -22,6 +22,125 @@ def accountRoute (owner repo : String) (signedIn current : Bool) : Bool :=
 
 theorem accountRouteSignedOut (owner repo : String) (current : Bool) :
     accountRoute owner repo false current = false := rfl
+
+namespace Api
+
+inductive Method where | get | head | post | put | patch | delete
+  deriving DecidableEq
+
+inductive OperationKind where | query | mutation | subscription
+  deriving DecidableEq
+
+inductive Route where
+  | rest (verb : Method) (segments : List String)
+  | graphql (kind : OperationKind)
+  deriving DecidableEq
+
+def segment (s : String) : Bool :=
+  Thread.fits 2048 s && s != "." && s != ".." && s.toList.all fun c =>
+    c.toNat > 32 && c.toNat < 127 && !"/\\%?#".contains c
+
+def readOnly : Route → Bool
+  | .rest method _ => method == .get || method == .head
+  | .graphql kind => kind == .query
+
+def allowed : Route → Bool
+  | .rest _ parts => !parts.isEmpty && parts.all segment && parts != ["graphql"]
+  | .graphql kind => kind != .subscription
+
+def admits (route : Route) (forRead : Bool) : Bool := allowed route && readOnly route == forRead
+
+structure ParserAssumptions (Document : Type) (recognizes : Document → OperationKind → Prop)
+    (executes : Document → OperationKind → Prop) : Prop where
+  /-- The GraphQL AST contains one operation; fragments cannot add an operation. -/
+  operationMatches : ∀ d classified actual, recognizes d classified → executes d actual → actual = classified
+
+structure Platform (Request : Type) (prepared effective : Request → String → Prop) : Prop where
+  /-- Each encoded segment is interpreted within the fixed GitHub API origin;
+      redirects are off and the generated request carries no caller-supplied headers. -/
+  originBound : ∀ request host, prepared request "https://api.github.com" → effective request host →
+    host = "https://api.github.com"
+
+theorem separated {route} (h : admits route true = true) : admits route false = false := by
+  unfold admits at *
+  simp_all [Bool.and_eq_true]
+
+end Api
+
+namespace Search
+
+def alias : String := "dl_github_search"
+
+inductive Kind where | repositories | code | issues | pullRequests
+  deriving DecidableEq
+
+structure Query where
+  kind : Kind
+  query : String
+  repository : Option (String × String) := none
+  page : Option Nat := none
+  deriving DecidableEq
+
+def maxQueryBytes : Nat := 256
+def maxPage : Nat := 100
+def resultLimit : Nat := 10
+def pageNumber (q : Query) : Nat := q.page.getD 1
+
+def valid (q : Query) : Bool :=
+  Thread.fits maxQueryBytes q.query &&
+    q.query.toList.all (fun c => 32 ≤ c.toNat && (c.toNat < 127 || 159 < c.toNat)) &&
+    q.repository.all (fun (owner, repo) => q.kind != .repositories && slugPart owner && slugPart repo) &&
+    1 ≤ pageNumber q && pageNumber q ≤ maxPage
+
+def route : Kind → Api.Route
+  | .repositories => .rest .get ["search", "repositories"]
+  | .code => .rest .get ["search", "code"]
+  | .issues | .pullRequests => .rest .get ["search", "issues"]
+
+def slug (repo : String × String) : String := repo.1 ++ "/" ++ repo.2
+
+/-- Encode this as the `q` query value, never as a path or as raw URL syntax. -/
+def qualifiedQuery (q : Query) : String :=
+  q.query ++ (match q.kind with | .issues => " is:issue" | .pullRequests => " is:pr" | _ => "") ++
+    (q.repository.map (fun repo => " repo:" ++ slug repo)).getD ""
+
+def matchesHit (q : Query) (repo : Option String) (isPull : Bool) : Bool :=
+  q.repository.all (fun expected => repo.any (fun actual => actual.toLower == (slug expected).toLower)) &&
+    (match q.kind with | .issues => !isPull | .pullRequests => isPull | _ => true)
+
+def results (q : Query) (repo : α → Option String) (isPull : α → Bool) (rows : List α) : List α :=
+  (rows.filter (fun hit => matchesHit q (repo hit) (isPull hit))).take resultLimit
+
+structure Platform (Hit : Type) (reported effective : Hit → Option String)
+    (reportedPull effectivePull : Hit → Bool) : Prop where
+  /-- The authenticated REST hit identifies its repository via `repository.full_name` or
+      the fixed API `repository_url`, and the issue hit denotes a PR iff it includes `pull_request`. -/
+  hitIdentity : ∀ hit slug, reported hit = some slug → effective hit = some slug
+  hitKind : ∀ hit, reportedPull hit = effectivePull hit
+
+end Search
+
+inductive LoginTool where | read | apiRead | search | draft
+  deriving DecidableEq
+
+def LoginTool.alias : LoginTool → String
+  | .read => AgentGithubRead.alias
+  | .apiRead => "dl_github_api_read"
+  | .search => Search.alias
+  | .draft => "dl_github_write_draft"
+
+def loginRequired (onDevice signedIn sessionRoute : Bool) : Bool :=
+  onDevice && !signedIn && !sessionRoute
+
+def loginRequiredCode : String := "github_login_required"
+
+def loginRequiredMessage : String :=
+  "Ask the user to sign in to GitHub in Settings → User → Connections, then ask them to retry. No GitHub operation was performed."
+
+/-- A local, settled error receipt only. It never issues a read or a write. -/
+def loginReceipt (tool : LoginTool) (needed current alreadyReported : Bool) : Option LoginTool :=
+  if needed && current && !alreadyReported then some tool else none
+
 def maxRefBytes : Nat := 255
 def directoryLimit : Nat := 1000
 def filePageBytes : Nat := 6000
@@ -174,17 +293,32 @@ theorem repositoryReadsNotNumbered {s} (h : readable s = true) (kind : needsNumb
   simp [readable, kind, Bool.and_eq_true] at h
   grind
 
-/-- No per-read grant: a repository the user connected to this Session is
-    readable by its Workers. `connected` holds when `wanted` names a current
-    ingress binding of the Session. Comments still require approval. -/
-def admits (connected : Bool) (wanted : Scope) (request : Request) (worker : Actor)
+def workerAdmits (owner : Owner) (request : Request) (worker : Actor)
     (live current background duplicate : Bool) (used : Nat) : Bool :=
-  connected && readable wanted && request.core == wanted.owner.session &&
-    worker == wanted.owner.worker && AgentMcp.WorkerNative.child request &&
+  request.core == owner.session && worker == owner.worker && AgentMcp.WorkerNative.child request &&
     live && current && !background && !duplicate && used < maxCalls
 
+/-- A Session binding permits repository reads without a separate grant. -/
+def admits (connected : Bool) (wanted : Scope) (request : Request) (worker : Actor)
+    (live current background duplicate : Bool) (used : Nat) : Bool :=
+  connected && readable wanted && workerAdmits wanted.owner request worker live current background duplicate used
+
+def Search.admits (query : Search.Query) (epoch : String) (account : Option String)
+    (owner : Owner) (request : Request) (worker : Actor) (live current background duplicate : Bool) (used : Nat) : Bool :=
+  account == some epoch && Search.valid query && workerAdmits owner request worker live current background duplicate used
+
+/-- Search and repository reads share the ledger and budget, not their argument identity. -/
+inductive ReadScope where
+  | repository (scope : Scope)
+  | search (owner : Owner) (epoch : String) (query : Search.Query)
+  deriving DecidableEq
+
+def ReadScope.owner : ReadScope → Owner
+  | .repository scope => scope.owner
+  | .search owner .. => owner
+
 structure Ticket where
-  scope : Scope
+  scope : ReadScope
   request : Request
   turn : Turn
   generation : Nat
@@ -211,6 +345,18 @@ def resume (row : Row) (r : Request) (w : Actor) : Option Result :=
   if r == row.ticket.request && w == row.ticket.scope.owner.worker then row.result else none
 
 structure Contract : Prop where
+  apiReadNotWrite : ∀ route, Api.admits route true = true → Api.admits route false = false
+  searchReadOnly : ∀ kind, Api.readOnly (Search.route kind) = true
+  searchAccount : ∀ query epoch account owner request worker live current bg dup used,
+    Search.admits query epoch account owner request worker live current bg dup used = true →
+    account = some epoch ∧ Search.valid query = true ∧ workerAdmits owner request worker live current bg dup used = true
+  searchResults : ∀ (α : Type) query repo isPull (rows : List α),
+    (Search.results query repo isPull rows).length ≤ Search.resultLimit ∧
+      ∀ hit ∈ Search.results query repo isPull rows, Search.matchesHit query (repo hit) (isPull hit) = true
+  loginReceiptScoped : ∀ tool onDevice signedIn bound current reported result,
+    loginReceipt tool (loginRequired onDevice signedIn bound) current reported = some result →
+    onDevice = true ∧ signedIn = false ∧ bound = false ∧ current = true ∧
+      reported = false ∧ result = tool
   safePage : ∀ same p advertised n, nextPage same p advertised = some n →
     same = true ∧ n = p + 1 ∧ boundedId n = true
   scopedPath : ∀ s, validOptions s = true → s.operation ≠ .contents →
@@ -231,21 +377,22 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
+  · intro _ h; exact Api.separated h
+  · intro kind; cases kind <;> rfl
+  · intros
+    simpa [Search.admits, Bool.and_eq_true, beq_iff_eq, and_assoc] using
+      ‹Search.admits _ _ _ _ _ _ _ _ _ _ _ = true›
+  · intro α q repo isPull rows
+    refine ⟨by rw [Search.results, List.length_take]; omega, ?_⟩
+    intro hit h
+    exact (List.mem_filter.mp (List.mem_of_mem_take h)).2
+  · intro tool onDevice signedIn bound current reported result h
+    cases onDevice <;> cases signedIn <;> cases bound <;> cases current <;> cases reported <;>
+      simp_all [loginReceipt, loginRequired]
   · intro _ _ _ _ h; exact nextPageSequential h
   · intro _ h notContents; exact validPathScoped h notContents
   · intro c wanted r w live current bg dup n h
-    simp only [admits, Bool.and_eq_true, beq_iff_eq,
-      decide_eq_true_eq] at h
-    obtain ⟨a, limit⟩ := h
-    obtain ⟨a, noDuplicate⟩ := a
-    obtain ⟨a, noBackground⟩ := a
-    obtain ⟨a, currentYes⟩ := a
-    obtain ⟨a, liveYes⟩ := a
-    obtain ⟨a, child⟩ := a
-    obtain ⟨a, worker⟩ := a
-    obtain ⟨⟨same, read⟩, core⟩ := a
-    exact ⟨same, read, core, worker, child, liveYes, currentYes,
-      by simpa using noBackground, by simpa using noDuplicate, limit⟩
+    simpa [admits, workerAdmits, Bool.and_eq_true, beq_iff_eq, and_assoc] using h
   · intro t allowed ok row h
     simpa [issue, Bool.and_eq_true, and_assoc, eq_comm (a := row)] using h
   · intro row t current ok a h

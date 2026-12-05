@@ -453,13 +453,6 @@ def ownerControlAllowed (op : Operation) (current active foreground : Bool)
 
 def reviewPageLimit : Nat := 8
 
-/-- Route credentials enter only through the host's startup provision, not
-    through an Operation. Registration requires a current lease and an active
-    Session, but does not activate the execution writer. -/
-def noticeProvisionAllowed (authority : Authority) (localProvision : Option Authority)
-    (active : Bool) : Bool :=
-  provisioned authority localProvision && active
-
 structure ConversationNotice where
   key : AgentRouting.ActionKey
   kind : AgentRouting.Notice
@@ -603,8 +596,6 @@ structure Contract : Prop where
     k = row.key ∧ ∃ kind text, row.decision = .tell kind .pullComment text
   noAdvanceFinishedComment : mayAdvanceComment none = false ∧
     mayAdvanceComment (some .notIssued) = false ∧ mayAdvanceComment (some .finished) = false
-  noticeProvisionScoped : ∀ a host active, noticeProvisionAllowed a host active = true →
-    active = true ∧ ∃ lease, host = some lease ∧ mayOpen a (some lease) = true
   noticePageScoped : ∀ s scope active core cursor limit inbox page,
     conversationNotices s scope active core cursor limit inbox = some page →
     accepts s scope = true ∧ active = true ∧ noticeCursorAllowed core cursor = true ∧
@@ -695,8 +686,6 @@ theorem verified : Contract := by
     refine ⟨h.1, ?_⟩
     split at h <;> simp_all
   · exact ⟨rfl, rfl, rfl⟩
-  · intro a host active h
-    cases host <;> simp_all [noticeProvisionAllowed, provisioned, Bool.and_eq_true, and_comm]
   · intro s scope active core cursor limit inbox page h
     unfold conversationNotices at h
     split at h <;> try contradiction
@@ -988,7 +977,8 @@ structure HostAssumptions (p : HostPort) : Prop where
     points and confirmed receipts, but no runtime process or live tool port. -/
 def discardedTables : List String :=
   ["opencode_sessions", "frontend_settings", "user_profile", "device_enrollments",
-   "device_worker_grants", "watchdog_enrollments"]
+   "device_worker_grants", "watchdog_enrollments", "postmark_mailboxes", "postmark_webhook_keys",
+   "agent_email_bindings", "agent_email_issues"]
 
 /-- Source sealing appends Restart to the same committed Actor log. The
     target folds that log, keeping durable queue positions and wait sources,

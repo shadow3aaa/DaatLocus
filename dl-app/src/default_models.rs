@@ -1,4 +1,4 @@
-use super::{settings_group_rows, settings_icon};
+use super::{settings_dialog, settings_group_rows, settings_icon};
 use crate::{host::with_backend, providers::models::brand, res::I18N};
 use dl_backend::{ModelDefaultUpdate, PromptKind, PromptSettings, ReasoningBudget};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use tessera_components::{
         bottom_sheet::{BottomSheetController, bottom_sheet},
         button::{ButtonVariant, button},
         card::{CardColors, CardDefaults, card},
-        dialog::{basic_dialog, dialog},
+        dialog::basic_dialog,
         icon::icon,
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
         loading_indicator::loading_indicator,
@@ -187,61 +187,60 @@ fn prompt_dialog(
     });
     let failed = remember(|| false);
     let close = Callback::new(move || editing.set(None));
-    dialog(close)
-        .accessibility_label(I18N.text(title))
-        .content(move || {
-            basic_dialog()
-                .headline(I18N.text(title))
-                .content(move || {
-                    text_field()
-                        .outlined()
-                        .modifier(Modifier::new().fill_max_width().size_in(
-                            None,
-                            None,
-                            Some(Dp(120.0)),
-                            Some(Dp(220.0)),
-                        ))
-                        .line_limit(TextFieldLineLimit::MultiLine)
-                        .controller(editor)
-                        .label(I18N.text("default-prompts-editor"))
-                        .show_scrollbar(true);
-                    if failed.get() {
-                        save_error(I18N.text("default-models-save-error"));
-                    }
-                    button()
-                        .variant(ButtonVariant::Text)
-                        .accessibility_label(I18N.text("default-prompts-restore"))
-                        .on_click(move || {
-                            editor.with_mut(|editor| editor.set_text(kind.default_text()));
-                            failed.set(false);
-                        })
-                        .child(|| text(I18N.text("default-prompts-restore")));
-                })
-                .dismiss_button(move || {
-                    button()
-                        .variant(ButtonVariant::Text)
-                        .accessibility_label(I18N.text("drawer-cancel"))
-                        .on_click_shared(close)
-                        .child(|| text(I18N.text("drawer-cancel")));
-                })
-                .confirm_button(move || {
-                    button()
-                        .accessibility_label(I18N.text("drawer-save"))
-                        .on_click(move || {
-                            let value = editor.with(TextInputController::text);
-                            match with_backend(|backend| {
-                                Ok(backend.update_prompt(kind, Some(value))?.clone())
-                            }) {
-                                Ok(next) => {
-                                    data.set(Some(next));
-                                    close.call();
-                                }
-                                Err(_) => failed.set(true),
+    settings_dialog(close, I18N.text(title), move || {
+        basic_dialog()
+            .headline(I18N.text(title))
+            .content(move || {
+                text_field()
+                    .outlined()
+                    .modifier(Modifier::new().fill_max_width().size_in(
+                        None,
+                        None,
+                        None,
+                        Some(Dp(200.0)),
+                    ))
+                    .min_width(Dp::ZERO)
+                    .line_limit(TextFieldLineLimit::MultiLine)
+                    .controller(editor)
+                    .accessibility_label(I18N.text("default-prompts-editor"))
+                    .show_scrollbar(true);
+                if failed.get() {
+                    save_error(I18N.text("default-models-save-error"));
+                }
+            })
+            .dismiss_button(move || {
+                button()
+                    .variant(ButtonVariant::Text)
+                    .accessibility_label(I18N.text("default-prompts-restore"))
+                    .on_click(move || {
+                        editor.with_mut(|editor| editor.set_text(kind.default_text()));
+                        failed.set(false);
+                    })
+                    .child(|| text(I18N.text("default-prompts-restore")));
+                button()
+                    .variant(ButtonVariant::Text)
+                    .accessibility_label(I18N.text("drawer-cancel"))
+                    .on_click_shared(close)
+                    .child(|| text(I18N.text("drawer-cancel")));
+            })
+            .confirm_button(move || {
+                button()
+                    .accessibility_label(I18N.text("drawer-save"))
+                    .on_click(move || {
+                        let value = editor.with(TextInputController::text);
+                        match with_backend(|backend| {
+                            Ok(backend.update_prompt(kind, Some(value))?.clone())
+                        }) {
+                            Ok(next) => {
+                                data.set(Some(next));
+                                close.call();
                             }
-                        })
-                        .child(|| text(I18N.text("drawer-save")));
-                });
-        });
+                            Err(_) => failed.set(true),
+                        }
+                    })
+                    .child(|| text(I18N.text("drawer-save")));
+            });
+    });
 }
 
 #[tessera]

@@ -14,8 +14,11 @@ CREATE INDEX IF NOT EXISTS worker_permission_review_seek ON worker_permission_re
 CREATE INDEX IF NOT EXISTS worker_permission_review_owner ON worker_permission_reviews(core,worker);
 CREATE INDEX IF NOT EXISTS worker_permission_auto_pending ON worker_permission_reviews(core,operation,id)
     WHERE approved IS NULL;
+CREATE INDEX IF NOT EXISTS worker_permission_auto_queue ON worker_permission_reviews(id)
+    WHERE operation='write' AND approved IS NULL;
 CREATE TABLE IF NOT EXISTS worker_permission_auto_policy(
-    core INTEGER NOT NULL, operation TEXT NOT NULL, PRIMARY KEY(core,operation)) WITHOUT ROWID;
+    core INTEGER NOT NULL, operation TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY(core,operation)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS worker_permission_auto_attempts(
     nonce INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, application INTEGER NOT NULL,
     generation INTEGER NOT NULL, deferred INTEGER NOT NULL DEFAULT 0, UNIQUE(core,application));
@@ -24,8 +27,7 @@ CREATE TABLE IF NOT EXISTS worker_permission_grants(
     resource TEXT NOT NULL, operation TEXT NOT NULL,
     PRIMARY KEY(core,worker,tool,revision,resource,operation)) WITHOUT ROWID;";
 
-/// Keep existing write decisions and policies. A legacy read policy must
-/// never opt its session into automatic approval of writes.
+/// Keep existing write decisions and policies; non-write policies are obsolete.
 pub(crate) const RETIRE_LEGACY_REVIEWS: &str = "
 DELETE FROM worker_permission_grants WHERE operation <> 'write';
 DELETE FROM worker_permission_auto_policy WHERE operation <> 'write';
@@ -34,6 +36,19 @@ DELETE FROM worker_permission_auto_attempts WHERE application IN
 DELETE FROM native_permission_calls WHERE application IN
     (SELECT id FROM worker_permission_reviews WHERE operation <> 'write');
 DELETE FROM worker_permission_reviews WHERE operation <> 'write';";
+
+pub(crate) fn ensure_auto_policy(db: &Connection) -> Result<()> {
+    let has_enabled: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('worker_permission_auto_policy') WHERE name='enabled')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_enabled {
+        // A row in the old table always meant automatic review was enabled.
+        db.execute_batch("ALTER TABLE worker_permission_auto_policy ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1;")?;
+    }
+    Ok(())
+}
 
 pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Result<()> {
     let key = params![core as i64, worker as i64];
@@ -266,7 +281,7 @@ fn write_review(tx: &Connection, a: &PermissionApplication, approved: bool) -> R
 
 pub(crate) fn auto_review_enabled(db: &Connection, core: Actor) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worker_permission_auto_policy WHERE core=?1 AND operation='write')",
+        "SELECT COALESCE((SELECT enabled FROM worker_permission_auto_policy WHERE core=?1 AND operation='write'), 1)",
         [core as i64],
         |r| r.get(0),
     )?)
@@ -274,21 +289,14 @@ pub(crate) fn auto_review_enabled(db: &Connection, core: Actor) -> Result<bool> 
 
 pub(crate) fn set_auto_rule(db: &mut Connection, core: Actor, enabled: bool) -> Result<()> {
     let tx = db.transaction()?;
-    let key = [core as i64];
-    let changed = if enabled {
+    if auto_review_enabled(&tx, core)? != enabled {
         tx.execute(
-            "INSERT INTO worker_permission_auto_policy VALUES (?1,'write') ON CONFLICT DO NOTHING",
-            key,
-        )?
-    } else {
-        tx.execute(
-            "DELETE FROM worker_permission_auto_policy WHERE core=?1 AND operation='write'",
-            key,
-        )?
-    };
-    if changed != 0 {
+            "INSERT INTO worker_permission_auto_policy(core,operation,enabled) VALUES (?1,'write',?2)
+            ON CONFLICT(core,operation) DO UPDATE SET enabled=excluded.enabled",
+            params![core as i64, enabled],
+        )?;
         tx.execute("DELETE FROM worker_permission_auto_attempts WHERE core=?1 AND deferred=0 AND application IN
-            (SELECT id FROM worker_permission_reviews WHERE core=?1 AND operation='write' AND approved IS NULL)", key)?;
+            (SELECT id FROM worker_permission_reviews WHERE core=?1 AND operation='write' AND approved IS NULL)", [core as i64])?;
     }
     tx.commit()?;
     Ok(())
@@ -298,17 +306,16 @@ pub(crate) fn next_auto(
     db: &Connection,
     mut active: impl FnMut(Actor) -> bool,
 ) -> Result<Option<(Actor, u64)>> {
-    let mut stmt = db.prepare_cached("SELECT p.core,(SELECT a.id FROM worker_permission_reviews a
-        WHERE a.core=p.core AND a.operation=p.operation AND a.approved IS NULL
+    let mut stmt = db.prepare_cached("SELECT a.core,a.id FROM worker_permission_reviews a
+        WHERE a.operation='write' AND a.approved IS NULL
+        AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_policy p WHERE p.core=a.core AND p.operation='write' AND p.enabled=0)
         AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_attempts c WHERE c.core=a.core AND c.application=a.id)
-        ORDER BY a.id LIMIT 1) AS application FROM worker_permission_auto_policy p WHERE p.operation='write' ORDER BY application")?;
+        ORDER BY a.id")?;
     for row in stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)? as Actor, r.get::<_, Option<u64>>(1)?))
+        Ok((r.get::<_, i64>(0)? as Actor, r.get::<_, u64>(1)?))
     })? {
         let (core, id) = row?;
-        if let Some(id) = id
-            && active(core)
-        {
+        if active(core) {
             return Ok(Some((core, id)));
         }
     }

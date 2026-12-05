@@ -164,7 +164,6 @@ fn drive_backend(
                     if attached.elapsed() >= MCP_ATTACH {
                         attached = std::time::Instant::now();
                         crate::connections::ensure_mcp(&mut backend);
-                        crate::connections::ensure_notices(&mut backend);
                     }
                     let messages = if backend.needs_pump() {
                         match backend.pump() {

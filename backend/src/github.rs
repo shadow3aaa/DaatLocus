@@ -17,9 +17,12 @@ use std::{
 };
 use ureq::http::HeaderValue;
 
+pub(crate) mod api;
 pub(crate) mod automation;
 pub(crate) mod comment;
+pub(crate) mod login;
 pub(crate) mod read;
+pub(crate) mod search;
 pub(crate) mod write;
 pub(crate) const WEBHOOK_PATH: &str = "/v1/github/{core}/{connection}";
 pub(crate) const WEBHOOK_LIMIT: usize = MAX_PAYLOAD;

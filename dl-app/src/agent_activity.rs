@@ -108,7 +108,8 @@ fn github_write_label(op: &GithubWriteOperation) -> String {
         UpdateIssue { number, .. } => named("github-write-update-issue", *number),
         CreatePull { .. } => I18N.text("github-write-create-pull"),
         MergePull { number, .. } => named("github-write-merge-pull", *number),
-        PushBranch { .. } => I18N.text("github-write-push-branch"),
+        Api { .. } => I18N.text("github-write-api"),
+        Clone { .. } => I18N.text("github-write-clone"),
     }
 }
 
@@ -185,10 +186,24 @@ fn github_write_fields(op: &GithubWriteOperation) -> Vec<(&'static str, String)>
                 }),
             ),
         ],
-        PushBranch { branch, commit } => vec![
-            ("github-write-branch", format!("refs/heads/{branch}")),
-            ("github-write-sha", commit.clone()),
-        ],
+        Api { request } => vec![(
+            "github-write-request",
+            serde_json::to_string_pretty(request).expect("GitHub API request is serializable"),
+        )],
+        Clone {
+            destination,
+            git_ref,
+            pull,
+        } => {
+            let mut fields = vec![("github-write-destination", destination.clone())];
+            if let Some(git_ref) = git_ref {
+                fields.push(("github-write-ref", git_ref.clone()));
+            }
+            if let Some(pull) = pull {
+                fields.push(("github-write-pr", format!("#{pull}")));
+            }
+            fields
+        }
     }
 }
 
@@ -201,13 +216,20 @@ pub(crate) fn github_write_row(core: Actor, draft: GithubWriteDraft, changed: Ca
     let repo = crate::connections::session(core)
         .github
         .filter(|route| route.repository == draft.repository);
-    let can_send =
-        draft.status == GithubWriteStatus::Pending && (draft.slug.is_some() || repo.is_some());
+    let account_api = matches!(&draft.operation, GithubWriteOperation::Api { .. });
+    let login_required =
+        (draft.slug.is_some() || account_api) && !crate::connections::github_signed_in();
+    let can_send = !login_required
+        && draft.status == GithubWriteStatus::Pending
+        && (draft.slug.is_some() || account_api || repo.is_some());
     let pending = matches!(
         draft.status,
         GithubWriteStatus::Pending | GithubWriteStatus::Stale
     );
     let repository = draft.slug.clone().unwrap_or_else(|| {
+        if account_api {
+            return "api.github.com".to_owned();
+        }
         repo.map_or_else(
             || {
                 I18N.format(
@@ -275,9 +297,13 @@ pub(crate) fn github_write_row(core: Actor, draft: GithubWriteDraft, changed: Ca
                                 .color(scheme.on_surface);
                         }
                         if !can_send {
-                            text(I18N.text("github-write-stale"))
-                                .style(theme.typography.body_medium)
-                                .color(scheme.on_surface_variant);
+                            text(I18N.text(if login_required {
+                                "github-write-login-required"
+                            } else {
+                                "github-write-stale"
+                            }))
+                            .style(theme.typography.body_medium)
+                            .color(scheme.on_surface_variant);
                         }
                         row()
                             .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -308,6 +334,15 @@ pub(crate) fn github_write_row(core: Actor, draft: GithubWriteDraft, changed: Ca
                         text(status)
                             .style(theme.typography.body_medium)
                             .color(scheme.on_surface_variant);
+                        if let Some(path) = draft
+                            .result
+                            .as_ref()
+                            .and_then(|result| result.checkout.clone())
+                        {
+                            text(path)
+                                .style(theme.typography.body_medium)
+                                .color(scheme.on_surface_variant);
+                        }
                     }
                     if error.get() {
                         text(I18N.text("github-write-review-failed"))
