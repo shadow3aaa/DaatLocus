@@ -200,6 +200,13 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             push_turn(r.key, job.body, job.inbox, job.answers, true, state, steps);
         }
     }
+    // TEMPORARY: demo timeline on the first answer (crate::demo_trace).
+    if let Some(MessageRow::Core { steps, .. }) = rows
+        .iter_mut()
+        .find(|row| matches!(row, MessageRow::Core { .. }))
+    {
+        *steps = Some(Arc::new(crate::demo_trace::main_agent()));
+    }
     Ok(Arc::new(rows))
 }
 

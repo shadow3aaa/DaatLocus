@@ -5,6 +5,7 @@ mod appearance;
 mod composer;
 mod connections;
 mod conversation;
+mod demo_trace;
 mod fonts;
 mod host;
 mod profile;

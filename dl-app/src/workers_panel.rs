@@ -61,6 +61,15 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
             .collect::<Vec<_>>())
     })
     .unwrap_or_default();
+    // TEMPORARY: demo Worker for review (crate::demo_trace).
+    entries.push(WorkerEntry {
+        request: Request::root(core, u64::MAX),
+        worker: 0,
+        goal: "Run the test suite and check the PR diff".into(),
+        phase: Phase::Running,
+        notes: vec!["Tests pass on Windows".into()],
+        steps: Arc::new(crate::demo_trace::worker()),
+    });
     // Live tasks first, then the rest in task order.
     entries.sort_by_key(|e| !e.phase.live());
     entries
