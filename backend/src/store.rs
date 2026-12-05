@@ -325,6 +325,7 @@ impl Store {
         tx.execute_batch(crate::permission::RETIRE_LEGACY_REVIEWS)?;
         tx.execute_batch(crate::mcp::SCHEMA)?;
         tx.execute_batch(crate::trace::SCHEMA)?;
+        tx.execute_batch(crate::bash_tools::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::RETIRE_REMOVED_NOTICES)?;
         tx.execute_batch(crate::native_router::SCHEMA)?;
@@ -665,6 +666,10 @@ impl Store {
 
     pub(crate) fn github_workspace(&self, core: Actor) -> Option<PathBuf> {
         self.terminal.as_ref()?.workspace(&self.kernel, core)
+    }
+
+    pub(crate) fn bash_port_dir(&self) -> Option<&Path> {
+        self.private_dir.as_deref()
     }
 
     pub(crate) fn apply_github_webhook(

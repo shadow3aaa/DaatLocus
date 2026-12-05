@@ -10,7 +10,7 @@ use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub(crate) const ALIAS: &str = "dl_read_link";
+pub(crate) const ALIAS: &str = "read_link";
 const LIMIT: u32 = 8;
 const MAX_DEPTH: usize = 32;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agent_core_native_reads(

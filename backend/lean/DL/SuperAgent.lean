@@ -77,6 +77,7 @@ structure Contract : Prop where
   autoReview : AgentAutoReview.Contract
   workerDeletion : AgentWorkerDeletion.Contract
   tools : AgentTool.Contract
+  bashTools : AgentTool.Bash.Contract
   mcp : AgentMcp.Contract
   mcpStdioHost : AgentMcp.StdioHost.Contract
   mcpStreamableHttp : AgentMcp.StreamableHttp.Contract

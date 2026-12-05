@@ -73,7 +73,7 @@ pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Resu
 }
 
 fn tool_id() -> (&'static str, u64) {
-    ("exec_command", crate::terminal::terminal_tool_revision())
+    ("bash", crate::terminal::terminal_tool_revision())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +141,7 @@ pub(crate) fn launch_scopes(
 ) -> Result<Vec<PermissionScope>> {
     let mut stmt = db.prepare_cached(
         "SELECT resource FROM worker_permission_grants
-        WHERE core=?1 AND worker=?2 AND tool='exec_command' AND revision=?3 AND operation='write' ORDER BY resource",
+        WHERE core=?1 AND worker=?2 AND tool='bash' AND revision=?3 AND operation='write' ORDER BY resource",
     )?;
     let rows = stmt.query_map(
         params![

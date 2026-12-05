@@ -176,7 +176,7 @@ structure Journal where
   deriving DecidableEq
 
 def waitReason : String := "device-profile"
-def toolName : String := "dl_run_device_profile"
+def toolName : String := "run_device_profile"
 def expiryBatch : Nat := 32
 def childPageSize : Nat := 32
 

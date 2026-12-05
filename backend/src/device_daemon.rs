@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS device_worker_runs(
 CREATE INDEX IF NOT EXISTS device_worker_runs_owner ON device_worker_runs(core,worker);";
 
 pub(crate) const WAIT_REASON: &str = "device-profile";
-pub(crate) const TOOL_NAME: &str = "dl_run_device_profile";
+pub(crate) const TOOL_NAME: &str = "run_device_profile";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

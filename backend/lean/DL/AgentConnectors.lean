@@ -419,35 +419,37 @@ structure Ticket where
   generation : Nat
 
 structure Reply where
-  alias : String
+  name : String
+  epoch : Nat
+  revision : Nat
   arguments : Value
-
-def alias (index : Nat) : String := "dl_mcp_" ++ toString index
 
 def child : Request → Bool
   | .root .. => false
   | .child .. => true
 
-def maxOffers : Nat := 32
 def maxPerRequest : Nat := 8
 
-/-- A Worker is offered the first tools of the current catalog under
-    positional aliases. A catalog change bumps the revision, so an alias
-    from an older offer no longer names a callable tool. -/
+/-- The command directory contains the bounded server catalog. Presentation
+    pages do not truncate the set that a Worker can discover. -/
 def offers (peer : Connection) : List ServerTool :=
-  if peer.phase == .ready then peer.catalog.take maxOffers else []
+  if peer.phase == .ready then peer.catalog else []
 
-def findAlias : List ServerTool → Nat → String → Option ServerTool
-  | [], _, _ => none
-  | t :: ts, i, a => if alias i == a then some t else findAlias ts (i + 1) a
+def findTool : List ServerTool → String → Option ServerTool
+  | [], _ => none
+  | t :: ts, name => if t.name == name then some t else findTool ts name
 
-theorem findAlias_mem : ∀ {ts : List ServerTool} {i a t}, findAlias ts i a = some t → t ∈ ts
-  | [], _, _, _, h => by simp [findAlias] at h
-  | x :: xs, i, a, t, h => by
-    unfold findAlias at h
+theorem findTool_exact : ∀ {ts : List ServerTool} {name t},
+    findTool ts name = some t → t ∈ ts ∧ t.name = name
+  | [], _, _, h => by simp [findTool] at h
+  | x :: xs, name, t, h => by
+    unfold findTool at h
     split at h
-    · cases h; exact List.mem_cons_self
-    · exact List.mem_cons_of_mem _ (findAlias_mem h)
+    · rename_i matched
+      cases h
+      exact ⟨List.mem_cons_self, beq_iff_eq.mp matched⟩
+    · obtain ⟨mem, same⟩ := findTool_exact h
+      exact ⟨List.mem_cons_of_mem _ mem, same⟩
 
 def scope (peer : Connection) (ticket : Ticket) (tool : ServerTool) (reply : Reply) : Scope :=
   { owner := { session := ticket.request.core, worker := ticket.turn.actor }
@@ -460,8 +462,8 @@ def scope (peer : Connection) (ticket : Ticket) (tool : ServerTool) (reply : Rep
 def admit (peer : Connection) (ticket : Ticket) (generation : Nat) (owned : Bool)
     (count bytes : Nat) (reply : Reply) : Option Scope :=
   if owned && ticket.generation == generation && child ticket.request && decide (count < maxPerRequest) &&
-      decide (bytes ≤ maxCallBytes) then
-    match findAlias (offers peer) 0 reply.alias with
+      decide (bytes ≤ maxCallBytes) && reply.epoch == peer.epoch && reply.revision == peer.catalogRevision then
+    match findTool (offers peer) reply.name with
     | some tool => if AgentTool.validates 32 tool.input reply.arguments then some (scope peer ticket tool reply) else none
     | none => none
   else none
@@ -556,7 +558,8 @@ structure Contract : Prop where
     ok = true ∧ own = true ∧ t.generation = g ∧ child t.request = true ∧ n < maxPerRequest ∧
     bytes ≤ maxCallBytes ∧ next.status = .issued ∧ next.scope = send ∧ request = t.request ∧
     send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
-    current p send = true ∧ send.arguments = reply.arguments
+    current p send = true ∧ send.arguments = reply.arguments ∧ send.name = reply.name ∧
+    send.epoch = reply.epoch ∧ send.revision = reply.revision
   rollback : ∀ p t g own n bytes id reply, commitCall p t g own n bytes id reply false = .unchanged
   mainAgentCannotCall : ∀ p t g own n bytes id reply ok,
     child t.request = false → commitCall p t g own n bytes id reply ok = .unchanged
@@ -580,27 +583,23 @@ theorem verified : Contract := by
         split at admitted
         · rename_i guard
           simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guard
-          obtain ⟨⟨⟨⟨own', gen⟩, isChild⟩, few⟩, small⟩ := guard
+          obtain ⟨⟨⟨⟨⟨⟨own', gen⟩, isChild⟩, few⟩, small⟩, epoch⟩, revision⟩ := guard
           split at admitted
           · rename_i tool found
             split at admitted
             · rename_i valid
               cases admitted
-              have mem : tool ∈ p.catalog := by
-                have inOffers := findAlias_mem found
-                unfold offers at inOffers
-                split at inOffers
-                · exact List.mem_of_mem_take inOffers
-                · simp at inOffers
+              obtain ⟨inOffers, named⟩ := findTool_exact found
               have ready : p.phase = .ready := by
-                have inOffers := findAlias_mem found
-                unfold offers at inOffers
-                split at inOffers
-                · rename_i r; simpa using r
-                · simp at inOffers
-              refine ⟨okTrue, own', gen, isChild, few, small, rfl, rfl, rfl, rfl, rfl, ?_, rfl⟩
+                by_cases phase : p.phase = .ready
+                · exact phase
+                · simp [offers, phase] at inOffers
+              have mem : tool ∈ p.catalog := by
+                simpa [offers, ready] using inOffers
+              refine ⟨okTrue, own', gen, isChild, few, small, rfl, rfl, rfl, rfl, rfl, ?_,
+                rfl, named, epoch.symm, revision.symm⟩
               simp only [current, scope, ready, Bool.and_eq_true, beq_iff_eq, and_self, true_and,
-                List.any_eq_true, decide_eq_true_eq]
+                 List.any_eq_true]
               exact ⟨tool, mem, by simpa using valid⟩
             · contradiction
           · contradiction

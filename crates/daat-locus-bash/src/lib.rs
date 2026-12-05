@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod tool_port;
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod host;
 
@@ -22,6 +24,28 @@ fn filename(name: &str) -> String {
 pub struct CommandPath(tempfile::TempDir);
 
 impl CommandPath {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub fn scoped(&self, commands: &[String]) -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("dl-command-path-")
+            .tempdir()?;
+        let primary = self.directory().join(filename("dl-bash"));
+        fn names<'a>(commands: &'a [String]) -> impl Iterator<Item = &'a str> {
+            host::names()
+                .map(|name| -> &'a str { name })
+                .chain(commands.iter().map(String::as_str))
+        }
+        for name in names(commands) {
+            if name != "[" && !tool_port::command_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid command name",
+                ));
+            }
+            fs::hard_link(&primary, directory.path().join(filename(name)))?;
+        }
+        Ok(Self(directory))
+    }
     /// Stage the trusted `dl-bash` image once, then publish real hard-linked
     /// entries named for each applet. Never links to a caller's PATH binary.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

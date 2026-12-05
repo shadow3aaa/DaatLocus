@@ -406,6 +406,7 @@ timeline-summary = 思考了 { $seconds } 秒 · 调用了 { $count } 个工具
 timeline-collapse = 收起
 timeline-thinking = 正在思考
 timeline-running = 运行中
+timeline-failed = 失败
 tool-detail = 工具调用
 tool-result = 调用结果
 tool-no-result = 还没有结果

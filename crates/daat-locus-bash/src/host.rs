@@ -77,6 +77,9 @@ pub fn dispatch_process() -> i32 {
     let windows_name = name.to_ascii_lowercase();
     #[cfg(windows)]
     let name = windows_name.strip_suffix(".exe").unwrap_or(&windows_name);
+    if name == "tools" || name == "github" || name.starts_with("mcp__") {
+        return crate::tool_port::invoke(name, &args);
+    }
     let Some(applet) = lookup(name) else {
         return 127;
     };
@@ -90,11 +93,24 @@ pub fn dispatch_process() -> i32 {
         if let Some(name) = internal {
             args.drain(..2);
             args.insert(0, name.into());
-            return run_applet(lookup(name).expect("pipeline applet is published"), args);
+            return run_stage(
+                name,
+                lookup(name).expect("pipeline applet is published"),
+                args,
+            );
         }
         return shell::run(args, matches!(applet, Applet::Sh));
     }
-    run_applet(applet, args)
+    run_stage(name, applet, args)
+}
+
+fn run_stage(name: &str, applet: Applet, args: Vec<OsString>) -> i32 {
+    let stage = crate::tool_port::Stage::start(name, &args);
+    let status = run_applet(applet, args);
+    if let Some(stage) = stage {
+        stage.finish(status);
+    }
+    status
 }
 
 fn run_applet(applet: Applet, args: Vec<OsString>) -> i32 {

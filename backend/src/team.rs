@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) const ALIAS: &str = "dl_create_team";
+pub(crate) const ALIAS: &str = "create_team";
 pub(crate) const WAIT_REASON: &str = "team";
 pub(crate) const MAX_MEMBERS: usize = 8;
 pub(crate) const MAX_PARALLEL: usize = 4;

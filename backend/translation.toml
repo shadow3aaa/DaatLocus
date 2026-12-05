@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "6d5f48693b1a1c7c7b330b6698278f81adffa53056a3d6c8a95f3fa5d3b93c61"
+source_sha256 = "69e871e6800c0078c828fc23dbd17d3a91a5fb57befcaaf8e9145b06d2d04f18"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -11,7 +11,8 @@ contract = "DL.Runtime.verified"
 # The model thread sends one turn per provider reply before its answer;
 # Runner::pump records turns before driving answers. Results are joined from
 # the native ledgers by Provider call ID when read.
-"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxThinkingBytes", "AgentTrace.maxArgumentBytes", "AgentTrace.maxRows", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record"]
+"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxThinkingBytes", "AgentTrace.maxArgumentBytes", "AgentTrace.maxRows", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record", "AgentTrace.Stage", "AgentTrace.beginStageOrder", "AgentTrace.PipeEnds", "AgentTrace.precedes", "AgentTrace.PipePlatform"]
+"src/bash_tools.rs" = ["AgentTool.Bash.surface", "AgentTool.Bash.providerOffers", "AgentTool.Bash.commandNotOffered", "AgentTool.Bash.Launch", "AgentTool.Bash.Platform", "AgentTool.Bash.admits", "AgentTool.Bash.verified", "AgentTrace.beginStage", "AgentTrace.PipeEnds", "AgentTrace.PipePlatform", "AgentMcp.WorkerNative.commitCall", "AgentGithubRead.issue", "AgentGithubWrite.issue", "AgentGithubWrite.settle"]
 # Store::schedule_native admits, then stages the schedule and call row in one
 # transaction; receipts return the schedule ID to the continuation.
 "src/native_timer.rs" = ["AgentNativeTimer.alias", "AgentNativeTimer.msPerMinute", "AgentNativeTimer.maxPerRequest", "AgentNativeTimer.maxSchedulesPerSession", "AgentNativeTimer.Args", "AgentNativeTimer.firstAt", "AgentNativeTimer.interval", "AgentNativeTimer.admits", "AgentNativeTimer.eligible", "AgentNativeTimer.schedule", "AgentNativeTimer.commit"]
@@ -226,7 +227,7 @@ contract = "DL.Runtime.verified"
 # checks the reply ID against the original POST. Disconnect/restart retire
 # issued rows; replacement starts a fresh epoch with initialization only.
 "src/mcp/http.rs" = ["AgentMcp.StreamableHttp.endpointAllowed", "AgentMcp.StreamableHttp.protocolHeader", "AgentMcp.StreamableHttp.sessionHeader", "AgentMcp.StreamableHttp.validSession", "AgentMcp.StreamableHttp.admit", "AgentMcp.StreamableHttp.expires", "AgentMcp.StreamableHttp.maxBodyBytes", "AgentMcp.StreamableHttp.maxSends"]
-"src/mcp.rs" = ["AgentMcp.connect", "AgentMcp.disconnect", "AgentMcp.handshake", "AgentMcp.ingestPage", "AgentMcp.cancel", "AgentMcp.correlate", "AgentMcp.StdioHost.nextEpoch", "AgentMcp.StdioHost.settle", "AgentMcp.StdioHost.retire", "AgentMcp.StreamableHttp.startCatalog", "AgentMcp.StreamableHttp.replacement", "AgentMcp.WorkerNative.offers", "AgentMcp.WorkerNative.maxOffers", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.commitCall", "AgentMcp.WorkerNative.resume"]
+"src/mcp.rs" = ["AgentMcp.connect", "AgentMcp.disconnect", "AgentMcp.handshake", "AgentMcp.ingestPage", "AgentMcp.cancel", "AgentMcp.correlate", "AgentMcp.StdioHost.nextEpoch", "AgentMcp.StdioHost.settle", "AgentMcp.StdioHost.retire", "AgentMcp.StreamableHttp.startCatalog", "AgentMcp.StreamableHttp.replacement", "AgentMcp.WorkerNative.offers", "AgentMcp.WorkerNative.findTool_exact", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.commitCall", "AgentMcp.WorkerNative.resume"]
 "src/mcp/wire.rs" = ["AgentMcp.Send", "AgentMcp.cancel", "AgentMcp.StdioHost.PipeAssumptions.childBound"]
 # F06: the closed schema is checked locally after decoding the offered alias.
 # Both ordinary Provider replies and Codex SSE events use StrictValue. The

@@ -4,7 +4,7 @@ namespace DL.AgentTeam
 
 open AgentRouting
 
-def alias : String := "dl_create_team"
+def alias : String := "create_team"
 def waitReason : String := "team"
 def maxMembers : Nat := 8
 def maxParallel : Nat := 4

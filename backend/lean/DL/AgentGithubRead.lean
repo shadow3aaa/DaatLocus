@@ -5,7 +5,7 @@ namespace DL.AgentGithubRead
 open AgentTool (Owner)
 
 def revision : Nat := 1
-def alias : String := "dl_github_read"
+def alias : String := "github_read"
 def maxCalls : Nat := 8
 def maxOffers : Nat := 32
 def pageSize : Nat := 20
@@ -69,7 +69,7 @@ end Api
 
 namespace Search
 
-def alias : String := "dl_github_search"
+def alias : String := "github_search"
 
 inductive Kind where | repositories | code | issues | pullRequests
   deriving DecidableEq
@@ -125,9 +125,9 @@ inductive LoginTool where | read | apiRead | search | draft
 
 def LoginTool.alias : LoginTool → String
   | .read => AgentGithubRead.alias
-  | .apiRead => "dl_github_api_read"
+  | .apiRead => "github_api_read"
   | .search => Search.alias
-  | .draft => "dl_github_write_draft"
+  | .draft => "github_write_draft"
 
 def loginRequired (onDevice signedIn sessionRoute : Bool) : Bool :=
   onDevice && !signedIn && !sessionRoute

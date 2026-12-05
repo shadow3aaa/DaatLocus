@@ -498,7 +498,7 @@ theorem verified : Contract :=
     AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, AgentDispatchOutbox.verified,
     AgentNoticeOutbox.verified, AgentPullComment.verified, AgentPermission.verified,
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
-    AgentTool.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
+    AgentTool.verified, AgentTool.Bash.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
      AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,
      AgentGithubWrite.verified, AgentDeployment.verified AgentTool.verified, AgentDeployment.WorkspaceHandoff.verified,
     AgentDeployment.RemoteAuthority.verified, AgentDeviceDaemon.verified, AgentDeviceDaemon.Scheduling.verified,

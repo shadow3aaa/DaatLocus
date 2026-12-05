@@ -9,8 +9,8 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) const ALIAS: &str = "dl_delegate";
-pub(crate) const PARALLEL_ALIAS: &str = "dl_delegate_parallel";
+pub(crate) const ALIAS: &str = "delegate";
+pub(crate) const PARALLEL_ALIAS: &str = "delegate_parallel";
 pub(crate) const MAX_GOAL: usize = 16384;
 const MIN_GOALS: usize = 2;
 const MAX_GOALS: usize = 8;

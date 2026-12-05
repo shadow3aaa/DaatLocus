@@ -178,6 +178,18 @@ pub(crate) struct Access {
 }
 
 impl Access {
+    pub(crate) fn with_tool_port(mut self, port: &crate::bash_tools::Port) -> Result<Self> {
+        self.bundle = Arc::new(self.bundle.scoped(&port.names())?);
+        self.policy.grants.push(sandbox::Grant {
+            path: self.bundle.directory().canonicalize()?,
+            access: sandbox::Access::Read,
+        });
+        self.policy.grants.push(sandbox::Grant {
+            path: port.input_path(),
+            access: sandbox::Access::Write,
+        });
+        Ok(self)
+    }
     /// The device daemon's host-configured profile stays read-only.
     pub(crate) fn device(
         bash_image: &Path,
@@ -324,8 +336,8 @@ struct Registration {
 
 const TOOLS: &[Registration] = &[
     Registration {
-        name: "exec_command",
-        description: "Start a new sandboxed Rubash process. Default: project directory, pipes and closed stdin. Set tty=true for a PTY. Wait up to yield_time_ms (default 1000, max 5000); this does not stop the process. If still running, use the returned session_id with write_stdin.",
+        name: "bash",
+        description: "Bash 5.3-compatible (Rubash). Each call starts a new sandboxed shell. Set tty=true for a PTY. If still running after yield_time_ms, use the returned session_id with write_stdin.",
         fields: &[
             Field("cmd", true, Shape::Text(8192)),
             Field("workdir", false, Shape::Text(16384)),
@@ -333,7 +345,13 @@ const TOOLS: &[Registration] = &[
             Field("yield_time_ms", false, Shape::Natural),
         ],
         handler: |terminal, access, owner, call, args| {
-            terminal.exec(access, owner, &call.request, serde_json::from_value(args)?)
+            terminal.exec(
+                access,
+                owner,
+                &call.request,
+                serde_json::from_value(args)?,
+                None,
+            )
         },
     },
     Registration {
@@ -366,8 +384,7 @@ pub(crate) fn catalog() -> Vec<(&'static str, &'static str, Value)> {
 pub(crate) fn resolve_call(alias: &str, arguments: Value) -> Result<Invocation> {
     let registration = TOOLS
         .iter()
-        .enumerate()
-        .find_map(|(i, tool)| (alias == format!("dl_tool_{i}")).then_some(tool))
+        .find(|tool| alias == tool.name)
         .context("Tool alias was not offered")?;
     agent_tool::validate(registration.fields, &arguments)?;
     Ok(Invocation {
@@ -557,7 +574,7 @@ impl Entry {
 }
 
 pub(crate) struct Wait {
-    id: String,
+    pub(crate) id: String,
     owner: Owner,
     until: Instant,
     poll: bool,
@@ -584,7 +601,7 @@ impl Terminal {
     ) -> Result<Wait> {
         ensure!(
             access.policy.read_only
-                && invocation.name == "exec_command"
+                && invocation.name == "bash"
                 && invocation.arguments["tty"] == false,
             "Device profile requires a read-only pipe invocation"
         );
@@ -599,6 +616,7 @@ impl Terminal {
             owner,
             request,
             serde_json::from_value(invocation.arguments.clone())?,
+            None,
         )
     }
 
@@ -627,11 +645,29 @@ impl Terminal {
         &mut self,
         access: &Access,
         issued: crate::store::IssuedTerminal,
+        port: Option<&Path>,
     ) -> (Call, Result<Wait>) {
         let (call, owner) = issued.into_parts();
         let result = serde_json::from_str::<Invocation>(&call.action)
             .context("Invalid committed terminal invocation")
-            .and_then(|invocation| self.invoke(access, owner, &call, invocation));
+            .and_then(|invocation| {
+                if let Some(port) = port {
+                    ensure!(
+                        invocation.name == "bash",
+                        "A tool port requires a new Bash process"
+                    );
+                    invocation.validate()?;
+                    self.exec(
+                        access,
+                        owner,
+                        &call.request,
+                        serde_json::from_value(invocation.arguments)?,
+                        Some(port),
+                    )
+                } else {
+                    self.invoke(access, owner, &call, invocation)
+                }
+            });
         (call, result)
     }
 
@@ -652,10 +688,17 @@ impl Terminal {
         owner: Owner,
         request: &Request,
         args: Exec,
+        port: Option<&Path>,
     ) -> Result<Wait> {
         let until = deadline(args.yield_time_ms);
         let tty = args.tty;
-        let invocation = access.invocation(args)?;
+        let mut invocation = access.invocation(args)?;
+        if let Some(port) = port {
+            invocation.args.extend([
+                "--dl-tool-port".into(),
+                port.to_str().context("Invalid tool port path")?.into(),
+            ]);
+        }
         if self.handles.len() >= MAX_HANDLES {
             let stale = self
                 .handles
@@ -800,6 +843,13 @@ impl Terminal {
             .any(|entry| entry.revoked || !entry.shared.log().status.finished())
     }
 
+    pub(crate) fn port_state(&self, id: &str) -> Option<bool> {
+        self.handles
+            .get(id)
+            .filter(|e| !e.revoked)
+            .map(|e| e.shared.log().status.live())
+    }
+
     pub fn revision(&self) -> TerminalRevision {
         TerminalRevision(
             self.handles
@@ -845,7 +895,7 @@ pub(crate) fn device_invocation(cmd: String) -> Result<Invocation> {
         !cmd.is_empty() && !cmd.contains('\0'),
         "Empty or invalid locally approved command"
     );
-    resolve_call("dl_tool_0", json!({"cmd":cmd,"tty":false}))
+    resolve_call("bash", json!({"cmd":cmd,"tty":false}))
 }
 
 impl Drop for Terminal {

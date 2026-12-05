@@ -28,6 +28,34 @@ def maxThinkingBytes : Nat := 262144
 def maxArgumentBytes : Nat := 65536
 def maxRows : Nat := 64
 
+/-- Stable order within one Bash launch, allocated when each stage starts.
+    Settlement does not move stages or infer their order from command text. -/
+structure Stage where
+  ordinal : Nat
+  command : String
+  tool : Option String
+  deriving DecidableEq
+
+def beginStage (stages : List Stage) (command : String) (tool : Option String) : List Stage :=
+  stages ++ [⟨stages.length, command, tool⟩]
+
+theorem beginStageOrder (stages : List Stage) (command : String) (tool : Option String) :
+    beginStage stages command tool = stages ++ [⟨stages.length, command, tool⟩] := rfl
+
+structure PipeEnds where
+  input : Option String
+  output : Option String
+
+def precedes (left right : PipeEnds) : Bool :=
+  left.output.isSome && left.output == right.input
+
+/-- Concurrent applets may report in either order. When both ends are
+    observable, their pipe identity orders the two steps. Buffered or
+    unobserved stages do not establish edges. -/
+structure PipePlatform (Process : Type) (ends : Process → PipeEnds)
+    (upstream : Process → Process → Prop) : Prop where
+  exact : ∀ left right, precedes (ends left) (ends right) = true → upstream left right
+
 structure Ledger where
   rows : List Row := []
 

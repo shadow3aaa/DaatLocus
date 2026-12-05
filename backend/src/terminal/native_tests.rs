@@ -5,6 +5,59 @@ use std::fs;
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
 const CORE: crate::Actor = 1;
 
+#[test]
+#[ignore = "requires the platform sandbox and a built DL_TEST_BASH_IMAGE"]
+fn tool_port_write_is_scoped_to_one_sandbox_launch() {
+    // AgentTool.Bash.Platform.isolated: exercise the native launcher with the
+    // precise file grant. A launch without it must not append to this port.
+    let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE").expect("Set DL_TEST_BASH_IMAGE");
+    let bundle = CommandPath::publish(&fs::read(bash_image).unwrap()).unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let input = private.path().join("requests");
+    let output = private.path().join("responses");
+    fs::write(&input, "").unwrap();
+    fs::write(&output, "").unwrap();
+    let quote = |path: &Path| {
+        format!(
+            "'{}'",
+            path.display()
+                .to_string()
+                .replace('\\', "/")
+                .replace('\'', "'\\''")
+        )
+    };
+    let invoke = |write_port: bool, target: &Path| {
+        let policy = sandbox::Policy {
+            grants: if write_port {
+                vec![sandbox::Grant {
+                    path: input.clone(),
+                    access: sandbox::Access::Write,
+                }]
+            } else {
+                Vec::new()
+            },
+            host_reads: true,
+            ..Default::default()
+        };
+        let mut process = sandbox::Child::spawn(
+            &policy,
+            sandbox::Invocation {
+                executable: bundle.shell().canonicalize().unwrap(),
+                directory: workspace.path().canonicalize().unwrap(),
+                args: CommandPath::command_args(format!("printf marker >> {}", quote(target))),
+            },
+        )
+        .unwrap();
+        observe(|| process.poll().unwrap()).success()
+    };
+    assert!(!invoke(false, &input));
+    assert!(!invoke(true, &output));
+    assert!(invoke(true, &input));
+    assert_eq!(fs::read_to_string(input).unwrap(), "marker");
+    assert!(fs::read_to_string(output).unwrap().is_empty());
+}
+
 // Use a freshly built dl-bash artifact. Explicit native runs fail rather than
 // passing silently on hosts without the required sandbox or command image.
 struct Fixture {
@@ -98,10 +151,7 @@ impl Fixture {
         let g = self.store.generation;
         let selection = crate::native_terminal::Selection {
             invocation,
-            alias: format!(
-                "dl_tool_{}",
-                TOOLS.iter().position(|tool| tool.name == name).unwrap()
-            ),
+            alias: name.to_owned(),
             correlation: crate::agent_tool::McpCorrelation {
                 binding: crate::agent_tool::McpProviderBinding {
                     provider: "native-supervisor-probe".into(),
@@ -123,7 +173,7 @@ impl Fixture {
             .store
             .issue_terminal(g, self.turn, call, &selection)
             .unwrap();
-        let (call, wait) = self.terminal.invoke_issued(&access, issued);
+        let (call, wait) = self.terminal.invoke_issued(&access, issued, None);
         let wait = wait.unwrap_or_else(|error| panic!("{name}: {error:#}"));
         let outcome = observe(|| self.terminal.poll(&wait).unwrap());
         self.store
@@ -212,7 +262,7 @@ fn confined_pty_relays_native_input_and_bundle_output() {
         printf 'native-input:%s\n' "$word"
     "#;
     let launch = fixture.call(
-        "exec_command",
+        "bash",
         json!({"cmd":command,"workdir":"nested cwd","tty":true,"yield_time_ms":100}),
     );
     let id = launch["session_id"]

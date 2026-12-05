@@ -36,13 +36,6 @@ pub(crate) struct Selection {
     pub correlation: McpCorrelation,
 }
 
-pub(crate) fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["after_minutes","text"],"properties":{
-        "after_minutes":{"type":"integer","minimum":1,"maximum":MAX_ID / MS_PER_MINUTE},
-        "every_minutes":{"type":"integer","minimum":1,"maximum":MAX_ID / MS_PER_MINUTE},
-        "text":{"type":"string","minLength":1,"maxLength":MAX_TEXT}}})
-}
-
 pub(crate) fn parse(args: &Value) -> Result<Args> {
     let object = args.as_object().context("Expected an object")?;
     anyhow::ensure!(

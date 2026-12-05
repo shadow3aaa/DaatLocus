@@ -14,7 +14,7 @@ use url::Url;
 
 mod checkout;
 
-pub(crate) const ALIAS: &str = "dl_github_write_draft";
+pub(crate) const ALIAS: &str = "github_write_draft";
 const MAX_CALLS: u64 = 4;
 const MAX_PENDING: u64 = 16;
 const MAX_TEXT: usize = 4096;

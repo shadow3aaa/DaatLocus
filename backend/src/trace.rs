@@ -114,7 +114,7 @@ pub struct TraceStep {
 /// A native call and, once settled, its result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TraceCall {
-    /// The tool alias the model called, such as `exec_command` or `dl_mcp_0`.
+    /// The tool or shell command's rendering identity.
     pub alias: String,
     /// The MCP tool name for `dl_mcp_*` calls.
     pub tool: Option<String>,
@@ -123,6 +123,8 @@ pub struct TraceCall {
     pub error: bool,
     /// Time from the call to the next step, when there is one.
     pub duration_ms: Option<u64>,
+    /// Recorded invocation stages, ordered by their dispatch within this Bash call.
+    pub stages: Vec<TraceCall>,
 }
 
 pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
@@ -175,8 +177,15 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
                         .map(|next| next.2.saturating_sub(*ended)),
                     tool,
                     alias: c.alias,
+                    stages: Vec::new(),
                 }
             });
+        let mut call = call;
+        if let Some(call) = call.as_mut().filter(|call| call.alias == "bash")
+            && let Some(encoded) = call_id_at(&rows[index].4)?
+        {
+            call.stages = stages(db, request, worker, &encoded)?;
+        }
         steps.push(TraceStep {
             thinking: thinking.clone(),
             thinking_ms: ended.saturating_sub(*started),
@@ -184,6 +193,77 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
         });
     }
     Ok(steps)
+}
+
+fn call_id_at(encoded: &Option<String>) -> Result<Option<String>> {
+    Ok(encoded
+        .as_deref()
+        .map(serde_json::from_str::<Call>)
+        .transpose()?
+        .map(|call| call.call_id))
+}
+
+fn stages(
+    db: &rusqlite::Connection,
+    r: &Request,
+    worker: Actor,
+    parent: &str,
+) -> Result<Vec<TraceCall>> {
+    let mut q = db.prepare_cached("SELECT alias,tool,arguments,result,error,pipe_in,pipe_out FROM bash_tool_stages WHERE (core,request,worker,parent)=(?1,?2,?3,?4) ORDER BY position")?;
+    let rows = q.query_map(
+        params![r.core, serde_json::to_string(r)?, worker, parent],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        },
+    )?;
+    let mut stages = rows
+        .map(|row| {
+            let (alias, tool, arguments, result, error, input, output) = row?;
+            Ok((
+                TraceCall {
+                    alias,
+                    tool,
+                    arguments: serde_json::from_str(&arguments)?,
+                    result: result.as_deref().map(serde_json::from_str).transpose()?,
+                    error,
+                    duration_ms: None,
+                    stages: Vec::new(),
+                },
+                input,
+                output,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut ordered = Vec::with_capacity(stages.len());
+    while !stages.is_empty() {
+        // Prefer observed dispatch order unless the OS identifies an upstream
+        // stage. Ignore ambiguous matches instead of guessing from command text.
+        let next = stages
+            .iter()
+            .enumerate()
+            .position(|(right, (_, input, _))| {
+                input.as_ref().is_none_or(|pipe| {
+                    stages
+                        .iter()
+                        .enumerate()
+                        .filter(|(left, (_, _, out))| *left != right && out.as_ref() == Some(pipe))
+                        .take(2)
+                        .count()
+                        != 1
+                })
+            })
+            .unwrap_or(0);
+        ordered.push(stages.remove(next).0);
+    }
+    Ok(ordered)
 }
 
 fn mcp_tool(s: &Store, request: &Request, call_id: &str) -> Option<String> {

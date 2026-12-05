@@ -1506,9 +1506,13 @@ name = "daat-locus-bash"
 version = "0.1.0"
 dependencies = [
  "findutils",
+ "getrandom 0.3.4",
  "grep",
  "ignore",
+ "libc",
  "rubash",
+ "serde",
+ "serde_json",
  "tempfile",
  "uu_arch",
  "uu_b2sum",

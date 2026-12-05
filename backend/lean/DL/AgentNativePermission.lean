@@ -8,7 +8,7 @@ open AgentPermission (State Application Scope Grant)
 open AgentTool (Owner)
 open AgentMcp.WorkerNative (ProviderBinding)
 
-def alias : String := "dl_request_permission"
+def alias : String := "request_write_access"
 
 structure Input where
   path : String

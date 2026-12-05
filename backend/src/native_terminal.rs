@@ -81,11 +81,25 @@ pub(crate) fn receipt(
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
     row.map(|(alias, correlation)| {
         let invocation: terminal::Invocation = serde_json::from_str(&call.action)?;
+        let correlation: McpCorrelation = serde_json::from_str(&correlation)?;
+        let mut result = serde_json::to_value(outcome)?;
+        if alias == "bash" {
+            let mut q = db.prepare_cached("SELECT d.id,d.status FROM bash_tool_stages b JOIN github_write_drafts d
+                ON (d.id,d.core,d.request,d.worker)=(json_extract(b.result,'$.draft'),b.core,b.request,b.worker)
+                WHERE (b.core,b.request,b.worker,b.parent,b.alias)=(?1,?2,?3,?4,?5) ORDER BY b.position")?;
+            let states = q.query_map(params![call.request.core, serde_json::to_string(&call.request)?, turn.actor,
+                correlation.call_id, crate::github::write::ALIAS], |row| {
+                    Ok(serde_json::json!({"draft":row.get::<_, u64>(0)?,"state":row.get::<_, String>(1)?}))
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if !states.is_empty() {
+                result["github_drafts"] = serde_json::Value::Array(states);
+            }
+        }
         Ok(WorkerReceipt {
             alias,
-            correlation: serde_json::from_str(&correlation)?,
+            correlation,
             arguments: invocation.arguments,
-            result: serde_json::to_value(outcome)?,
+            result,
             error: matches!(outcome, Outcome::Failure(_)),
         })
     })

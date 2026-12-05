@@ -409,6 +409,7 @@ timeline-summary = Thought for { $seconds } s · { $count } tool calls
 timeline-collapse = Collapse
 timeline-thinking = Thinking
 timeline-running = Running
+timeline-failed = Failed
 tool-detail = Tool call
 tool-result = Result
 tool-no-result = No result yet

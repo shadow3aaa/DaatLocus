@@ -10,10 +10,17 @@ use std::{
 #[path = "conpty.rs"]
 mod conpty;
 
-pub(super) fn run(args: Vec<OsString>, posix: bool) -> i32 {
+pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
+    let tool_port = if args.get(3).is_some_and(|arg| arg == "--dl-tool-port") && args.len() == 5 {
+        let path = args.pop().unwrap();
+        args.pop();
+        Some(path)
+    } else {
+        None
+    };
     #[cfg(windows)]
     if args.get(1).is_some_and(|arg| arg == "--dl-command-pty") {
-        return match conpty::run(&args) {
+        return match conpty::run(&args, tool_port.as_deref()) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("bash: ConPTY unavailable: {error}");
@@ -42,7 +49,7 @@ pub(super) fn run(args: Vec<OsString>, posix: bool) -> i32 {
     let result = std::thread::Builder::new()
         .name("dl-rubash".into())
         .stack_size(128 * 1024 * 1024)
-        .spawn(move || evaluate(args, posix));
+        .spawn(move || evaluate(args, posix, tool_port));
     match result {
         Ok(thread) => thread.join().unwrap_or(1),
         Err(error) => {
@@ -52,7 +59,7 @@ pub(super) fn run(args: Vec<OsString>, posix: bool) -> i32 {
     }
 }
 
-fn evaluate(args: Vec<OsString>, posix: bool) -> i32 {
+fn evaluate(args: Vec<OsString>, posix: bool, tool_port: Option<OsString>) -> i32 {
     let Ok(mut words) = args
         .into_iter()
         .map(OsString::into_string)
@@ -137,11 +144,31 @@ fn evaluate(args: Vec<OsString>, posix: bool) -> i32 {
         executor.export_env("PATH", &path);
         executor.export_env("DL_BUNDLED_SHELL", &image.to_string_lossy());
     }
+    if let Some(path) = tool_port.as_deref() {
+        executor.export_env(crate::tool_port::ENV, &path.to_string_lossy());
+    }
     if let Err(error) = invocation.apply_to_executor(&mut executor) {
         eprintln!("bash: {error}");
         return 2;
     }
     executor.inherit_process_stdin();
+    if tool_port.is_some() && bundled {
+        // Rubash inlines line filters in some pipelines, bypassing their
+        // observable applets. Use the same bundled utilities in tool shells.
+        let directory = image.parent().unwrap();
+        let mut aliases = String::new();
+        for name in ["head", "cat", "wc"] {
+            let applet = directory.join(crate::filename(name));
+            let path = rubash::executor::shell_pwd_display_path(&applet.to_string_lossy());
+            let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            aliases.push_str(&format!(
+                "alias {name}={}\n",
+                shell_quote(&shell_quote(&path))
+            ));
+        }
+        executor.set_shopt_option("expand_aliases", true);
+        driver::run_script_with_history(&mut executor, &aliases, None);
+    }
 
     let status = if let Some(source) = invocation.command {
         executor.set_command_string_mode(true);

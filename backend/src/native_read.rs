@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-pub(crate) const ALIAS: &str = "dl_read_thread_message";
+pub(crate) const ALIAS: &str = "read_thread_message";
 const LIMIT: usize = 8;
 const MAX_TEXT_BYTES: usize = 8192;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_thread_reads(

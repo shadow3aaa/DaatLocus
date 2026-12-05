@@ -68,7 +68,7 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
         goal: "Run the test suite and check the PR diff".into(),
         phase: Phase::Running,
         notes: vec!["Tests pass on Windows".into()],
-        steps: Arc::new(crate::demo_trace::worker()),
+        steps: Arc::new(crate::timeline::visible_steps(&crate::demo_trace::worker())),
     });
     // Live tasks first, then the rest in task order.
     entries.sort_by_key(|e| !e.phase.live());
@@ -90,21 +90,22 @@ fn phase_label(phase: &Phase) -> String {
     })
 }
 
-/// Summary above the composer: how many Workers run now, or how many this
-/// session has. Hidden until the session has a Worker.
+async fn watch_worker_updates(
+    revision: State<u64>,
+    updates: Option<tokio::sync::watch::Receiver<crate::host::ConversationRevision>>,
+) {
+    let Some(mut updates) = updates else { return };
+    while updates.changed().await.is_ok() {
+        revision.with_mut(|n| *n = n.wrapping_add(1));
+    }
+}
+
+/// Summary above the composer, hidden until the session has a Worker.
 #[tessera]
 pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
-    // Refreshed whenever the backend reports a change.
     let revision = remember(|| 0_u64);
-    let updates = remember(conversation_updates);
-    launch_once(async move {
-        let Some((_, mut updates)) = updates.get() else {
-            return;
-        };
-        while updates.changed().await.is_ok() {
-            revision.with_mut(|n| *n = n.wrapping_add(1));
-        }
-    });
+    let updates = remember(|| conversation_updates().map(|(_, updates)| updates));
+    launch_once(watch_worker_updates(revision, updates.get()));
     let _ = revision.get();
     let entries = worker_entries(core);
     if entries.is_empty() {
@@ -159,6 +160,9 @@ pub(crate) fn workers_sheet(
     detail: State<Option<crate::timeline::ToolDetail>>,
 ) {
     let selected = remember(|| None::<Request>);
+    let revision = remember(|| 0_u64);
+    let updates = remember(|| conversation_updates().map(|(_, updates)| updates));
+    launch_once(watch_worker_updates(revision, updates.get()));
     let close = Callback::new(move || {
         sheet.with_mut(SideSheetController::close);
         selected.set(None);
@@ -170,6 +174,7 @@ pub(crate) fn workers_sheet(
         .accessibility_label(I18N.text("workers-title"))
         .on_close_request_shared(close)
         .side_sheet_content(move || {
+            let _ = revision.get();
             let entries = worker_entries(core);
             let current = selected
                 .get()

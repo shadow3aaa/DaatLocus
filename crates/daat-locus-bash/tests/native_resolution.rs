@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
-use daat_locus_bash::CommandPath;
+use daat_locus_bash::{CommandPath, tool_port};
 use std::{
     io::Write,
     path::Path,
@@ -20,6 +20,77 @@ fn invoke(shell: &Path, path: &std::ffi::OsStr, cwd: &Path, argv: &[&str], input
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn scoped_tool_commands_pass_real_pipe_io_and_report_pipeline_order() {
+    // AgentTool.Bash.Platform.stageStreams: exercise Rubash's platform-specific
+    // process resolver and pipeline, not mock shell execution.
+    use std::{
+        fs::OpenOptions,
+        time::{Duration, Instant},
+    };
+    let bundle =
+        CommandPath::publish(&std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap()).unwrap();
+    let scoped = bundle.scoped(&["mcp__echo".into()]).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let input = work.path().join(tool_port::REQUEST);
+    std::fs::File::create(&input).unwrap();
+    let mut output = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(work.path().join(tool_port::RESPONSE))
+        .unwrap();
+    let script = r#"if false; then mcp__echo '{"skipped":true}'; fi
+printf '%s\n' '{"hello":true}' | mcp__echo - | head -n 1"#;
+    let child = Command::new(scoped.shell())
+        .args(["--dl-command-bundle", script, "--dl-tool-port"])
+        .arg(work.path())
+        .current_dir(work.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut requests = tool_port::Reader::new(std::fs::File::open(input).unwrap());
+    let mut order = Vec::new();
+    let mut finish = false;
+    while (!finish || order.len() < 2) && Instant::now() < deadline {
+        if let Some(frame) = requests.next::<tool_port::Frame>().unwrap() {
+            match frame.operation {
+                tool_port::Operation::Invoke { name, input, .. } => {
+                    assert_eq!(input.as_deref().map(str::trim), Some(r#"{"hello":true}"#));
+                    order.push(name);
+                    tool_port::append(
+                        &mut output,
+                        &tool_port::Reply {
+                            id: frame.id,
+                            status: 0,
+                            text: "answer\nfiltered".into(),
+                        },
+                    )
+                    .unwrap();
+                }
+                tool_port::Operation::Start { name, .. } => order.push(name),
+                tool_port::Operation::Finish { status } => {
+                    assert_eq!(status, 0);
+                    finish = true;
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(finish, "The final stage did not finish: {order:?}");
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(order, ["mcp__echo", "head"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "answer");
 }
 
 #[test]

@@ -152,7 +152,7 @@ fn append_arg(dst: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn attach(console: &Console, source: &OsStr) -> io::Result<OwnedHandle> {
+fn attach(console: &Console, source: &OsStr, tool_port: Option<&OsStr>) -> io::Result<OwnedHandle> {
     let image = std::env::current_exe()?;
     let module: Vec<u16> = image.as_os_str().encode_wide().chain([0]).collect();
     let mut argv = Vec::new();
@@ -165,6 +165,12 @@ fn attach(console: &Console, source: &OsStr) -> io::Result<OwnedHandle> {
             argv.push(b' ' as u16);
         }
         append_arg(&mut argv, arg)?;
+    }
+    if let Some(path) = tool_port {
+        for arg in [OsStr::new("--dl-tool-port"), path] {
+            argv.push(b' ' as u16);
+            append_arg(&mut argv, arg)?;
+        }
     }
     argv.push(0);
     let environment: Vec<_> = "TERM=xterm\0\0".encode_utf16().collect();
@@ -199,7 +205,7 @@ fn attach(console: &Console, source: &OsStr) -> io::Result<OwnedHandle> {
     }
 }
 
-pub(super) fn run(args: &[OsString]) -> io::Result<i32> {
+pub(super) fn run(args: &[OsString], tool_port: Option<&OsStr>) -> io::Result<i32> {
     let [_, _, source] = args else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -241,7 +247,7 @@ pub(super) fn run(args: &[OsString]) -> io::Result<i32> {
                 stdout.flush()?;
             }
         })?;
-    let child = attach(&console, source)?;
+    let child = attach(&console, source, tool_port)?;
     thread::Builder::new()
         .name("dl-conpty-input".into())
         .spawn(move || {

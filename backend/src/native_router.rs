@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(crate) const ALIAS: &str = "dl_route_workers";
+pub(crate) const ALIAS: &str = "route_workers";
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agent_core_native_children(
  core INTEGER NOT NULL, request_key INTEGER NOT NULL, epoch INTEGER NOT NULL, children TEXT NOT NULL,
  PRIMARY KEY(core,request_key,epoch), FOREIGN KEY(core,epoch) REFERENCES agent_core_plans(core,epoch)) WITHOUT ROWID;";

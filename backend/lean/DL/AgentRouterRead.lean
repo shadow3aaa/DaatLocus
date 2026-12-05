@@ -7,7 +7,7 @@ open AgentPump (Ticket current ownsCore)
 open AgentRouting (Router ActionKey ActionRow ReadResult observeLink interrupt)
 open AgentNativeNote (Correlation validId)
 
-def alias : String := "dl_read_link"
+def alias : String := "read_link"
 def limit : Nat := 8
 def maxDepth : Nat := 32
 

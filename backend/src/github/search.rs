@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use ureq::http::HeaderValue;
 use url::Url;
 
-pub(crate) const ALIAS: &str = "dl_github_search";
+pub(crate) const ALIAS: &str = "github_search";
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_PAGE: u64 = 100;
 const RESULT_LIMIT: usize = 10;

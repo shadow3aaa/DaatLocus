@@ -8,7 +8,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-pub(crate) const ALIAS: &str = "dl_request_permission";
+pub(crate) const ALIAS: &str = "request_write_access";
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_permission_calls(
  core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,
  application INTEGER NOT NULL UNIQUE REFERENCES worker_permission_reviews(id),

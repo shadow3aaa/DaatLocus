@@ -7,7 +7,7 @@ inductive Tool where | exec | writeStdin
   deriving DecidableEq
 
 def name : Tool → String
-  | .exec => "exec_command"
+  | .exec => "bash"
   | .writeStdin => "write_stdin"
 
 structure Owner where

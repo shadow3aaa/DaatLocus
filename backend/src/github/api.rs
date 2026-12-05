@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, io::Read, time::Duration};
 use ureq::http::{HeaderValue, Method};
 use url::Url;
 
-pub(crate) const READ: &str = "dl_github_api_read";
+pub(crate) const READ: &str = "github_api_read";
 const MAX_INPUT: usize = 16_384;
 const MAX_RESULT: usize = 12_288;
 

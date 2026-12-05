@@ -4,7 +4,7 @@ namespace DL.AgentNativeDelegate
 
 open AgentNativeNote (Ticket Correlation validId)
 
-def alias : String := "dl_delegate"
+def alias : String := "delegate"
 def maxGoalBytes : Nat := 16384
 def maxPerRequest : Nat := 8
 

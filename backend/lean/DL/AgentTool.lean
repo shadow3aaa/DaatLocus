@@ -143,6 +143,59 @@ def visible (role : Role) (d : Definition) : Bool :=
   | .router => d.id.origin == .core && (d.effect == .coordination || d.effect == .observation)
   | .worker => d.id.origin != .core || d.effect == .coordination || d.effect == .observation
 
+namespace Bash
+
+inductive Surface where | direct | command
+  deriving DecidableEq
+
+def surface : Origin → Surface
+  | .github _ | .mcp _ => .command
+  | _ => .direct
+
+def providerVisible (origin : Origin) : Bool := surface origin == .direct
+
+def providerOffers (role : Role) (d : Definition) : Bool :=
+  providerVisible d.id.origin && visible role d
+
+structure Launch where
+  request : Request
+  actor : Actor
+  generation : Nat
+  serial : Nat
+  deriving DecidableEq
+
+/-- The launch port is internal. Its identity is bound by the host at launch,
+    not reconstructed from command arguments, stdout, or environment claims. -/
+structure Platform (Port : Type) (launchOf : Port → Launch) (canWrite : Launch → Port → Prop)
+    (stageIO : Prop) : Prop where
+  isolated : ∀ caller port, canWrite caller port → launchOf port = caller
+  stageStreams : stageIO
+
+def admits (issued current : Launch) (live exactCatalog validArgs : Bool) : Bool :=
+  issued == current && live && exactCatalog && validArgs
+
+theorem commandNotTopLevel (origin : Origin) (h : surface origin = .command) :
+    providerVisible origin = false := by simp [providerVisible, h]
+
+theorem commandNotOffered (role : Role) (d : Definition)
+    (h : surface d.id.origin = .command) : providerOffers role d = false := by
+  simp [providerOffers, commandNotTopLevel _ h]
+
+theorem exactLaunch (issued current : Launch) (live catalog valid : Bool)
+    (h : admits issued current live catalog valid = true) : issued = current := by
+  simp [admits] at h
+  exact h.1.1.1
+
+structure Contract : Prop where
+  hidden : ∀ origin, surface origin = .command → providerVisible origin = false
+  notOffered : ∀ role d, surface d.id.origin = .command → providerOffers role d = false
+  bound : ∀ issued current live catalog valid,
+    admits issued current live catalog valid = true → issued = current
+
+theorem verified : Contract := ⟨commandNotTopLevel, commandNotOffered, exactLaunch⟩
+
+end Bash
+
 /-- Preparation is allowed only for tools classified by trusted policy. A
     general shell with writable scope is not automatically preparation-only. -/
 def modeAllows (speculative : Bool) (effect : Effect) : Bool :=

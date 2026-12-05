@@ -34,11 +34,64 @@ pub(crate) struct ToolDetail {
 
 /// Steps worth showing: reasoning, or a call.
 pub(crate) fn visible_steps(steps: &[TraceStep]) -> Vec<TraceStep> {
-    steps
+    let mut visible = Vec::new();
+    for step in steps
         .iter()
         .filter(|s| !s.thinking.trim().is_empty() || s.call.is_some())
-        .cloned()
-        .collect()
+    {
+        let mut step = step.clone();
+        if step
+            .call
+            .as_ref()
+            .is_some_and(|parent| parent.stages.iter().any(|stage| stage.alias != "bash"))
+        {
+            let mut stages = pipeline_rows(step.call.take().unwrap()).into_iter();
+            step.call = stages.next();
+            visible.push(step);
+            for call in stages {
+                visible.push(TraceStep {
+                    thinking: String::new(),
+                    thinking_ms: 0,
+                    call: Some(call),
+                });
+            }
+        } else {
+            visible.push(step);
+        }
+    }
+    visible
+}
+
+fn simple_shell(call: &TraceCall) -> bool {
+    call.alias == "bash"
+        && !call.error
+        && call
+            .result
+            .as_ref()
+            .is_some_and(|r| *r == serde_json::json!({"exit_code":0}))
+}
+
+fn pipeline_rows(mut parent: TraceCall) -> Vec<TraceCall> {
+    let mut rows: Vec<TraceCall> = Vec::new();
+    let mut stages = std::mem::take(&mut parent.stages).into_iter().peekable();
+    while let Some(mut stage) = stages.next() {
+        if simple_shell(&stage) && stages.peek().is_some_and(simple_shell) {
+            let mut commands = vec![text_arg(&stage.arguments, "cmd")];
+            while stages.peek().is_some_and(simple_shell) {
+                commands.push(text_arg(&stages.next().unwrap().arguments, "cmd"));
+            }
+            stage.arguments["cmd"] = Value::String(commands.join("\n"));
+        }
+        rows.push(stage);
+    }
+    // The shell's aggregate stdout/stderr belongs in details, not in a second
+    // wrapping row, and must not change the last stage's own status.
+    if let Some(last) = rows.last_mut()
+        && let (Some(stage), Some(shell)) = (last.result.as_mut(), parent.result)
+    {
+        *stage = serde_json::json!({"stage": stage, "bash": shell});
+    }
+    rows
 }
 
 fn seconds(ms: u64) -> String {
@@ -62,7 +115,7 @@ fn text_arg(arguments: &Value, key: &str) -> String {
 fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
     let args = &call.arguments;
     match call.alias.as_str() {
-        "exec_command" => (
+        "bash" => (
             outlined::TERMINAL_SVG,
             I18N.text("tool-exec"),
             text_arg(args, "cmd"),
@@ -79,7 +132,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
                 (outlined::KEYBOARD_SVG, I18N.text("tool-stdin"), chars)
             }
         }
-        "dl_request_permission" => (
+        "request_write_access" => (
             outlined::SHIELD_SVG,
             I18N.text(if args["operation"].as_str() == Some("read") {
                 "tool-permission-read"
@@ -88,17 +141,17 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             }),
             text_arg(args, "path"),
         ),
-        "dl_save_note" => (
+        "save_note" => (
             outlined::EDIT_NOTE_SVG,
             I18N.text("tool-note"),
             text_arg(args, "text"),
         ),
-        "dl_delegate" => (
+        "delegate" => (
             outlined::SMART_TOY_SVG,
             I18N.text("tool-delegate"),
             text_arg(args, "goal"),
         ),
-        "dl_delegate_parallel" | "dl_create_team" => {
+        "delegate_parallel" | "create_team" => {
             let goals: Vec<&str> = args["goals"]
                 .as_array()
                 .into_iter()
@@ -108,7 +161,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             (
                 outlined::GROUPS_SVG,
                 I18N.format(
-                    if call.alias == "dl_create_team" {
+                    if call.alias == "create_team" {
                         "tool-team"
                     } else {
                         "tool-delegate-many"
@@ -118,12 +171,12 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
                 goals.join(" · "),
             )
         }
-        "dl_read_thread_message" => (
+        "read_thread_message" => (
             outlined::FORUM_SVG,
             I18N.text("tool-read-message"),
             format!("#{}", args["message_id"]),
         ),
-        "dl_route_workers" => {
+        "route_workers" => {
             let goals: Vec<&str> = args["goals"]
                 .as_array()
                 .into_iter()
@@ -136,7 +189,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
                 goals.join(" · "),
             )
         }
-        "dl_read_link" => {
+        "read_link" => {
             let link = &args["link"];
             let (key, target) = if let Some(id) = link.get("thread") {
                 ("tool-link-thread", format!("#{id}"))
@@ -159,7 +212,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             };
             (outlined::LINK_SVG, I18N.text(key), target)
         }
-        "dl_github_read" | "dl_github_api_read" | "dl_github_search" | "dl_github_write_draft"
+        "github_read" | "github_api_read" | "github_search" | "github_write_draft"
             if call
                 .result
                 .as_ref()
@@ -172,7 +225,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
                 String::new(),
             )
         }
-        "dl_github_read" => {
+        "github_read" => {
             let number = args.get("number").or_else(|| args.get("pull"));
             let number = || number.map(Value::to_string).unwrap_or_default().into();
             let (title, mut detail) = match args["operation"].as_str() {
@@ -216,17 +269,17 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             }
             (outlined::CODE_SVG, title, detail)
         }
-        "dl_github_api_read" => (
+        "github_api_read" => (
             outlined::CODE_SVG,
             I18N.text("tool-github-api-read"),
             text_arg(args, "endpoint"),
         ),
-        "dl_github_search" => (
+        "github_search" => (
             outlined::CODE_SVG,
             I18N.text("tool-github-search"),
             text_arg(args, "query"),
         ),
-        "dl_github_write_draft" => (
+        "github_write_draft" => (
             outlined::CODE_SVG,
             I18N.text("tool-github-write-draft"),
             args["number"]
@@ -234,12 +287,12 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
                 .map(|n| format!("#{n}"))
                 .unwrap_or_default(),
         ),
-        "dl_run_device_profile" => (
+        "run_device_profile" => (
             outlined::DEVICES_SVG,
             I18N.text("tool-device"),
             String::new(),
         ),
-        alias if alias.starts_with("dl_mcp_") => (
+        alias if alias.starts_with("mcp__") => (
             outlined::EXTENSION_SVG,
             I18N.format(
                 "tool-mcp",
@@ -476,6 +529,18 @@ fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Optio
     let (asset, title, line) = summary(&call);
     let pending = call.result.is_none();
     let failed = call.error;
+    let status = if pending {
+        I18N.text("timeline-running")
+    } else if failed {
+        I18N.text("timeline-failed")
+    } else {
+        String::new()
+    };
+    let label = if status.is_empty() {
+        title.clone()
+    } else {
+        format!("{title} — {status}")
+    };
     let sheet = ToolDetail {
         title: title.clone(),
         arguments: pretty(&call.arguments),
@@ -489,7 +554,7 @@ fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Optio
                 .clickable(ClickableArgs {
                     on_click: show,
                     role: Some(Role::Button),
-                    label: Some(title.clone()),
+                    label: Some(label),
                     ..Default::default()
                 })
                 .padding_symmetric(Dp(8.0), Dp(6.0)),
@@ -517,10 +582,10 @@ fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Optio
                             .color(scheme.on_surface_variant);
                     }
                 });
-            let trailing = if pending {
-                I18N.text("timeline-running")
-            } else {
+            let trailing = if status.is_empty() {
                 call.duration_ms.map(duration).unwrap_or_default()
+            } else {
+                status.clone()
             };
             row()
                 .modifier(Modifier::new().height(RAIL))

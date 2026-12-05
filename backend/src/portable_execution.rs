@@ -47,6 +47,7 @@ const EXECUTION_TABLES: &[&str] = &[
     "mcp_stdio_worker_bindings",
     "mcp_stdio_worker_aliases",
     "agent_trace",
+    "bash_tool_stages",
     "native_timer_calls",
     "agent_routers",
     "agent_triggers",

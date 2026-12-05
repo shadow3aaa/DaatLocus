@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-pub(crate) const ALIAS: &str = "dl_save_note";
+pub(crate) const ALIAS: &str = "save_note";
 pub(crate) const MAX_TEXT: usize = 8192;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_note_calls(
  core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,

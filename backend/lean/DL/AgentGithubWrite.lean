@@ -3,7 +3,7 @@ import DL.AgentAutoReview
 
 namespace DL.AgentGithubWrite
 
-def alias : String := "dl_github_write_draft"
+def alias : String := "github_write_draft"
 def maxCalls : Nat := 4
 def maxPending : Nat := 16
 def maxText : Nat := 4096

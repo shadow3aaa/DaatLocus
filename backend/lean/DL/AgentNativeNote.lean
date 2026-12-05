@@ -3,7 +3,7 @@ import DL.AgentConnectors
 
 namespace DL.AgentNativeNote
 
-def alias : String := "dl_save_note"
+def alias : String := "save_note"
 def maxTextBytes : Nat := 8192
 def saved : Outcome := .success ⟨"Note saved",[],[]⟩
 

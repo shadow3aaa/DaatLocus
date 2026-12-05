@@ -1,5 +1,6 @@
 pub mod agent_routing;
 mod agent_tool;
+mod bash_tools;
 pub mod calendar;
 mod config;
 mod deployment;
@@ -1238,7 +1239,7 @@ impl Backend {
         let devices_changed = self.store.kernel.online() && self.store.retire_due_devices()?;
         // Remote authorities have their own bounded producer, independent of Advance.
         let timers_changed = !remote_advance && self.store.pump_timers(false)?;
-        self.runner.pump(
+        let stages_changed = self.runner.pump(
             &mut self.store,
             &mut self.mcp_stdio,
             &mut self.github,
@@ -1254,6 +1255,7 @@ impl Backend {
         }
         Ok((
             mcp_changed
+                || stages_changed
                 || github_changed
                 || calendar_changed
                 || devices_changed

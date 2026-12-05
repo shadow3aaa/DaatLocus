@@ -7,7 +7,7 @@ open AgentRouting (Router Batch interrupt batchLimit)
 open AgentPump (Ticket Plan Pending CommitPlan ApplyPlan ownsCore current stage)
 open AgentNativeNote (Correlation validId)
 
-def alias : String := "dl_route_workers"
+def alias : String := "route_workers"
 
 /-- The fan-out part of the conversation Router's catalog. The
     Provider supplies goals, not a Session, Actor, request, or batch field. -/

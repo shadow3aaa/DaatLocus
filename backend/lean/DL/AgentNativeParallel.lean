@@ -5,7 +5,7 @@ namespace DL.AgentNativeParallel
 open AgentNativeNote (Ticket Correlation validId)
 open AgentNativeDelegate (maxGoalBytes)
 
-def alias : String := "dl_delegate_parallel"
+def alias : String := "delegate_parallel"
 def minGoals : Nat := 2
 def maxGoals : Nat := 8
 

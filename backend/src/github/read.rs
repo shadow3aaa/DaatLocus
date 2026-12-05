@@ -38,7 +38,7 @@ const FILE_PAGE_BYTES: usize = 6000;
 pub(super) const LIST_TEXT: usize = 240;
 pub(super) const LIST_SMALL_TEXT: usize = 96;
 pub(super) const JSON: &str = "application/vnd.github+json";
-pub(crate) const TOOL: &str = "dl_github_read";
+pub(crate) const TOOL: &str = "github_read";
 const LEGACY_ATTESTATION_ALIAS: &str = "dl_github_verify_attestation";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,12 +528,34 @@ pub(crate) fn history(
     r: &Request,
     worker: Actor,
 ) -> Result<Option<Vec<WorkerReceipt>>> {
-    let mut q = db.prepare_cached("SELECT scope,correlation,result FROM github_worker_reads WHERE (core,request,worker)=(?1,?2,?3) ORDER BY seq LIMIT ?4")?;
+    history_matching(db, r, worker, None)
+}
+
+pub(crate) fn command_receipt(
+    db: &Connection,
+    r: &Request,
+    worker: Actor,
+    pending: &Pending,
+) -> Result<Option<WorkerReceipt>> {
+    Ok(
+        history_matching(db, r, worker, Some(&pending.correlation))?
+            .and_then(|mut rows| rows.pop()),
+    )
+}
+
+fn history_matching(
+    db: &Connection,
+    r: &Request,
+    worker: Actor,
+    correlation: Option<&str>,
+) -> Result<Option<Vec<WorkerReceipt>>> {
+    let mut q = db.prepare_cached("SELECT scope,correlation,result FROM github_worker_reads WHERE (core,request,worker)=(?1,?2,?3) AND (?5 IS NULL OR correlation=?5) ORDER BY seq LIMIT ?4")?;
     let mut rows = q.query(params![
         r.core,
         serde_json::to_string(r)?,
         worker,
-        MAX_CALLS
+        MAX_CALLS,
+        correlation
     ])?;
     let mut history = Vec::new();
     while let Some(row) = rows.next()? {

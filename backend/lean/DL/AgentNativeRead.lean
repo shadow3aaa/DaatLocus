@@ -4,7 +4,7 @@ namespace DL.AgentNativeRead
 
 open AgentNativeNote (Ticket Correlation validId)
 
-def alias : String := "dl_read_thread_message"
+def alias : String := "read_thread_message"
 def limit : Nat := 8
 def maxTextBytes : Nat := 8192
 

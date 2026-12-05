@@ -4,12 +4,7 @@ mod http;
 mod schema;
 mod wire;
 
-use crate::{
-    Actor, Request,
-    agent_tool::{McpCorrelation, McpSelectionBound},
-    kernel::Turn,
-    store::Store,
-};
+use crate::{Actor, Request, agent_tool::McpCorrelation, kernel::Turn, store::Store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -25,8 +20,6 @@ const VERSION: &str = "2025-06-18";
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_CALL: usize = 16 * 1024;
 pub(crate) const MAX_WORKER: usize = 8;
-/// DL.AgentMcp.WorkerNative.maxOffers
-const MAX_OFFERS: usize = 32;
 const MAX_RECEIPT: usize = 8192;
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_stdio_epoch(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
@@ -100,23 +93,15 @@ pub struct McpCall {
     pub receipt: Option<McpReceipt>,
 }
 
-/// One catalog tool offered under its positional alias
-/// (DL.AgentMcp.WorkerNative.offers, alias).
+/// One entry of the launch's captured MCP catalog.
+#[derive(Clone)]
 pub(crate) struct WorkerOffer {
     pub index: usize,
     pub name: String,
     pub description: String,
     pub schema: Value,
-}
-
-fn alias(index: usize) -> String {
-    format!("dl_mcp_{index}")
-}
-
-impl WorkerOffer {
-    pub fn alias(&self) -> String {
-        alias(self.index)
-    }
+    pub epoch: u64,
+    pub revision: u64,
 }
 
 pub(crate) struct WorkerReceipt {
@@ -131,6 +116,33 @@ pub(crate) enum WorkerHistory {
     Ready(Vec<WorkerReceipt>),
     AwaitReceipt,
     Unknown,
+}
+
+pub(crate) fn command_receipt(
+    s: &Store,
+    r: &Request,
+    worker: Actor,
+    correlation: &McpCorrelation,
+) -> Result<Option<(Value, bool)>> {
+    let row = s.mcp_db().query_row(
+        "SELECT c.status,c.receipt FROM mcp_stdio_worker_bindings b JOIN mcp_stdio_calls c ON c.id=b.id AND c.core=b.core WHERE b.core=?1 AND b.request=?2 AND c.worker=?3 AND b.correlation=?4",
+        params![r.core, serde_json::to_string(r)?, worker, serde_json::to_string(correlation)?],
+        |row| Ok((row.get::<_, u8>(0)?, row.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+    match row {
+        Some((5, Some(text))) => {
+            let receipt: McpReceipt = serde_json::from_str(&text)?;
+            Ok(Some(match receipt {
+                McpReceipt::Success(value) => (value, false),
+                error => (serde_json::to_value(error)?, true),
+            }))
+        }
+        Some((4, _)) => Ok(Some((
+            json!({"code":"outcome_unknown","message":"The tool outcome is unknown; do not resend."}),
+            true,
+        ))),
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Result<WorkerHistory> {
@@ -254,11 +266,7 @@ impl Peer {
 
     /// DL.AgentMcp.WorkerNative.offers
     fn offers(&self) -> &[McpTool] {
-        if self.ready() {
-            &self.tools[..self.tools.len().min(MAX_OFFERS)]
-        } else {
-            &[]
-        }
+        if self.ready() { &self.tools } else { &[] }
     }
 
     fn frame(&mut self, epoch: u64, v: Value) -> Result<()> {
@@ -571,21 +579,25 @@ impl Stdio {
                 name: tool.name.clone(),
                 description: tool.description.clone(),
                 schema: tool.input_schema.clone(),
+                epoch: p.epoch,
+                revision: p.revision,
             });
         }
         offers
     }
 
-    /// DL.AgentMcp.WorkerNative.commitCall: admit the selected alias and
+    /// DL.AgentMcp.WorkerNative.commitCall: admit the captured entry and
     /// arguments against the current catalog, then commit the issued row and
     /// its Worker association together before crossing the port.
-    pub(crate) fn worker_issue(
+    pub(crate) fn issue_command(
         &mut self,
         s: &Store,
         generation: u64,
         r: &Request,
         t: Turn,
-        call: &McpSelectionBound,
+        offer: &WorkerOffer,
+        correlation: &McpCorrelation,
+        arguments: Value,
     ) -> Result<bool> {
         let core = r.core;
         if !Self::worker_turn(s, generation, r, t) {
@@ -598,26 +610,17 @@ impl Stdio {
         else {
             return Ok(false);
         };
-        let selection = &call.selection;
-        let Some(tool) = p
-            .offers()
-            .iter()
-            .enumerate()
-            .find(|(i, _)| alias(*i) == selection.alias)
-            .map(|(_, tool)| tool.clone())
-        else {
+        let resolved = p.offers().get(offer.index).filter(|tool| {
+            p.epoch == offer.epoch && p.revision == offer.revision && tool.name == offer.name
+        });
+        let Some(tool) = resolved.cloned() else {
             return Ok(false);
         };
-        let encoded = serde_json::to_string(&selection.arguments)?;
-        if encoded.len() > MAX_CALL || !schema::valid(&tool.input_schema, &selection.arguments, 32)
-        {
+        let encoded = serde_json::to_string(&arguments)?;
+        if encoded.len() > MAX_CALL || !schema::valid(&tool.input_schema, &arguments, 32) {
             return Ok(false);
         }
         let request = serde_json::to_string(r)?;
-        let correlation = McpCorrelation {
-            binding: call.binding.clone(),
-            call_id: selection.call_id.clone(),
-        };
         let rpc = p.rpc()?;
         let tx = s.mcp_db().unchecked_transaction()?;
         let count: usize = tx.query_row(
@@ -640,15 +643,11 @@ impl Stdio {
                 id,
                 core as i64,
                 request,
-                serde_json::to_string(&correlation)?
+                serde_json::to_string(correlation)?
             ],
         )?;
-        tx.execute(
-            "INSERT INTO mcp_stdio_worker_aliases VALUES (?1,?2)",
-            params![id, selection.alias],
-        )?;
         tx.commit()?;
-        let packet = json!({"jsonrpc":"2.0","id":rpc,"method":"tools/call","params":{"name":tool.name,"arguments":selection.arguments}});
+        let packet = json!({"jsonrpc":"2.0","id":rpc,"method":"tools/call","params":{"name":tool.name,"arguments":arguments}});
         let Ok(issued) = p.wire.issue_call(packet) else {
             p.dead = true;
             return Ok(true);
