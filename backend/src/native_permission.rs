@@ -24,21 +24,12 @@ pub(crate) struct Selection {
 
 impl Selection {
     pub(crate) fn scope(&self) -> Option<PermissionScope> {
-        use crate::PermissionOperation::*;
         let i = &self.input;
-        let resource = match (i.operation, i.session_id.as_ref()) {
-            (SaveNote, None) if i.path == "notes" => PermissionResource::Notes,
-            (RunReadOnly | RunWritable, None) => PermissionResource::Workspace(i.path.clone()),
-            (Poll | Input, Some(id)) => PermissionResource::Process {
-                workspace: i.path.clone(),
-                session_id: id.clone(),
-            },
+        let resource = match i.session_id.as_ref() {
+            None if !i.path.is_empty() => PermissionResource::Path(i.path.clone()),
             _ => return None,
         };
-        Some(PermissionScope {
-            resource,
-            operation: i.operation,
-        })
+        Some(PermissionScope { resource })
     }
 }
 

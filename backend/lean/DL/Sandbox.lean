@@ -27,6 +27,7 @@ structure Policy where
   grants : List Grant
   exclusions : List Object
   readOnly : Bool
+  hostReads : Bool := false
 
 structure Invocation where
   image : Object
@@ -42,8 +43,19 @@ def covers (root : Object) (path : Path) : Bool :=
 
 def overlap (a b : Object) : Bool := covers a b.path || covers b a.path
 
-def permits (grants : List Grant) (mode : Access) (path : Path) : Bool :=
-  grants.any fun g => covers g.object path && (g.mode == .write || mode == .read)
+/-- The Session terminal admits reads and execution of ordinary host files
+    under OS permissions. Separately configured device profiles stay scoped.
+    Neither read policy adds a writable path. -/
+def permits (hostReads : Bool) (grants : List Grant) (mode : Access) (path : Path) : Bool :=
+  (hostReads && mode == .read) ||
+    grants.any fun g => covers g.object path && (g.mode == .write || mode == .read)
+
+theorem hostReadsUnrestricted (grants path) : permits true grants .read path = true := by
+  simp [permits]
+
+theorem hostReadsKeepWrites (grants path) :
+    permits true grants .write path = permits false grants .write path := by
+  simp [permits]
 
 /-- Namespace loader aliases introduce no bind sources and are only made for
     targets under an existing read-only directory grant. -/
@@ -51,7 +63,7 @@ def runtimeAlias (grants : List Grant) (target : Path) : Bool :=
   grants.any fun g => (g.mode == .read && g.object.kind == .directory) && covers g.object target
 
 theorem runtimeAliasReadGranted {grants target} (h : runtimeAlias grants target = true) :
-    permits grants .read target = true := by
+    permits false grants .read target = true := by
   obtain ⟨g, member, covered⟩ := List.any_eq_true.mp h
   exact List.any_eq_true.mpr ⟨g, member, by simpa using (Bool.and_eq_true_iff.mp covered).2⟩
 
@@ -71,9 +83,9 @@ def engineFor : Host → Option Engine
   | .macos => some .seatbelt
   | .unsupported => none
 
-def validInvocation (grants : List Grant) (cmd : Invocation) : Bool :=
+def validInvocation (hostReads : Bool) (grants : List Grant) (cmd : Invocation) : Bool :=
   cmd.image.kind == .file && cmd.directory.kind == .directory &&
-  permits grants .read cmd.image.path && permits grants .read cmd.directory.path &&
+  permits hostReads grants .read cmd.image.path && permits hostReads grants .read cmd.directory.path &&
   !(cmd.args.any (fun arg => arg.toList.contains '\x00'))
 
 inductive Refusal where | unsupported | invalidInvocation | intersectingScopes | intersectsExclusion
@@ -84,6 +96,7 @@ structure Plan where
   grants : List Grant
   exclusions : List Object
   invocation : Invocation
+  hostReads : Bool
 
 inductive Rule where
   | grant (scope : Grant)
@@ -115,27 +128,26 @@ theorem ruleDenyExact (plan : Plan) (obj : Object) :
     current caller's process environment and arbitrary overrides are excluded.
     The contract does not prescribe a desktop or UI policy. Windows may use
     Win32k, with the SDK's isolated desktop and other UI defaults.
-    The Linux namespace reserves device/kernel pseudo-filesystem paths and
-     uses only ordinary local host objects as bind sources. For merged /usr
-     hosts it can synthesize the fixed loader aliases /lib, /lib32, /lib64
-     and /libx32 inside the new namespace, subject to `runtimeAlias` and
-     without replacing any granted destination. Unix PTYs allocate both
+     Host-read mode gives a read-only host filesystem view before writable
+     overlays. Only ordinary local files are in scope: kernel/device views
+     must remain isolated; IPC is not authorized by a path grant. Scoped Linux
+     launches may still synthesize loader aliases subject to `runtimeAlias`.
+     Unix PTYs allocate both
      endpoints close-on-exec; only the intended slave standard streams
      cross the exec boundary. -/
 
-/-- Positive scopes only; no host home, temporary root, inherited environment,
-    shell expansion or full-disk grant is synthesized. An exclusion that needs
-    subtracting from a grant is refused, never silently ignored. The adapter
-    must additionally reject an unrepresentable host object or invocation. -/
+/-- No inherited environment or full-disk write grant. Host-read mode does
+     not support read exclusions; refuse rather than silently ignoring them.
+     The adapter rejects unrepresentable host objects or invocations. -/
 def compile (host : Host) (p : Policy) (cmd : Invocation) : Except Refusal Plan :=
   match engineFor host with
   | none => .error .unsupported
   | some engine =>
     let grants := effective p
     if !disjoint grants then .error .intersectingScopes
-    else if !excludes p then .error .intersectsExclusion
-    else if !validInvocation grants cmd then .error .invalidInvocation
-    else .ok ⟨engine, grants, p.exclusions, cmd⟩
+    else if !excludes p || (p.hostReads && !p.exclusions.isEmpty) then .error .intersectsExclusion
+    else if !validInvocation p.hostReads grants cmd then .error .invalidInvocation
+    else .ok ⟨engine, grants, p.exclusions, cmd, p.hostReads⟩
 
 inductive Exit where | code (value : Int) | signal (value : Int)
   deriving DecidableEq
@@ -170,6 +182,9 @@ structure NativePort where
   confined : Plan → Nat → Prop
   effectOnHost : Nat → Access → Path → Prop
   nativeReadBaseline : Engine → Path → Prop
+  /-- Access that the ordinary host filesystem and OS would allow. -/
+  hostAllows : Access → Path → Prop
+  canAccess : Nat → Access → Path → Prop
 
 /-- Direct filesystem effects concern ordinary local files and directories,
     not sandbox-private objects, IPC, network, or pre-opened handles. The caller
@@ -183,9 +198,11 @@ structure PlatformAssumptions (port : NativePort) : Prop where
   inheritConfinement : ∀ plan parent proc, port.confined plan parent → port.childOf proc parent →
     port.confined plan proc
   enforceScopes : ∀ plan proc a path, port.confined plan proc → port.effectOnHost proc a path →
-    permits plan.grants a path = true ∨ (a = .read ∧ port.nativeReadBaseline plan.engine path)
+    permits plan.hostReads plan.grants a path = true ∨ (a = .read ∧ port.nativeReadBaseline plan.engine path)
   enforceExclusions : ∀ plan proc a path, port.confined plan proc →
     plan.exclusions.any (covers · path) = true → ¬ port.effectOnHost proc a path
+  hostReadsAvailable : ∀ plan proc path, port.confined plan proc → plan.hostReads = true →
+    port.hostAllows .read path → port.canAccess proc .read path
 
 def Open (port : NativePort) (host : Host) (p : Policy) (cmd : Invocation) (handle : Nat) :=
   ∃ plan, compile host p cmd = .ok plan ∧ port.admitted plan handle
@@ -209,9 +226,9 @@ structure PolicyFeatures : Prop where
     ¬ port.admitted plan handle → ¬ Open port host p cmd handle
   grantsDoNotGrow : ∀ host p cmd plan, compile host p cmd = .ok plan → plan.grants = effective p
   exclusionsPreserved : ∀ host p cmd plan, compile host p cmd = .ok plan → plan.exclusions = p.exclusions
-  readOnlyPlan : ∀ p path, p.readOnly = true → permits (effective p) .write path = false
+  readOnlyPlan : ∀ p path, p.readOnly = true → permits p.hostReads (effective p) .write path = false
   preflight : ∀ host p cmd plan, compile host p cmd = .ok plan →
-    disjoint plan.grants = true ∧ excludes p = true ∧ validInvocation plan.grants cmd = true
+    disjoint plan.grants = true ∧ excludes p = true ∧ validInvocation plan.hostReads plan.grants cmd = true
 
 structure LifecycleFeatures : Prop where
   terminalStable : ∀ code a o, advance (.terminal code) a o = .terminal code
@@ -227,21 +244,26 @@ structure IsolationFeatures (port : NativePort) : Prop where
   excluded : ∀ host p cmd handle proc a path, p.exclusions.any (covers · path) = true →
     Open port host p cmd handle → Work port handle proc → ¬ port.effectOnHost proc a path
   confinement : ∀ host p cmd handle proc a path, Open port host p cmd handle → Work port handle proc →
-    port.effectOnHost proc a path → permits (effective p) a path = true ∨
+    port.effectOnHost proc a path → permits p.hostReads (effective p) a path = true ∨
       (a = .read ∧ ∃ engine, engineFor host = some engine ∧ port.nativeReadBaseline engine path)
+  availableReads : ∀ host p cmd handle proc path, p.hostReads = true →
+    Open port host p cmd handle → Work port handle proc →
+    port.hostAllows .read path → port.canAccess proc .read path
 
 structure FeatureSpec (port : NativePort) : Prop extends PolicyFeatures, LifecycleFeatures where
   isolate : PlatformAssumptions port → IsolationFeatures port
 
 private theorem compiled {host p cmd plan} (h : compile host p cmd = .ok plan) :
     engineFor host = some plan.engine ∧ plan.grants = effective p ∧ plan.exclusions = p.exclusions ∧
-    (disjoint plan.grants = true ∧ excludes p = true ∧ validInvocation plan.grants cmd = true) := by
+    plan.hostReads = p.hostReads ∧
+    (disjoint plan.grants = true ∧ excludes p = true ∧ validInvocation plan.hostReads plan.grants cmd = true) := by
   cases selected : engineFor host with
   | none => simp [compile, selected] at h
   | some e =>
     by_cases scopes : disjoint (effective p) = true <;>
       by_cases absent : excludes p = true <;>
-      by_cases cmdOK : validInvocation (effective p) cmd = true <;>
+      by_cases nonempty : (p.hostReads && !p.exclusions.isEmpty) = true <;>
+      by_cases cmdOK : validInvocation p.hostReads (effective p) cmd = true <;>
       simp_all [compile]
     subst plan
     simp [scopes, cmdOK]
@@ -261,7 +283,7 @@ theorem policyFeatures : PolicyFeatures := by
   · intros; apply (compiled ‹_›).2.2.1
   · intro p path ro
     simp [effective, ro, permits, List.any_map, Function.comp_def]
-  · intros; apply (compiled ‹_›).2.2.2
+  · intros; apply (compiled ‹_›).2.2.2.2
 
 theorem lifecycleFeatures : LifecycleFeatures := by
   constructor
@@ -285,18 +307,20 @@ theorem isolationFeatures {port : NativePort} (platform : PlatformAssumptions po
     induction w with
     | direct began => exact platform.attachBeforeExec _ _ _ h began
     | child _ child ih => exact platform.inheritConfinement _ _ _ ih child
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · rintro host p cmd handle proc path readOnly ⟨plan, h, admitted⟩ work attempted
     have scope := platform.enforceScopes _ _ _ _ (inside admitted work) attempted
-    rw [(compiled h).2.1, policyFeatures.readOnlyPlan p path readOnly] at scope
+    rw [(compiled h).2.1, (compiled h).2.2.2.1, policyFeatures.readOnlyPlan p path readOnly] at scope
     simp at scope
   · rintro host p cmd handle proc a path excluded ⟨plan, h, admitted⟩ work
     apply platform.enforceExclusions _ _ _ _ (inside admitted work)
     simpa only [(compiled h).2.2.1] using excluded
   · rintro host p cmd handle proc a path ⟨plan, h, admitted⟩ work attempted
     rcases platform.enforceScopes _ _ _ _ (inside admitted work) attempted with ok | ⟨read, baseline⟩
-    · exact Or.inl ((compiled h).2.1 ▸ ok)
+    · exact Or.inl ((compiled h).2.2.2.1 ▸ (compiled h).2.1 ▸ ok)
     · exact Or.inr ⟨read, _, (compiled h).1, baseline⟩
+  · rintro host p cmd handle proc path readable ⟨plan, h, admitted⟩ work allowed
+    exact platform.hostReadsAvailable _ _ _ (inside admitted work) ((compiled h).2.2.2.1.trans readable) allowed
 
 theorem verified (port : NativePort) : FeatureSpec port :=
   ⟨policyFeatures, lifecycleFeatures, isolationFeatures⟩

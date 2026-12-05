@@ -52,9 +52,22 @@ def canWrite (phase : Phase) (tty outstanding : Bool) : Bool :=
   tty && !outstanding && (phase == .starting || phase == .running)
 
 /-- Captured `owner` is supplied by the local executor, never by model text.
-    `workspace` means an active, folder-bound conversation matches the
-    explicitly configured host root. Only assigned workers may use tools. -/
-def authorized (worker workspace : Bool) : Bool := worker && workspace
+    `active` means the conversation is active. There is no enable switch,
+    mode or grant: the per-Session sandbox workspace is the boundary. Only
+    assigned workers may use tools. -/
+def authorized (worker active : Bool) : Bool := worker && active
+
+/-- Each active Session has one writable workspace root: its project folder,
+    or else a directory reserved for that Session under the host's general
+    root. Moving a Session changes the root and fences earlier handles. -/
+inductive Binding where
+  | folder (path : String)
+  | general
+  deriving DecidableEq
+
+def workspace (generalRoot : String) (core : Nat) : Binding → String
+  | .folder path => path
+  | .general => generalRoot ++ "/workspace-" ++ toString core
 
 def withinLiveLineage (cancelled : List Bool) : Bool := !cancelled.any id
 
@@ -96,8 +109,23 @@ def launchArgs (command : String) : List String := ["--dl-command-bundle", comma
 
 def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child", command]
 
+/-- The device daemon's separately configured profile does not inherit the
+    interactive Session's host-read policy. -/
+def launchPolicy (device : Bool) (grants : List Sandbox.Grant) : Sandbox.Policy :=
+  { grants, exclusions := [], readOnly := device, hostReads := !device }
+
+theorem sessionReadDoesNotNeedGrant (grants path) :
+    Sandbox.permits (launchPolicy false grants).hostReads
+      (Sandbox.effective (launchPolicy false grants)) .read path = true := by
+  apply Sandbox.hostReadsUnrestricted
+
 /- Implementation boundary: only the trusted host supplies the installed
-   image, pre-audited runtime read paths and one canonical workspace root.
+   image, pre-audited runtime read paths and the general root. A launch's
+   writable grant is its Session's canonical `workspace`, plus the launching
+   Worker's own reviewed sandbox scopes (AgentPermission.launchScopes); the
+   bundle and runtime paths cannot be written; other ordinary files are
+   readable and executable subject to OS permissions. Native network
+   restrictions are unchanged.
    The staged bundle is a read-only dependency; cwd is canonical and under
    that workspace. Existing application data may not overlap the workspace
    or runtime grants. The shell imports PATH from its own installed bundle
@@ -140,7 +168,7 @@ def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child
    The broker's reserved child entry binds only the attached console and
    checks native terminal status on all three standard descriptors before
    evaluating any model-provided source.
-   No automatic approval and no replay under a new grant. -/
+   No replay of a registered call. -/
 
 structure FeatureSpec (port : Sandbox.NativePort) : Prop where
   isolatedLaunch : ∀ host p cmd handle, Sandbox.Open port host p cmd handle →

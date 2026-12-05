@@ -843,18 +843,21 @@ fn session_item(model: Model<SidebarModel>, session: Session, close: Callback) {
                     let name = menu_name.clone();
                     menu_item()
                         .menu(scope.clone())
+                        .leading_icon(outlined::EDIT_SVG)
                         .label(I18N.text("drawer-rename"))
                         .on_click(move || {
                             open_dialog(model, DialogTarget::RenameSession(id), name.clone())
                         });
                     menu_item()
                         .menu(scope.clone())
+                        .leading_icon(outlined::DRIVE_FILE_MOVE_SVG)
                         .label(I18N.text("drawer-move"))
                         .on_click(move || {
                             open_dialog(model, DialogTarget::MoveSession(id), String::new())
                         });
                     menu_item()
                         .menu(scope)
+                        .leading_icon(outlined::ARCHIVE_SVG)
                         .label(I18N.text("drawer-archive"))
                         .on_click(move || {
                             run(model, |b| b.archive_session(id));

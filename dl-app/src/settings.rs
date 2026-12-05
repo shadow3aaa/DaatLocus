@@ -4,6 +4,7 @@ use crate::{
         settings_back_button, window_drag_area,
     },
     appearance::{Appearance, ThemeMode},
+    host::with_backend,
     profile::{avatar_setting, display_name_setting, profile_messages},
     providers::{ProviderPage, provider_scope},
     res::I18N,
@@ -44,7 +45,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
-use tessera_shard::{RouterController, RouterDestination, shard, use_router};
+use tessera_shard::{RouterController, shard, use_router};
 use tessera_ui::{
     AxisConstraint, Callback, CallbackWith, Color, Dp, Modifier, Px, PxSize, RenderSlot,
     RenderSlotWith, accesskit::Role, key, remember, renderer::AppTitleBar, tessera, use_context,
@@ -52,7 +53,10 @@ use tessera_ui::{
 
 const SETTINGS_CONTENT_MAX_WIDTH: Dp = Dp(640.0);
 #[path = "default_models.rs"]
-mod default_models;
+pub(crate) mod default_models;
+#[path = "session_settings.rs"]
+mod session_settings;
+pub(crate) use session_settings::ArchivedSessionsPageDestination;
 const SETTINGS_CONTENT_PADDING: Dp = Dp(24.0);
 const SETTINGS_PANE_INSET: Dp = Dp(8.0);
 const SETTINGS_TOOLBAR_BOTTOM_INSET: Dp = Dp(12.0);
@@ -62,30 +66,96 @@ pub(crate) const SETTINGS_TOOLBAR_SCROLL_TAIL: Dp =
     Dp(64.0 + SETTINGS_TOOLBAR_BOTTOM_INSET.0 + SETTINGS_CONTENT_PADDING.0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    Preferences,
+enum Category {
+    General,
     User,
-    Providers,
-    DefaultModels,
+    Models,
+    Agent,
+    Automations,
 }
 
-impl Section {
+const CATEGORY_GROUPS: [(&str, &[Category]); 2] = [
+    ("settings-preferences", &[Category::General, Category::User]),
+    (
+        "settings-ai-automation",
+        &[Category::Models, Category::Agent, Category::Automations],
+    ),
+];
+
+impl Category {
     fn title(self) -> &'static str {
         match self {
-            Self::Preferences => "settings-preferences",
+            Self::General => "settings-general",
             Self::User => "settings-user",
-            Self::Providers => "settings-providers",
-            Self::DefaultModels => "settings-default-models",
+            Self::Models => "settings-ai-services",
+            Self::Agent => "settings-agent",
+            Self::Automations => "settings-automations",
         }
     }
 
-    fn description(self) -> &'static str {
+    fn icon(self) -> Painter {
         match self {
-            Self::Preferences => "settings-preferences-description",
-            Self::User => "settings-user-description",
-            Self::Providers => "settings-providers-description",
-            Self::DefaultModels => "settings-default-models-description",
+            Self::General => outlined::TUNE_SVG,
+            Self::User => outlined::PERSON_SVG,
+            Self::Models => outlined::SMART_TOY_SVG,
+            Self::Agent => outlined::TERMINAL_SVG,
+            Self::Automations => outlined::SCHEDULE_SVG,
         }
+        .into()
+    }
+
+    fn pages(self) -> &'static [Page] {
+        match self {
+            Self::General => &[Page::Appearance, Page::ChatDisplay],
+            Self::User => &[Page::Profile, Page::Connections],
+            Self::Models => &[Page::Defaults, Page::Providers],
+            Self::Agent => &[Page::Prompts, Page::Notes, Page::Mcp],
+            Self::Automations => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Appearance,
+    ChatDisplay,
+    Profile,
+    Connections,
+    Defaults,
+    Providers,
+    Prompts,
+    Notes,
+    Mcp,
+}
+
+impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-appearance-language",
+            Self::ChatDisplay => "settings-chat-display",
+            Self::Profile => "profile-details",
+            Self::Connections => "settings-connections",
+            Self::Defaults => "settings-default-models",
+            Self::Providers => "settings-providers",
+            Self::Prompts => "settings-system-prompts",
+            Self::Notes => "settings-notes",
+            Self::Mcp => "settings-mcp-tools",
+        }
+    }
+
+    fn icon(self) -> Painter {
+        match self {
+            Self::Appearance => outlined::PALETTE_SVG,
+            Self::ChatDisplay => outlined::FORUM_SVG,
+            Self::Profile => outlined::PERSON_SVG,
+            Self::Connections => outlined::LINK_SVG,
+            Self::Defaults => outlined::SMART_TOY_SVG,
+            Self::Providers => outlined::DNS_SVG,
+            Self::Prompts => outlined::TERMINAL_SVG,
+            Self::Notes => outlined::EDIT_NOTE_SVG,
+            Self::Mcp => outlined::EXTENSION_SVG,
+        }
+        .into()
     }
 }
 
@@ -95,45 +165,73 @@ pub(crate) fn settings_page() {
 }
 
 #[shard]
-fn preferences_settings_page() {
-    settings_shell()
-        .active(Section::Preferences)
-        .detail(preferences_content);
-}
-
-#[shard]
-fn user_settings_page() {
-    settings_shell().active(Section::User).detail(user_content);
-}
-
-#[shard]
-fn provider_settings_page() {
-    provider_scope(|page| {
-        settings_shell().active(Section::Providers).provider(page);
+fn settings_category(category: Category) {
+    settings_shell().active(category).detail(move || {
+        if category == Category::Automations {
+            session_settings::automations_content();
+        } else {
+            category_directory(category);
+        }
     });
 }
 
 #[shard]
-fn default_models_settings_page() {
-    let prompts = remember(|| false);
-    settings_shell()
-        .active(Section::DefaultModels)
-        .detail(move || default_models::default_models_content(prompts));
+fn settings_subpage(category: Category, page: Page) {
+    if page == Page::Providers {
+        provider_scope(move |provider| {
+            settings_shell()
+                .active(category)
+                .page(page)
+                .provider(provider);
+        });
+    } else {
+        settings_shell()
+            .active(category)
+            .page(page)
+            .detail(move || match page {
+                Page::Appearance => {
+                    appearance_content();
+                }
+                Page::ChatDisplay => {
+                    chat_display_content();
+                }
+                Page::Profile => {
+                    user_content();
+                }
+                Page::Connections => {
+                    session_settings::notice_settings();
+                }
+                Page::Defaults => {
+                    default_models::models_form();
+                }
+                Page::Prompts => {
+                    default_models::prompts_form();
+                }
+                Page::Notes => {
+                    session_settings::notes_content();
+                }
+                Page::Mcp => {
+                    session_settings::mcp_content();
+                }
+                Page::Providers => unreachable!(),
+            });
+    }
 }
 
-fn show_section<D: RouterDestination>(router: &mut RouterController, destination: D) {
-    if router.current_is::<SettingsPageDestination>() {
-        router.push(destination);
-    } else if !router.current_is::<D>() {
-        // Category switches on wide layouts are sibling destinations, not
-        // additional back-stack levels.
-        router.replace(destination);
+/// Leave Settings for the page that opened it.
+fn exit_settings(router: &mut RouterController) {
+    while router.len() > 1 && !router.current_is::<SettingsPageDestination>() {
+        router.pop();
+    }
+    if router.len() > 1 {
+        router.pop();
     }
 }
 
 #[tessera]
 fn settings_shell(
-    active: Option<Section>,
+    active: Option<Category>,
+    page: Option<Page>,
     detail: Option<RenderSlot>,
     provider: Option<ProviderPage>,
 ) {
@@ -151,33 +249,51 @@ fn settings_shell(
             }
         });
     });
-    let mut sections = Vec::with_capacity(4);
-    for section in [
-        Section::Preferences,
-        Section::User,
-        Section::Providers,
-        Section::DefaultModels,
-    ] {
+    let mut entries = Vec::new();
+    for &category in CATEGORY_GROUPS
+        .iter()
+        .flat_map(|(_, categories)| *categories)
+    {
         let next = Callback::new(move || {
-            router.with_mut(|router| match section {
-                Section::Preferences => show_section(router, PreferencesSettingsPageDestination {}),
-                Section::User => show_section(router, UserSettingsPageDestination {}),
-                Section::Providers => show_section(router, ProviderSettingsPageDestination {}),
-                Section::DefaultModels => {
-                    show_section(router, DefaultModelsSettingsPageDestination {})
+            router.with_mut(|router| {
+                if router.current_is::<SettingsSubpageDestination>() {
+                    router.pop();
                 }
-            });
+                if router.current_is::<SettingsCategoryDestination>() {
+                    router.pop();
+                }
+                router.push(SettingsCategoryDestination { category });
+            })
         });
-        sections.push((section, next));
+        entries.push((category, next));
     }
-    let select = CallbackWith::new(move |section| {
-        let (_, next) = sections.iter().find(|(item, _)| *item == section).unwrap();
+    let select = CallbackWith::new(move |category| {
+        if active == Some(category) {
+            return;
+        }
+        let Some((_, next)) = entries.iter().find(|(item, _)| *item == category) else {
+            return;
+        };
         let next = *next;
-        if section != Section::Providers && provider.is_some_and(|page| page.guard_navigation(next))
-        {
+        if provider.is_some_and(|page| page.guard_navigation(next)) {
             return;
         }
         next.call();
+    });
+    // Wide: the directory's back leaves Settings; a nested level in the
+    // detail pane (the provider editor) has its own back there.
+    let leave = Callback::new(move || router.with_mut(exit_settings));
+    let exit = Callback::new(move || {
+        if provider.is_some_and(|page| page.guard_navigation(leave)) {
+            return;
+        }
+        leave.call();
+    });
+    let editing = provider.is_some_and(ProviderPage::editing);
+    let close_editor = Callback::new(move || {
+        if let Some(page) = provider {
+            page.back();
+        }
     });
     if wide {
         row()
@@ -193,7 +309,7 @@ fn settings_shell(
                         row()
                             .modifier(Modifier::new().fill_max_width().padding_all(Dp(8.0)))
                             .children(move || {
-                                settings_back_button(back);
+                                settings_back_button(exit);
                                 spacer().modifier(window_drag_area(
                                     Modifier::new()
                                         .weight(1.0)
@@ -218,9 +334,18 @@ fn settings_shell(
                     .block_input(false)
                     .child(move || {
                         if let Some(page) = provider {
-                            crate::providers::provider_panel(page);
-                        } else if let Some(section) = active {
-                            settings_detail_page(section).content_optional(detail);
+                            crate::providers::provider_panel(page).back_shared(if editing {
+                                close_editor
+                            } else {
+                                back
+                            });
+                        } else if let Some(category) = active {
+                            settings_detail_page(
+                                I18N.text(page.map_or(category.title(), Page::title)),
+                                page == Some(Page::Profile),
+                            )
+                            .back_optional(page.map(|_| back))
+                            .content_optional(detail);
                         } else {
                             scaffold()
                                 .modifier(Modifier::new().fill_max_size())
@@ -237,11 +362,17 @@ fn settings_shell(
                     });
             });
     } else if let Some(page) = provider {
-        crate::providers::provider_panel(page).back_shared(back);
-    } else if let Some(section) = active {
-        settings_detail_page(section)
+        crate::providers::provider_panel(page)
             .back_shared(back)
-            .content_optional(detail);
+            .standalone(true);
+    } else if let Some(category) = active {
+        settings_detail_page(
+            I18N.text(page.map_or(category.title(), Page::title)),
+            page == Some(Page::Profile),
+        )
+        .back_shared(back)
+        .standalone(true)
+        .content_optional(detail);
     } else {
         settings_directory(select).back_shared(back);
     }
@@ -262,41 +393,58 @@ fn settings_overview() {
 
 #[tessera]
 fn settings_directory(
-    active: Option<Section>,
-    select: CallbackWith<Section>,
+    active: Option<Category>,
+    select: CallbackWith<Category>,
     modifier: Option<Modifier>,
     back: Option<Callback>,
 ) {
     settings_panel(I18N.text("workspace-settings"), move || {
-        settings_group(
-            I18N.text("settings-general"),
-            vec![
-                RenderSlotWith::new(|shape| theme_mode_setting(shape)),
-                RenderSlotWith::new(move |shape| {
+        for (title, categories) in CATEGORY_GROUPS {
+            let mut rows = Vec::new();
+            if categories.contains(&Category::General) {
+                rows.push(RenderSlotWith::new(theme_mode_setting));
+            }
+            for &category in categories {
+                rows.push(RenderSlotWith::new(move |shape| {
                     settings_entry(
-                        Section::Preferences,
-                        active == Some(Section::Preferences),
-                        select,
+                        category,
+                        I18N.text(category.title()),
+                        category.icon(),
                         shape,
-                    );
-                }),
-                RenderSlotWith::new(move |shape| {
-                    settings_entry(Section::User, active == Some(Section::User), select, shape);
-                }),
-            ],
-        );
-        let mut model_entries = Vec::with_capacity(2);
-        for section in [Section::Providers, Section::DefaultModels] {
-            model_entries.push(RenderSlotWith::new(move |shape| {
-                settings_entry(section, active == Some(section), select, shape);
-            }));
+                        Callback::new(move || select.call(category)),
+                    )
+                    .active(active == Some(category));
+                }));
+            }
+            settings_group(I18N.text(title), rows);
         }
-        settings_group(I18N.text("settings-ai-services"), model_entries);
     })
     .modifier_optional(modifier)
     .back_optional(back)
     .window_chrome(back.is_some())
     .role(Role::Navigation);
+}
+
+#[tessera]
+fn category_directory(category: Category) {
+    let router = use_router();
+    let mut rows = Vec::new();
+    for &page in category.pages() {
+        rows.push(RenderSlotWith::new(move |shape| {
+            settings_entry(
+                category,
+                I18N.text(page.title()),
+                page.icon(),
+                shape,
+                Callback::new(move || {
+                    router.with_mut(|router| {
+                        router.push(SettingsSubpageDestination { category, page })
+                    })
+                }),
+            );
+        }));
+    }
+    settings_group_rows(rows);
 }
 
 #[tessera]
@@ -398,7 +546,7 @@ fn theme_mode_setting(shape: Shape) {
 }
 
 #[tessera]
-fn settings_save_error() {
+pub(crate) fn settings_save_error() {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     spacer().modifier(Modifier::new().height(Dp(8.0)));
     text(I18N.text("settings-save-error"))
@@ -410,31 +558,129 @@ fn settings_save_error() {
         .color(theme.color_scheme.error);
 }
 
+pub(crate) fn apply_locale(locale: dl_backend::Locale) {
+    if let Ok(id) = locale.tag().parse() {
+        tessera_i18n::I18n::current().set_locale(id);
+    }
+}
+
+/// Languages with a Fluent catalog; adding one only extends this list.
+const LANGUAGES: [(dl_backend::Locale, &str); 2] = [
+    (dl_backend::Locale::ZhCn, "简体中文"),
+    (dl_backend::Locale::EnUs, "English"),
+];
+
 #[tessera]
-fn preferences_content() {
+fn language_setting(shape: Shape) {
+    use tessera_components::md3::{
+        button::button,
+        menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
+    };
+    use tessera_ui::modifier::FocusModifierExt as _;
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let scheme = theme.color_scheme;
+    let failed = remember(|| false);
+    let current = remember(|| with_backend(|b| Ok(b.config().locale)).unwrap_or_default());
+    let menu = remember(MenuController::new);
+    let anchor = remember(tessera_ui::LayoutCoordinates::default);
+    let name = LANGUAGES
+        .iter()
+        .find(|(locale, _)| *locale == current.get())
+        .map_or("", |(_, name)| name);
+    surface()
+        .modifier(Modifier::new().fill_max_width())
+        .shape(shape)
+        .style(scheme.surface_container_lowest.into())
+        .block_input(false)
+        .child(move || {
+            column()
+                .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                .children(move || {
+                    row()
+                        .modifier(Modifier::new().fill_max_width())
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            text(I18N.text("workspace-language"))
+                                .modifier(Modifier::new().weight(1.0))
+                                .style(theme.typography.body_large)
+                                .color(scheme.on_surface);
+                            menu_anchor()
+                                .controller(menu)
+                                .window_anchor(anchor)
+                                .placement(MenuPlacement::BelowEnd)
+                                .anchor_content(move || {
+                                    button()
+                                        .variant(ButtonVariant::Outlined)
+                                        .modifier(Modifier::new().on_layout_coordinates(
+                                            move |c| {
+                                                anchor.set_if_changed(c);
+                                            },
+                                        ))
+                                        .accessibility_label(I18N.format(
+                                            "settings-language-current",
+                                            [("name", name.into())],
+                                        ))
+                                        .trailing_icon(|| {
+                                            icon().painter(
+                                                tessera_components::md3::material_icons::filled::EXPAND_MORE_SVG,
+                                            )
+                                        })
+                                        .on_click(move || menu.with_mut(MenuController::toggle))
+                                        .child(move || text(name));
+                                })
+                                .menu_content(move |scope| {
+                                    for (locale, label) in LANGUAGES {
+                                        menu_item()
+                                            .menu(scope.clone())
+                                            .label(label)
+                                            .on_click(move || {
+                                                let saved = with_backend(|b| {
+                                                    let mut config = b.config().clone();
+                                                    config.locale = locale;
+                                                    b.save_config(config)
+                                                });
+                                                failed.set(saved.is_err());
+                                                if saved.is_ok() {
+                                                    current.set(locale);
+                                                    apply_locale(locale);
+                                                }
+                                            });
+                                    }
+                                });
+                        });
+                    if failed.get() {
+                        settings_save_error();
+                    }
+                });
+        });
+}
+
+#[tessera]
+fn appearance_content() {
     let appearance = use_context::<Appearance>().unwrap().get();
-    settings_group(
-        I18N.text("settings-appearance"),
-        vec![RenderSlotWith::new(move |shape| {
+    settings_group_rows(vec![
+        RenderSlotWith::new(move |shape| {
             setting_card(shape, move || seed_picker(appearance)).title(I18N.text("settings-seed"));
-        })],
-    );
-    settings_group(
-        I18N.text("settings-chat"),
-        vec![
-            RenderSlotWith::new(move |shape| {
-                setting_card(shape, move || font_size_setting(appearance))
-                    .title(I18N.text("settings-chat-font-size"));
-            }),
-            RenderSlotWith::new(move |shape| {
-                chat_switch(shape, appearance, ChatToggle::UserAvatar)
-            }),
-            RenderSlotWith::new(move |shape| {
-                chat_switch(shape, appearance, ChatToggle::AgentAvatar)
-            }),
-            RenderSlotWith::new(move |shape| chat_switch(shape, appearance, ChatToggle::CodeWrap)),
-        ],
-    );
+        }),
+        RenderSlotWith::new(|shape| language_setting(shape)),
+    ]);
+    if appearance.save_failed.get() {
+        settings_save_error();
+    }
+}
+
+#[tessera]
+fn chat_display_content() {
+    let appearance = use_context::<Appearance>().unwrap().get();
+    settings_group_rows(vec![
+        RenderSlotWith::new(move |shape| {
+            setting_card(shape, move || font_size_setting(appearance))
+                .title(I18N.text("settings-chat-font-size"));
+        }),
+        RenderSlotWith::new(move |shape| chat_switch(shape, appearance, ChatToggle::UserAvatar)),
+        RenderSlotWith::new(move |shape| chat_switch(shape, appearance, ChatToggle::AgentAvatar)),
+        RenderSlotWith::new(move |shape| chat_switch(shape, appearance, ChatToggle::CodeWrap)),
+    ]);
     if appearance.save_failed.get() {
         settings_save_error();
     }
@@ -442,21 +688,18 @@ fn preferences_content() {
 
 #[tessera]
 fn user_content() {
-    settings_group(
-        I18N.text("profile-details"),
-        vec![
-            RenderSlotWith::new(|shape| {
-                setting_card(shape, avatar_setting);
-            }),
-            RenderSlotWith::new(|shape| {
-                setting_card(shape, display_name_setting);
-            }),
-        ],
-    );
+    settings_group_rows(vec![
+        RenderSlotWith::new(|shape| {
+            setting_card(shape, avatar_setting);
+        }),
+        RenderSlotWith::new(|shape| {
+            setting_card(shape, display_name_setting);
+        }),
+    ]);
 }
 
 #[tessera]
-fn setting_card(shape: Shape, content: RenderSlot, title: Option<String>) {
+pub(crate) fn setting_card(shape: Shape, content: RenderSlot, title: Option<String>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     surface()
         .modifier(Modifier::new().fill_max_width())
@@ -623,7 +866,7 @@ fn chat_switch(shape: Shape, appearance: Appearance, choice: ChatToggle) {
 }
 
 #[tessera]
-fn settings_group(title: String, rows: Vec<RenderSlotWith<Shape>>) {
+pub(crate) fn settings_group(title: String, rows: Vec<RenderSlotWith<Shape>>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     spacer().modifier(Modifier::new().height(Dp(24.0)));
     text(title)
@@ -678,62 +921,55 @@ fn group_row_shape(outer: Shape, inner: Shape, first: bool, last: bool) -> Shape
 }
 
 #[tessera]
-fn settings_entry(section: Section, active: bool, select: CallbackWith<Section>, shape: Shape) {
-    let theme = use_context::<MaterialTheme>().unwrap().get();
-    let scheme = theme.color_scheme;
-    let (asset, container, ink) = match section {
-        Section::Preferences => (
-            outlined::TUNE_SVG,
-            scheme.primary_container,
-            scheme.on_primary_container,
-        ),
-        Section::User => (
-            outlined::PERSON_SVG,
-            scheme.primary_container,
-            scheme.on_primary_container,
-        ),
-        Section::Providers => (
-            outlined::SMART_TOY_SVG,
-            scheme.tertiary_container,
-            scheme.on_tertiary_container,
-        ),
-        Section::DefaultModels => (
-            outlined::PSYCHOLOGY_SVG,
-            scheme.tertiary_container,
-            scheme.on_tertiary_container,
-        ),
+fn settings_entry(
+    category: Category,
+    title: String,
+    asset: Painter,
+    shape: Shape,
+    on_click: Callback,
+    active: Option<bool>,
+) {
+    let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
+    let (container, ink) = match category {
+        Category::General | Category::User => {
+            (scheme.primary_container, scheme.on_primary_container)
+        }
+        Category::Models | Category::Agent | Category::Automations => {
+            (scheme.tertiary_container, scheme.on_tertiary_container)
+        }
     };
-    list_item()
+    let entry = list_item()
         .modifier(Modifier::new().fill_max_width())
-        .min_height(Dp(80.0))
+        .min_height(Dp(64.0))
         .vertical_alignment(ListItemVerticalAlignment::Center)
         .shape(shape)
-        .selected(active)
         .colors(ListItemColors {
             container_color: scheme.surface_container_lowest,
             selected_container_color: scheme.secondary_container,
             selected_trailing_color: scheme.on_secondary_container,
             ..ListItemDefaults::colors(&scheme)
         })
-        .headline(I18N.text(section.title()))
-        .supporting_text(I18N.text(section.description()))
+        .headline(title)
         .leading(move || {
-            settings_icon(asset, container, ink);
+            settings_icon(asset.clone(), container, ink);
         })
         .trailing(move || {
             icon()
-                .painter(if active {
+                .painter(if active == Some(true) {
                     filled::CHECK_SVG
                 } else {
                     filled::CHEVRON_RIGHT_SVG
                 })
                 .size(Dp(20.0));
         })
-        .on_click(move || select.call(section));
+        .on_click_shared(on_click);
+    if let Some(active) = active {
+        entry.selected(active);
+    }
 }
 
 #[tessera]
-fn settings_icon(
+pub(crate) fn settings_icon(
     #[prop(into)] asset: Painter,
     container: tessera_ui::Color,
     ink: tessera_ui::Color,
@@ -750,28 +986,42 @@ fn settings_icon(
 }
 
 #[tessera]
-fn settings_detail_page(section: Section, content: Option<RenderSlot>, back: Option<Callback>) {
-    if section == Section::User {
+fn settings_detail_page(
+    title: String,
+    profile: bool,
+    content: Option<RenderSlot>,
+    back: Option<Callback>,
+    standalone: Option<bool>,
+) {
+    if profile {
         profile_messages(move || {
-            settings_detail_panel(section)
+            settings_detail_panel(title.clone())
                 .content_optional(content)
-                .back_optional(back);
+                .back_optional(back)
+                .standalone_optional(standalone);
         });
     } else {
-        settings_detail_panel(section)
+        settings_detail_panel(title)
             .content_optional(content)
-            .back_optional(back);
+            .back_optional(back)
+            .standalone_optional(standalone);
     }
 }
 
 #[tessera]
-fn settings_detail_panel(section: Section, content: Option<RenderSlot>, back: Option<Callback>) {
-    settings_panel(I18N.text(section.title()), move || {
+fn settings_detail_panel(
+    title: String,
+    content: Option<RenderSlot>,
+    back: Option<Callback>,
+    standalone: Option<bool>,
+) {
+    settings_panel(title, move || {
         if let Some(content) = content {
             content.render();
         }
     })
     .back_optional(back)
+    .standalone_optional(standalone)
     .window_chrome(true);
 }
 
@@ -782,6 +1032,7 @@ pub(crate) fn settings_panel(
     modifier: Option<Modifier>,
     role: Option<Role>,
     back: Option<Callback>,
+    standalone: Option<bool>,
     window_chrome: Option<bool>,
     bounded: Option<bool>,
     title_icon: Option<RenderSlotWith<Dp>>,
@@ -808,7 +1059,8 @@ pub(crate) fn settings_panel(
         (false, _) => SETTINGS_CONTENT_PADDING,
     };
     let can_scroll = !bounded && viewport_size.height > Px::ZERO && body.get() > expanded_viewport;
-    let color = if role == Some(Role::Navigation) || back.is_some() {
+    // An embedded detail pane keeps its surface even with a Back button.
+    let color = if role == Some(Role::Navigation) || standalone.unwrap_or(false) {
         theme.color_scheme.surface_container
     } else {
         theme.color_scheme.surface

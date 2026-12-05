@@ -491,7 +491,7 @@ end DL.AgentWatchdog
 namespace DL.SuperAgent
 
 theorem verified : Contract :=
-  ⟨AgentRouting.verified, AgentTeam.verified AgentRouting.verified, AgentTeamDevice.verified, AgentNativeNote.verified, AgentNativePermission.verified,
+  ⟨AgentRouting.verified, StreamPreview.verified, AgentTrace.verified, AgentNativeTimer.verified, AgentTeam.verified AgentRouting.verified, AgentTeamDevice.verified, AgentNativeNote.verified, AgentNativePermission.verified,
     AgentNativeRead.verified, AgentNativeTerminal.verified, AgentNativeDelegate.verified, AgentNativeParallel.verified, AgentRouterNative.verified, AgentDispatchRoute.verified, AgentRouterRead.verified,
     AgentTimer.verified, AgentGroupChat.verified, AgentInboundMail.verified, AgentCalendar.verified,
     AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
@@ -500,7 +500,7 @@ theorem verified : Contract :=
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
     AgentTool.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
      AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,
-    AgentDeployment.verified AgentTool.verified, AgentDeployment.WorkspaceHandoff.verified,
+     AgentGithubWrite.verified, AgentDeployment.verified AgentTool.verified, AgentDeployment.WorkspaceHandoff.verified,
     AgentDeployment.RemoteAuthority.verified, AgentDeviceDaemon.verified, AgentDeviceDaemon.Scheduling.verified,
       AgentWatchdog.verified, AgentWatchdog.Production.verified, AgentWatchdog.Recovery.verified,
      AgentDeployment.PortableExecution.verified AgentTool.verified, Terminal.verified⟩

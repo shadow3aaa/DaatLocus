@@ -17,6 +17,7 @@ structure Schedule where
   interval : Option Nat
   text : String
   paused : Bool := false
+  manuallyPaused : Bool := false
 
 def valid (first : Nat) (interval : Option Nat) (text : String) : Bool :=
   first > 0 && first ≤ Thread.maxId && interval.all (fun ms => minIntervalMs ≤ ms && ms ≤ Thread.maxId) &&
@@ -30,7 +31,7 @@ def trigger (s : Schedule) (atMs : Nat) : Trigger :=
 def policy (p : Policy) : Policy := { p with rule := fun e => some ((p.rule e).getD true) }
 
 def due (s : Schedule) (active : Bool) (now : Nat) : Option Nat :=
-  if active && !s.paused then s.next.filter (· ≤ now) else none
+  if active && !s.paused && !s.manuallyPaused then s.next.filter (· ≤ now) else none
 
 def following (s : Schedule) (atMs : Nat) : Option Nat := do
   let ms ← s.interval
@@ -38,6 +39,19 @@ def following (s : Schedule) (atMs : Nat) : Option Nat := do
 
 def cancel (s : Schedule) : Schedule := { s with next := none }
 def setPaused (s : Schedule) (paused : Bool) : Schedule := { s with paused }
+def setManualPause (s : Schedule) (paused : Bool) : Schedule := { s with manuallyPaused := paused }
+
+def edit (s : Schedule) (core : Actor) (first : Nat) (interval : Option Nat) (text : String)
+    (active : Bool) : Option Schedule :=
+  if s.next.isSome && active && valid first interval text then
+    some {s with core, next := some first, interval, text}
+  else none
+
+theorem editPreservesPause {s core first interval text active edited}
+    (h : edit s core first interval text active = some edited) :
+    edited.id = s.id ∧ edited.manuallyPaused = s.manuallyPaused := by
+  unfold edit at h
+  split at h <;> simp_all <;> grind
 
 /-- One sampled head per schedule and at most 32 heads per writer pulse.
     The writer selects unpaused heads in (due time, stable schedule ID) order;
@@ -66,6 +80,8 @@ structure Contract : Prop where
   notBeforeDue : ∀ s a now atMs, due s a now = some atMs → s.next = some atMs ∧ atMs ≤ now
   inactiveQuiet : ∀ s now, due s false now = none
   pausedQuiet : ∀ s a now, due (setPaused s true) a now = none
+  manuallyPausedQuiet : ∀ s a now, due (setManualPause s true) a now = none
+  restoreKeepsManualPause : ∀ s, (setPaused s false).manuallyPaused = s.manuallyPaused
   cancelledQuiet : ∀ s a now, due (cancel s) a now = none
   cursorStrict : ∀ s atMs next, following s atMs = some next → atMs < next
   cursorNoReplay : ∀ (s : Schedule) atMs now, now ≤ atMs →
@@ -92,6 +108,8 @@ theorem verified : Contract := by
     omega
   · intros; rfl
   · intros; simp [due,setPaused]
+  · intros; simp [due,setManualPause]
+  · intros; rfl
   · intros; simp [due,cancel]
   · intro s atMs next h
     cases interval : s.interval with

@@ -55,6 +55,7 @@ const AVATAR_OPTION_SIDE: Dp = Dp(AVATAR_PREVIEW_SIDE.0 / 2.0);
 
 #[tessera]
 pub fn drawer_footer(on_settings: Callback) {
+    let router = tessera_shard::use_router();
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
     column()
@@ -98,6 +99,14 @@ pub fn drawer_footer(on_settings: Callback) {
                         .menu(scope.clone())
                         .label(I18N.text("workspace-settings"))
                         .on_click_shared(on_settings);
+                    menu_item()
+                        .menu(scope.clone())
+                        .label(I18N.text("archive-title"))
+                        .on_click(move || {
+                            router.with_mut(|router| {
+                                router.push(crate::settings::ArchivedSessionsPageDestination {})
+                            })
+                        });
                     menu_item()
                         .menu(scope)
                         .label(I18N.text("profile-quit"))

@@ -5,28 +5,19 @@ namespace DL.AgentPermission
 
 open AgentTool
 
-inductive Operation where
-  | runReadOnly | runWritable | poll | input | saveNote
-  deriving DecidableEq
-
+/-- Permission review concerns only sandbox writes. Reads are unrestricted
+    (DL.Sandbox.permits), and by default a launch may write its Session
+    workspace (DL.Terminal.workspace); a grant adds one exact host path that
+    the requesting Worker's later launches may also write. -/
 inductive Resource where
-  | workspace (canonical : String)
-  | process (canonical session : String)
-  | notes
+  | path (canonical : String)
   deriving DecidableEq
 
 structure Scope where
   resource : Resource
-  operation : Operation
   deriving DecidableEq
 
-/-- Exact matching. A workspace denotes the entire host sandbox workspace,
-    not the starting directory or a scope inferred from shell source. Process
-    IDs are generation-scoped; polling and injecting input are distinct. -/
-def toolId (op : Operation) : ToolId := match op with
-  | .runReadOnly | .runWritable => terminalOffer .exec
-  | .poll | .input => terminalOffer .writeStdin
-  | .saveNote => ⟨.core, "save_note", 1⟩
+def toolId : ToolId := terminalOffer .exec
 
 structure Grant where
   owner : Owner
@@ -34,13 +25,10 @@ structure Grant where
   scope : Scope
   deriving DecidableEq
 
-def grant (owner : Owner) (scope : Scope) : Grant := ⟨owner, toolId scope.operation, scope⟩
+def grant (owner : Owner) (scope : Scope) : Grant := ⟨owner, toolId, scope⟩
 
-def scopeFits (s : Scope) : Bool := match s.resource, s.operation with
-  | .workspace path, .runReadOnly | .workspace path, .runWritable => Thread.fits 16384 path
-  | .process path id, .poll | .process path id, .input => Thread.fits 16384 path && Thread.fits 41 id
-  | .notes, .saveNote => true
-  | _, _ => false
+def scopeFits (s : Scope) : Bool := match s.resource with
+  | .path p => !p.isEmpty && Thread.fits 16384 p
 
 structure Application where
   id : Nat
@@ -62,7 +50,7 @@ structure State where
 /-- Trusted predicates are evaluated on the current host and Actor directory.
     The reviewer never supplies replacement scope, tool, owner or reason. -/
 def admissible (live : Owner → Bool) (ceiling : Grant → Bool) (g : Grant) : Bool :=
-  live g.owner && scopeFits g.scope && g.tool == toolId g.scope.operation && ceiling g
+  live g.owner && scopeFits g.scope && g.tool == toolId && ceiling g
 
 def request (live : Owner → Bool) (ceiling : Grant → Bool) (s : State)
     (owner : Owner) (scope : Scope) (reason : String) : Option (State × Application) :=
@@ -106,6 +94,19 @@ def authorize (live : Owner → Bool) (ceiling : Grant → Bool) (s : State) (ne
     (actorAuthorized : Bool) : Bool := actorAuthorized && permitted live ceiling s needed
 
 def reopen (s : State) : State := {s with adapterState := 0}
+
+/-- Extra sandbox scopes for one Worker's next terminal launch: exactly its
+    own grants that still pass the current live and host checks. -/
+def launchScopes (live : Owner → Bool) (ceiling : Grant → Bool) (s : State) (owner : Owner) : List Scope :=
+  (s.granted.filter fun g => g.owner == owner && admissible live ceiling g).map Grant.scope
+
+theorem launchScopesOwned {live ceiling s owner scope}
+    (h : scope ∈ launchScopes live ceiling s owner) :
+    ∃ g ∈ s.granted, g.owner = owner ∧ admissible live ceiling g = true ∧ g.scope = scope := by
+  obtain ⟨g, mem, rfl⟩ := List.mem_map.mp h
+  obtain ⟨present, ok⟩ := List.mem_filter.mp mem
+  simp only [Bool.and_eq_true, beq_iff_eq] at ok
+  exact ⟨g, present, ok.1, ok.2, rfl⟩
 
 structure Contract : Prop where
   requestExact : ∀ live ceiling s owner scope reason out a,

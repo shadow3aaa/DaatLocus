@@ -139,7 +139,7 @@ impl ToolPost {
     /// The peer can still observe a race once the two exchanges are in flight.
     pub fn cancel(&self) -> bool {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
                 POST_QUEUED => Some(POST_CANCELLED),
                 POST_STARTED => Some(POST_CANCELLING),
                 _ => None,
@@ -184,7 +184,7 @@ impl Http {
         let state = Arc::clone(&self.state);
         state
             .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_SENDS).then_some(n + 1)
             })
             .map_err(|_| anyhow::anyhow!("MCP HTTP transport is busy"))?;

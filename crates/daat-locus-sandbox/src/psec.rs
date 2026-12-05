@@ -12,7 +12,7 @@ use std::{
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::{
     Globalization::{CSTR_EQUAL, CompareStringOrdinal},
-    Storage::FileSystem::GetDriveTypeW,
+    Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
 };
 use wxc_common::{
     logger::{Logger, Mode},
@@ -152,12 +152,34 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
         ..Default::default()
     };
     policy.ui.disable = false;
+    if plan.host_reads {
+        // PSEC keeps its write allowlist. Add only read rules for fixed
+        // volumes, so executable and DLL lookup is not tied to runtime grants.
+        let drives = unsafe { GetLogicalDrives() };
+        if drives == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for index in 0..26 {
+            if drives & (1 << index) != 0 {
+                let letter = b'A' + index;
+                let root = [u16::from(letter), b':' as u16, b'\\' as u16, 0];
+                if unsafe { GetDriveTypeW(root.as_ptr()) } == 3 {
+                    policy
+                        .readonly_paths
+                        .push(format!("{}:\\", char::from(letter)));
+                }
+            }
+        }
+    }
     for rule in plan.rules() {
         match rule {
             Rule::Grant(s) if s.mode == Access::Write => {
                 policy.readwrite_paths.push(s.object.text().into())
             }
-            Rule::Grant(s) => policy.readonly_paths.push(s.object.text().into()),
+            Rule::Grant(s) if !plan.host_reads => {
+                policy.readonly_paths.push(s.object.text().into())
+            }
+            Rule::Grant(_) => {}
             Rule::Deny(o) => policy.denied_paths.push(o.text().into()),
         }
     }

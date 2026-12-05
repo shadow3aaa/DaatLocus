@@ -24,6 +24,17 @@ CREATE TABLE IF NOT EXISTS worker_permission_grants(
     resource TEXT NOT NULL, operation TEXT NOT NULL,
     PRIMARY KEY(core,worker,tool,revision,resource,operation)) WITHOUT ROWID;";
 
+/// Keep existing write decisions and policies. A legacy read policy must
+/// never opt its session into automatic approval of writes.
+pub(crate) const RETIRE_LEGACY_REVIEWS: &str = "
+DELETE FROM worker_permission_grants WHERE operation <> 'write';
+DELETE FROM worker_permission_auto_policy WHERE operation <> 'write';
+DELETE FROM worker_permission_auto_attempts WHERE application IN
+    (SELECT id FROM worker_permission_reviews WHERE operation <> 'write');
+DELETE FROM native_permission_calls WHERE application IN
+    (SELECT id FROM worker_permission_reviews WHERE operation <> 'write');
+DELETE FROM worker_permission_reviews WHERE operation <> 'write';";
+
 pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Result<()> {
     let key = params![core as i64, worker as i64];
     db.execute(
@@ -46,77 +57,26 @@ pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Resu
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionOperation {
-    RunReadOnly,
-    RunWritable,
-    Poll,
-    Input,
-    SaveNote,
-}
-
-impl PermissionOperation {
-    fn key(self) -> &'static str {
-        match self {
-            Self::RunReadOnly => "run_read_only",
-            Self::RunWritable => "run_writable",
-            Self::Poll => "poll",
-            Self::Input => "input",
-            Self::SaveNote => "save_note",
-        }
-    }
-
-    fn tool(self) -> (&'static str, u64) {
-        match self {
-            Self::RunReadOnly | Self::RunWritable => {
-                ("exec_command", crate::terminal::terminal_tool_revision())
-            }
-            Self::Poll | Self::Input => ("write_stdin", crate::terminal::terminal_tool_revision()),
-            Self::SaveNote => ("save_note", 1),
-        }
-    }
+fn tool_id() -> (&'static str, u64) {
+    ("exec_command", crate::terminal::terminal_tool_revision())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PermissionResource {
-    Workspace(String),
-    Process {
-        workspace: String,
-        session_id: String,
-    },
-    Notes,
+    Path(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PermissionScope {
+    /// One host path that this Worker may write in later terminal launches.
     pub resource: PermissionResource,
-    pub operation: PermissionOperation,
 }
 
 impl PermissionScope {
     pub(crate) fn valid(&self) -> bool {
-        use PermissionOperation::*;
-        use PermissionResource::*;
-        match (&self.resource, self.operation) {
-            (Workspace(path), RunReadOnly | RunWritable) => (1..=16_384).contains(&path.len()),
-            (
-                Process {
-                    workspace,
-                    session_id,
-                },
-                Poll | Input,
-            ) => (1..=16_384).contains(&workspace.len()) && (1..=41).contains(&session_id.len()),
-            (Notes, SaveNote) => true,
-            _ => false,
-        }
-    }
-
-    pub(crate) fn note() -> Self {
-        Self {
-            resource: PermissionResource::Notes,
-            operation: PermissionOperation::SaveNote,
-        }
+        let PermissionResource::Path(path) = &self.resource;
+        (1..=16_384).contains(&path.len())
     }
 }
 
@@ -134,7 +94,7 @@ pub struct PermissionApplication {
 
 impl PermissionApplication {
     pub(crate) fn current_tool(&self) -> bool {
-        let (tool, revision) = self.scope.operation.tool();
+        let (tool, revision) = tool_id();
         self.tool == tool && self.revision == revision && self.scope.valid()
     }
 }
@@ -157,29 +117,31 @@ pub(crate) struct AutoTicket {
     nonce: i64,
 }
 
-pub(crate) fn allows(
+/// AgentPermission.launchScopes before the host ceiling: this Worker's own
+/// grants for the current terminal tool revision, in a stable order.
+pub(crate) fn launch_scopes(
     db: &Connection,
     core: Actor,
     worker: Actor,
-    scope: &PermissionScope,
-) -> Result<bool> {
-    let (tool, revision) = scope.operation.tool();
-    Ok(db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM worker_permission_grants
-        WHERE core=?1 AND worker=?2 AND tool=?3 AND revision=?4 AND resource=?5 AND operation=?6)",
-        )?
-        .query_row(
-            params![
-                core as i64,
-                worker as i64,
-                tool,
-                revision,
-                serde_json::to_string(&scope.resource)?,
-                scope.operation.key()
-            ],
-            |r| r.get(0),
-        )?)
+) -> Result<Vec<PermissionScope>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT resource FROM worker_permission_grants
+        WHERE core=?1 AND worker=?2 AND tool='exec_command' AND revision=?3 AND operation='write' ORDER BY resource",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            core as i64,
+            worker as i64,
+            crate::terminal::terminal_tool_revision()
+        ],
+        |r| r.get::<_, String>(0),
+    )?;
+    rows.map(|row| {
+        Ok(PermissionScope {
+            resource: serde_json::from_str(&row?)?,
+        })
+    })
+    .collect()
 }
 
 pub(crate) fn submit(
@@ -193,13 +155,13 @@ pub(crate) fn submit(
         scope.valid() && (1..=4096).contains(&reason.len()),
         "Invalid permission request"
     );
-    let (tool, revision) = scope.operation.tool();
-    db.execute("INSERT INTO worker_permission_reviews(core,worker,tool,revision,resource,operation,reason) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![core as i64,worker as i64,tool,revision,serde_json::to_string(&scope.resource)?,scope.operation.key(),reason])?;
+    let (tool, revision) = tool_id();
+    db.execute("INSERT INTO worker_permission_reviews(core,worker,tool,revision,resource,operation,reason) VALUES (?1,?2,?3,?4,?5,'write',?6)",
+        params![core as i64,worker as i64,tool,revision,serde_json::to_string(&scope.resource)?,reason])?;
     Ok(db.last_insert_rowid() as u64)
 }
 
-type Fields = (u64, i64, String, u64, String, String, String, Option<bool>);
+type Fields = (u64, i64, String, u64, String, String, Option<bool>);
 
 fn fields(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
     Ok((
@@ -210,22 +172,13 @@ fn fields(row: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
-        row.get(7)?,
     ))
 }
 
 fn decode(
     core: Actor,
-    (id, worker, tool, revision, resource, operation, reason, approved): Fields,
+    (id, worker, tool, revision, resource, reason, approved): Fields,
 ) -> Result<PermissionApplication> {
-    let operation = match operation.as_str() {
-        "run_read_only" => PermissionOperation::RunReadOnly,
-        "run_writable" => PermissionOperation::RunWritable,
-        "poll" => PermissionOperation::Poll,
-        "input" => PermissionOperation::Input,
-        "save_note" => PermissionOperation::SaveNote,
-        _ => anyhow::bail!("Invalid stored permission operation"),
-    };
     Ok(PermissionApplication {
         id,
         session: core,
@@ -234,7 +187,6 @@ fn decode(
         revision,
         scope: PermissionScope {
             resource: serde_json::from_str(&resource)?,
-            operation,
         },
         reason,
         approved,
@@ -248,8 +200,8 @@ pub(crate) fn page(
     limit: u32,
 ) -> Result<Vec<PermissionApplication>> {
     let mut stmt = db.prepare_cached(
-        "SELECT id,worker,tool,revision,resource,operation,reason,approved
-        FROM worker_permission_reviews WHERE core=?1 AND id>?2 ORDER BY id LIMIT ?3",
+        "SELECT id,worker,tool,revision,resource,reason,approved
+        FROM worker_permission_reviews WHERE core=?1 AND id>?2 AND operation='write' ORDER BY id LIMIT ?3",
     )?;
     stmt.query_map(
         params![
@@ -285,8 +237,8 @@ fn pending(db: &Connection, core: Actor, id: u64) -> Result<Option<PermissionApp
         return Ok(None);
     };
     db.query_row(
-        "SELECT id,worker,tool,revision,resource,operation,reason,approved
-        FROM worker_permission_reviews WHERE core=?1 AND id=?2 AND approved IS NULL",
+        "SELECT id,worker,tool,revision,resource,reason,approved
+        FROM worker_permission_reviews WHERE core=?1 AND id=?2 AND operation='write' AND approved IS NULL",
         params![core as i64, id],
         fields,
     )
@@ -298,8 +250,8 @@ fn pending(db: &Connection, core: Actor, id: u64) -> Result<Option<PermissionApp
 fn write_review(tx: &Connection, a: &PermissionApplication, approved: bool) -> Result<()> {
     let core = a.session as i64;
     if approved {
-        tx.execute("INSERT INTO worker_permission_grants VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
-            params![core,a.worker as i64,a.tool,a.revision,serde_json::to_string(&a.scope.resource)?,a.scope.operation.key()])?;
+        tx.execute("INSERT INTO worker_permission_grants VALUES (?1,?2,?3,?4,?5,'write') ON CONFLICT DO NOTHING",
+            params![core,a.worker as i64,a.tool,a.revision,serde_json::to_string(&a.scope.resource)?])?;
     }
     ensure!(tx.execute(
         "UPDATE worker_permission_reviews SET approved=?3 WHERE core=?1 AND id=?2 AND approved IS NULL",
@@ -312,39 +264,34 @@ fn write_review(tx: &Connection, a: &PermissionApplication, approved: bool) -> R
     Ok(())
 }
 
-pub(crate) fn set_auto_rule(
-    db: &mut Connection,
-    core: Actor,
-    op: PermissionOperation,
-    enabled: bool,
-) -> Result<()> {
+pub(crate) fn auto_review_enabled(db: &Connection, core: Actor) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM worker_permission_auto_policy WHERE core=?1 AND operation='write')",
+        [core as i64],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn set_auto_rule(db: &mut Connection, core: Actor, enabled: bool) -> Result<()> {
     let tx = db.transaction()?;
-    let key = params![core as i64, op.key()];
+    let key = [core as i64];
     let changed = if enabled {
         tx.execute(
-            "INSERT INTO worker_permission_auto_policy VALUES (?1,?2) ON CONFLICT DO NOTHING",
+            "INSERT INTO worker_permission_auto_policy VALUES (?1,'write') ON CONFLICT DO NOTHING",
             key,
         )?
     } else {
         tx.execute(
-            "DELETE FROM worker_permission_auto_policy WHERE core=?1 AND operation=?2",
+            "DELETE FROM worker_permission_auto_policy WHERE core=?1 AND operation='write'",
             key,
         )?
     };
     if changed != 0 {
         tx.execute("DELETE FROM worker_permission_auto_attempts WHERE core=?1 AND deferred=0 AND application IN
-            (SELECT id FROM worker_permission_reviews WHERE core=?1 AND operation=?2 AND approved IS NULL)", key)?;
+            (SELECT id FROM worker_permission_reviews WHERE core=?1 AND operation='write' AND approved IS NULL)", key)?;
     }
     tx.commit()?;
     Ok(())
-}
-
-fn enabled(db: &Connection, a: &PermissionApplication) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM worker_permission_auto_policy WHERE core=?1 AND operation=?2)",
-        params![a.session as i64, a.scope.operation.key()],
-        |r| r.get(0),
-    )?)
 }
 
 pub(crate) fn next_auto(
@@ -354,7 +301,7 @@ pub(crate) fn next_auto(
     let mut stmt = db.prepare_cached("SELECT p.core,(SELECT a.id FROM worker_permission_reviews a
         WHERE a.core=p.core AND a.operation=p.operation AND a.approved IS NULL
         AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_attempts c WHERE c.core=a.core AND c.application=a.id)
-        ORDER BY a.id LIMIT 1) AS application FROM worker_permission_auto_policy p ORDER BY application")?;
+        ORDER BY a.id LIMIT 1) AS application FROM worker_permission_auto_policy p WHERE p.operation='write' ORDER BY application")?;
     for row in stmt.query_map([], |r| {
         Ok((r.get::<_, i64>(0)? as Actor, r.get::<_, Option<u64>>(1)?))
     })? {
@@ -379,7 +326,7 @@ pub(crate) fn claim_auto(
     let Some(original) = pending(&tx, core, id)? else {
         return Ok(None);
     };
-    if !enabled(&tx, &original)? {
+    if !auto_review_enabled(&tx, core)? {
         return Ok(None);
     }
     let inserted = tx.execute(
@@ -424,12 +371,15 @@ pub(crate) fn settle_auto(
     if a != t.original {
         return Ok(());
     }
-    let hint =
-        if enabled(&tx, &a)? && a.current_tool() && eligible(&a) && Instant::now() < t.deadline {
-            hint
-        } else {
-            Advice::Defer
-        };
+    let hint = if auto_review_enabled(&tx, a.session)?
+        && a.current_tool()
+        && eligible(&a)
+        && Instant::now() < t.deadline
+    {
+        hint
+    } else {
+        Advice::Defer
+    };
     match hint {
         Advice::Approve | Advice::Deny => write_review(&tx, &a, matches!(hint, Advice::Approve))?,
         Advice::Defer => {

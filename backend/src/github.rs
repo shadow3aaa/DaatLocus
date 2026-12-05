@@ -17,8 +17,10 @@ use std::{
 };
 use ureq::http::HeaderValue;
 
+pub(crate) mod automation;
 pub(crate) mod comment;
 pub(crate) mod read;
+pub(crate) mod write;
 pub(crate) const WEBHOOK_PATH: &str = "/v1/github/{core}/{connection}";
 pub(crate) const WEBHOOK_LIMIT: usize = MAX_PAYLOAD;
 
@@ -143,15 +145,104 @@ pub(super) struct Route {
     job: Option<(u64, Option<u64>, Receiver)>,
     status: GithubPollStatus,
     identity: Arc<()>,
+    write_epoch: String,
 }
 
 #[derive(Default)]
 pub(crate) struct Github {
     pub(super) routes: BTreeMap<(Actor, u64), Route>,
     comments: comment::Runner,
+    writes: write::Runner,
+    account: Option<Account>,
+    automations: automation::Runner,
+}
+
+struct Account {
+    token: HeaderValue,
+    epoch: String,
+}
+
+const PUBLIC_API: &str = "https://api.github.com/";
+
+pub(crate) fn valid_slug(slug: &str) -> bool {
+    slug.split_once('/').is_some_and(|(owner, repo)| {
+        [owner, repo].into_iter().all(|s| {
+            (1..=100).contains(&s.len())
+                && !matches!(s, "." | "..")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    })
+}
+
+fn epoch() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not create GitHub binding identity"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
+fn auth_header(token: &str) -> Result<HeaderValue> {
+    ensure!(
+        !token.is_empty() && token.len() <= 4096 && token.bytes().all(|b| b.is_ascii_graphic()),
+        "Invalid GitHub token"
+    );
+    let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+
+fn resolve_slug(auth: &HeaderValue, slug: &str) -> Result<u64> {
+    ensure!(valid_slug(slug), "Invalid GitHub repository name");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    let response = agent
+        .get(&format!("{PUBLIC_API}repos/{slug}"))
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", "Daat-Locus-GitHub")
+        .header("authorization", auth)
+        .call()?;
+    ensure!(response.status() == 200, "GitHub repository is unavailable");
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .with_config()
+        .limit(MAX_PAYLOAD as u64)
+        .reader()
+        .read_to_end(&mut bytes)?;
+    let row = decode(&bytes)?;
+    ensure!(
+        row["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(slug)),
+        "GitHub returned another repository"
+    );
+    positive(&row["id"])
 }
 
 impl Github {
+    pub(crate) fn set_account(&mut self, token: Option<&str>) -> Result<()> {
+        let token = token.map(auth_header).transpose()?;
+        if self.account.as_ref().map(|a| &a.token) != token.as_ref() {
+            self.account = token
+                .map(|token| -> Result<Account> {
+                    Ok(Account {
+                        token,
+                        epoch: epoch()?,
+                    })
+                })
+                .transpose()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_bound_repository(&self, core: Actor) -> bool {
+        self.account.is_some() || self.routes.keys().any(|(session, _)| *session == core)
+    }
     pub(crate) fn configure(
         &mut self,
         s: &mut Store,
@@ -206,6 +297,10 @@ impl Github {
                 Ok(hmac::Key::new(hmac::HMAC_SHA256, &secret))
             })
             .transpose()?;
+        let mut epoch = [0; 16];
+        getrandom::fill(&mut epoch)
+            .map_err(|_| anyhow::anyhow!("Could not create GitHub binding identity"))?;
+        let write_epoch = format!("{:032x}", u128::from_be_bytes(epoch));
         install_binding(s.github_db(), &binding)?;
         self.routes.insert(
             key,
@@ -216,6 +311,7 @@ impl Github {
                 job: None,
                 status: GithubPollStatus::Idle,
                 identity: Arc::new(()),
+                write_epoch,
             },
         );
         Ok(())
@@ -295,10 +391,15 @@ impl Github {
 
     pub(crate) fn needs_pump(&self) -> bool {
         self.comments.needs_pump()
+            || self.writes.busy()
             || self
                 .routes
                 .values()
                 .any(|route| matches!(route.status, GithubPollStatus::Running))
+    }
+
+    pub(crate) fn automations_due(&self, s: &Store) -> bool {
+        self.automations.due(s, self.account.is_some())
     }
 
     pub(crate) fn pump_polls(&mut self, s: &mut Store) -> Result<bool> {
@@ -337,7 +438,9 @@ impl Github {
 
     pub(crate) fn pump(&mut self, s: &mut Store) -> Result<bool> {
         let changed = self.pump_polls(s)?;
-        Ok(self.comments.pump(s, &self.routes)? || changed)
+        let comments = self.comments.pump(s, &self.routes)?;
+        let automations = self.automations.pump(s, self.account.as_ref())?;
+        Ok(self.writes.pump(s)? || comments || changed || automations)
     }
 }
 

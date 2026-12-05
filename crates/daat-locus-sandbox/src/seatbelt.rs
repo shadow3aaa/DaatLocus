@@ -18,6 +18,9 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     let mut profile = String::from(
         "(version 1)\n(deny default)\n(allow process-fork process-exec sysctl-read)\n",
     );
+    if plan.host_reads {
+        profile.push_str("(allow file-read* file-map-executable)\n");
+    }
     for (index, rule) in plan.rules().enumerate() {
         let name = format!("P{index}");
         let object: &Object = match rule {

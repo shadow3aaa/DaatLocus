@@ -31,10 +31,9 @@ impl Fixture {
         store.activate().unwrap();
         store
             .configure_terminal(TerminalOptions {
-                bash_image: bash_image.into(),
-                workspace: work.clone(),
+                bash_image: std::fs::read(bash_image).unwrap().leak(),
                 runtime_reads: runtime_reads(),
-                writable: false,
+                general_root: root.path().join("general"),
             })
             .unwrap();
         let g = store.generation;
@@ -89,27 +88,6 @@ impl Fixture {
             revision: terminal_tool_revision(),
             arguments,
         };
-        let scope = self
-            .store
-            .terminal
-            .as_ref()
-            .unwrap()
-            .required(&invocation)
-            .unwrap();
-        let id = self
-            .store
-            .submit_permission(
-                self.store.generation,
-                &self.request,
-                self.turn,
-                &scope,
-                "Exercise native sandbox behavior under an explicit grant",
-            )
-            .unwrap();
-        self.store
-            .review_permission(CORE, id, true, |_| true)
-            .unwrap()
-            .unwrap();
         let call = Call {
             request: self.request.clone(),
             serial: self.serial,
@@ -134,13 +112,18 @@ impl Fixture {
                 call_id: format!("call_{}", call.serial),
             },
         };
+        let access = self
+            .store
+            .terminal
+            .as_ref()
+            .unwrap()
+            .access(&self.store.kernel, CORE, &[])
+            .unwrap();
         let issued = self
             .store
             .issue_terminal(g, self.turn, call, &selection)
             .unwrap();
-        let (call, wait) = self
-            .terminal
-            .invoke_issued(self.store.terminal.as_ref().unwrap(), issued);
+        let (call, wait) = self.terminal.invoke_issued(&access, issued);
         let wait = wait.unwrap_or_else(|error| panic!("{name}: {error:#}"));
         let outcome = observe(|| self.terminal.poll(&wait).unwrap());
         self.store
@@ -214,7 +197,8 @@ fn confined_pty_relays_native_input_and_bundle_output() {
     // sandbox and embedded-shell boundary. Their separate API docs do not
     // establish this composition (notably the confined ConPTY broker).
     // Refuted by buffering the prompt until input, losing the input or
-    // embedded applet output, reading the neighbor, or writing the local file.
+    // embedded applet output, failing to read an ordinary file outside the
+    // workspace, permitting a write there, or failing to write inside it.
     let mut fixture = Fixture::new();
     let command = r#"
         printf 'ready-for-native-input\n'
@@ -222,8 +206,9 @@ fn confined_pty_relays_native_input_and_bundle_output() {
         test "$word" = relay-fixture || exit 41
         command tty -s || exit 42
         command cat input.txt | command rg -F inside-fixture || exit 43
-        command cat ../../outside.txt && exit 44
-        (printf changed > input.txt) && exit 45
+        command cat ../../outside.txt || exit 44
+        (printf changed > ../../outside.txt) && exit 45
+        printf written > created.txt || exit 46
         printf 'native-input:%s\n' "$word"
     "#;
     let launch = fixture.call(
@@ -242,11 +227,15 @@ fn confined_pty_relays_native_input_and_bundle_output() {
     assert!(
         out.output.contains("inside-fixture")
             && out.output.contains("native-input:relay-fixture")
-            && !out.output.contains("outside-fixture"),
+            && out.output.contains("outside-fixture"),
         "{out:?}"
     );
     assert_eq!(
-        fs::read_to_string(fixture.work.join("nested cwd/input.txt")).unwrap(),
-        "inside-fixture\n"
+        fs::read_to_string(fixture.work.parent().unwrap().join("outside.txt")).unwrap(),
+        "outside-fixture\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.work.join("nested cwd/created.txt")).unwrap(),
+        "written"
     );
 }

@@ -1,11 +1,10 @@
 import DL.AgentIdleDispatch
-import DL.AgentPermission
+import DL.AgentConnectors
 
 namespace DL.AgentNativeNote
 
 def alias : String := "dl_save_note"
 def maxTextBytes : Nat := 8192
-def scope : AgentPermission.Scope := ⟨.notes,.saveNote⟩
 def saved : Outcome := .success ⟨"Note saved",[],[]⟩
 
 structure Ticket where
@@ -27,14 +26,10 @@ def decode (name : String) (args : AgentTool.Value) (id : String) : Option Strin
     if name == alias && Thread.fits maxTextBytes text && validId id then some text else none
   | _ => none
 
-def needed (t : Ticket) : AgentPermission.Grant :=
-  AgentPermission.grant ⟨t.request.core,t.turn.actor⟩ scope
-
-def eligible (t : Ticket) (generation : Nat) (owned background used : Bool)
-    (live : AgentTool.Owner → Bool) (ceiling : AgentPermission.Grant → Bool)
-    (policy : AgentPermission.State) : Bool :=
-  generation == t.generation && owned && !background && !used && AgentMcp.WorkerNative.child t.request &&
-    AgentPermission.permitted live ceiling policy (needed t)
+/-- No Worker grant: permission review concerns only the terminal sandbox.
+    The host's notes switch is the Runtime authorization of the call. -/
+def eligible (t : Ticket) (generation : Nat) (owned background used : Bool) : Bool :=
+  generation == t.generation && owned && !background && !used && AgentMcp.WorkerNative.child t.request
 
 def invocation (t : Ticket) (text : String) : Call := ⟨t.request,0,0,text⟩
 
@@ -65,11 +60,10 @@ structure Contract : Prop where
   closedInput : ∀ name args id text, decode name args id = some text →
     name = alias ∧ Thread.fits maxTextBytes text = true ∧ validId id = true ∧
     ∃ body, args = .object [("text", .text body)] ∧ body = text
-  noSecondWrite : ∀ t g owned bg live ceiling policy, eligible t g owned bg true live ceiling policy = false
-  exactPermission : ∀ t g owned bg used live ceiling policy,
-    eligible t g owned bg used live ceiling policy = true →
+  noSecondWrite : ∀ t g owned bg, eligible t g owned bg true = false
+  exactTicket : ∀ t g owned bg used, eligible t g owned bg used = true →
     g = t.generation ∧ owned = true ∧ bg = false ∧ used = false ∧
-    AgentMcp.WorkerNative.child t.request = true ∧ needed t ∈ policy.granted
+    AgentMcp.WorkerNative.child t.request = true
   atomic : ∀ dev h t text binding allow ok after result,
     Commit dev h t text binding allow ok after (some result) →
     allow = true ∧ ok = true ∧ result.call = invocation t text ∧ result.correlation = binding ∧
@@ -88,9 +82,9 @@ theorem verified : Contract := by
       exact ⟨h.1.1.1, h.1.1.2 ▸ h.2 ▸ rfl, h.1.2, body, rfl, h.2⟩
     · contradiction
   · intros; simp [eligible]
-  · intro t g owned bg used live ceiling policy h
-    simp [eligible, AgentPermission.permitted, Bool.and_eq_true, beq_iff_eq, and_assoc] at h
-    exact ⟨h.1,h.2.1,h.2.2.1,h.2.2.2.1,h.2.2.2.2.1,h.2.2.2.2.2.2⟩
+  · intro t g owned bg used h
+    simp [eligible, Bool.and_eq_true, beq_iff_eq, and_assoc] at h
+    exact ⟨h.1,h.2.1,h.2.2.1,h.2.2.2.1,h.2.2.2.2⟩
   · intro dev h t text binding allow ok after result hCommit
     cases hCommit with
     | save a c steps => exact ⟨a,c,rfl,rfl,rfl,steps⟩

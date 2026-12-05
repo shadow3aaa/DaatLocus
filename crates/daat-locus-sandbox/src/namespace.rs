@@ -41,8 +41,8 @@ fn helper() -> io::Result<PathBuf> {
 
 pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box<dyn Process>> {
     let mut command = Command::new(helper()?);
-    // No host /, home, temp, procfs or device mounts. The new PID namespace
-    // has a reaper, with no authority to create nested user namespaces.
+    // The new PID namespace has a reaper, with no authority to create nested
+    // user namespaces. Do not expose host kernel or device filesystems.
     command.args([
         "--unshare-user",
         "--unshare-pid",
@@ -58,7 +58,25 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     if transport != crate::Transport::Pty {
         command.arg("--new-session");
     }
+    if plan.host_reads {
+        // Bubblewrap marks the host tree and its submounts read-only. Only
+        // the approved writable subtrees are subsequently rebound writable.
+        command.args([
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/proc",
+            "--tmpfs",
+            "/sys",
+        ]);
+    }
     for scope in &plan.grants {
+        if plan.host_reads && scope.mode == Access::Read {
+            continue;
+        }
         let path: &Path = &scope.object.path;
         command
             .arg(if scope.mode == Access::Write {
@@ -71,7 +89,11 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     }
     // A dynamic ELF image can name /lib64 even when the host stores that
     // directory under /usr. Recreate only aliases to already mounted reads.
-    for alias in ["/lib", "/lib32", "/lib64", "/libx32"].map(Path::new) {
+    for alias in ["/lib", "/lib32", "/lib64", "/libx32"]
+        .map(Path::new)
+        .into_iter()
+        .filter(|_| !plan.host_reads)
+    {
         if !fs::symlink_metadata(alias).is_ok_and(|meta| meta.is_symlink())
             || plan
                 .grants

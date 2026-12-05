@@ -25,12 +25,17 @@ impl CommandPath {
     /// Stage the trusted `dl-bash` image once, then publish real hard-linked
     /// entries named for each applet. Never links to a caller's PATH binary.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    pub fn publish(image: &Path) -> io::Result<Self> {
+    pub fn publish(image: &[u8]) -> io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("dl-command-path-")
             .tempdir()?;
         let primary = directory.path().join(filename("dl-bash"));
-        fs::copy(image, &primary)?;
+        fs::write(&primary, image)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&primary, fs::Permissions::from_mode(0o555))?;
+        }
         for name in host::names().filter(|name| *name != "dl-bash") {
             fs::hard_link(&primary, directory.path().join(filename(name)))?;
         }
@@ -38,7 +43,7 @@ impl CommandPath {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    pub fn publish(_: &Path) -> io::Result<Self> {
+    pub fn publish(_: &[u8]) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Portable shell is not supported on this target",

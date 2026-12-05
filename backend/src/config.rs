@@ -331,18 +331,16 @@ pub struct AppConfig {
     pub main_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_model: Option<String>,
-    #[serde(deserialize_with = "deserialize_reasoning_budget")]
-    pub fast_reasoning: ReasoningBudget,
+    pub fast_reasoning: Option<ReasoningBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_reasoning: Option<ReasoningBudget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_reasoning: Option<ReasoningBudget>,
     pub auto_title: bool,
     #[serde(skip_serializing_if = "crate::PromptSettings::is_default")]
     pub prompts: crate::PromptSettings,
-}
-
-fn deserialize_reasoning_budget<'de, D>(deserializer: D) -> Result<ReasoningBudget, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<ReasoningBudget>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl Default for AppConfig {
@@ -357,7 +355,10 @@ impl Default for AppConfig {
             models: BTreeMap::from([("default".into(), model)]),
             main_model: "default".into(),
             fast_model: None,
-            fast_reasoning: ReasoningBudget::default(),
+            fast_reasoning: None,
+            worker_model: None,
+            worker_reasoning: None,
+            chat_reasoning: None,
             auto_title: true,
             prompts: Default::default(),
         }
@@ -629,6 +630,27 @@ impl AppConfig {
         {
             self.fast_model = None;
         }
+        if self
+            .worker_model
+            .as_ref()
+            .is_some_and(|key| self.configured_model(key).is_none())
+        {
+            self.worker_model = None;
+        }
+    }
+    pub(crate) fn execution_model(&self, delegated: bool) -> Option<(&Provider, &Model)> {
+        self.configured_model(if delegated {
+            self.worker_model.as_deref().unwrap_or(&self.main_model)
+        } else {
+            &self.main_model
+        })
+    }
+
+    pub fn reasoning_options(&self, key: &str) -> Vec<ReasoningBudget> {
+        let Some((provider, model)) = self.configured_model(key) else {
+            return Vec::new();
+        };
+        crate::reasoning::choices(provider, model)
     }
     pub(crate) fn fast(&self) -> Option<(&Provider, &Model)> {
         self.configured_model(self.fast_model.as_deref().unwrap_or(&self.main_model))
@@ -637,6 +659,12 @@ impl AppConfig {
         self.fast().is_some_and(|(provider, model)| {
             crate::reasoning::Profile::for_model(provider, model).is_configurable()
         })
+    }
+    pub fn chat_supports_reasoning(&self) -> bool {
+        self.configured_model(&self.main_model)
+            .is_some_and(|(provider, model)| {
+                crate::reasoning::Profile::for_model(provider, model).is_configurable()
+            })
     }
     pub fn configure(
         &mut self,

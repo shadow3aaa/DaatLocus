@@ -153,6 +153,40 @@ pub(crate) struct Profile {
     tokens: Option<(TokenField, TokenRange)>,
 }
 
+/// Present only the distinct request settings this model can actually send.
+pub(crate) fn choices(provider: &Provider, model: &Model) -> Vec<Budget> {
+    let profile = Profile::for_model(provider, model);
+    let output = model.max_completion_tokens;
+    let mut seen = Vec::new();
+    let mut choices = Vec::new();
+    let canonical = |budget| match budget {
+        Budget::Off => &"none",
+        Budget::Low => &"low",
+        Budget::Mid => &"medium",
+        Budget::High => &"high",
+        Budget::Xhigh => &"xhigh",
+        Budget::Max => &"max",
+    };
+    let mut levels = Budget::ALL;
+    // Give native names first choice when several abstract budgets translate
+    // to the same effort. Then retain distinct toggle/token settings.
+    levels.sort_by_key(|&budget| {
+        profile
+            .effort(budget)
+            .is_none_or(|(_, effort)| effort != *canonical(budget))
+    });
+    for budget in levels {
+        let mut body = serde_json::json!({});
+        profile.apply(&mut body, budget, output);
+        if body != serde_json::json!({}) && !seen.contains(&body) {
+            seen.push(body);
+            choices.push(budget);
+        }
+    }
+    choices.sort_by_key(|budget| Budget::ALL.iter().position(|b| b == budget));
+    choices
+}
+
 impl Profile {
     pub(crate) fn for_model(provider: &Provider, model: &Model) -> Self {
         use ProviderWire::*;

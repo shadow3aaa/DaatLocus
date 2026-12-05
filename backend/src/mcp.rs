@@ -1,4 +1,5 @@
-//! DL.AgentMcp: one Session-scoped approval and receipt ledger for both transports.
+//! DL.AgentMcp: one Session-scoped call and receipt ledger for both transports.
+//! Workers call catalog tools directly; there is no review (WorkerNative.commitCall).
 mod http;
 mod schema;
 mod wire;
@@ -24,6 +25,8 @@ const VERSION: &str = "2025-06-18";
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_CALL: usize = 16 * 1024;
 pub(crate) const MAX_WORKER: usize = 8;
+/// DL.AgentMcp.WorkerNative.maxOffers
+const MAX_OFFERS: usize = 32;
 const MAX_RECEIPT: usize = 8192;
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_stdio_epoch(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
@@ -33,10 +36,12 @@ CREATE TABLE IF NOT EXISTS mcp_stdio_calls(
  reason TEXT NOT NULL, status INTEGER NOT NULL, generation INTEGER, rpc INTEGER, receipt TEXT);
 CREATE INDEX IF NOT EXISTS mcp_stdio_outstanding ON mcp_stdio_calls(core,epoch) WHERE status=3;
 CREATE INDEX IF NOT EXISTS mcp_stdio_owner ON mcp_stdio_calls(core,worker,status);
-CREATE TABLE IF NOT EXISTS mcp_stdio_worker_grants(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS mcp_stdio_worker_bindings(
  id INTEGER PRIMARY KEY, core INTEGER NOT NULL, request TEXT NOT NULL, correlation TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS mcp_stdio_worker_request ON mcp_stdio_worker_bindings(core,request,id);";
+CREATE INDEX IF NOT EXISTS mcp_stdio_worker_request ON mcp_stdio_worker_bindings(core,request,id);
+CREATE TABLE IF NOT EXISTS mcp_stdio_worker_aliases(id INTEGER PRIMARY KEY, alias TEXT NOT NULL);
+DROP TABLE IF EXISTS mcp_stdio_worker_grants;
+DELETE FROM mcp_stdio_calls WHERE status IN (0,1,2);";
 
 #[derive(Debug)]
 pub struct McpStdioOptions {
@@ -69,9 +74,6 @@ pub struct McpCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpCallStatus {
-    Pending,
-    Approved,
-    Denied,
     Issued,
     Unknown,
     Settled,
@@ -86,7 +88,7 @@ pub enum McpReceipt {
 }
 
 #[derive(Debug)]
-pub struct McpApplication {
+pub struct McpCall {
     pub id: u64,
     pub session: Actor,
     pub worker: Actor,
@@ -94,25 +96,26 @@ pub struct McpApplication {
     pub revision: u64,
     pub name: String,
     pub arguments: Value,
-    pub reason: String,
     pub status: McpCallStatus,
     pub receipt: Option<McpReceipt>,
 }
 
+/// One catalog tool offered under its positional alias
+/// (DL.AgentMcp.WorkerNative.offers, alias).
 pub(crate) struct WorkerOffer {
-    pub id: u64,
+    pub index: usize,
     pub name: String,
-    pub arguments: Value,
+    pub description: String,
     pub schema: Value,
 }
 
-fn alias(id: u64) -> String {
-    format!("dl_mcp_{id}")
+fn alias(index: usize) -> String {
+    format!("dl_mcp_{index}")
 }
 
 impl WorkerOffer {
     pub fn alias(&self) -> String {
-        alias(self.id)
+        alias(self.index)
     }
 }
 
@@ -134,8 +137,9 @@ pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Res
     let db = s.mcp_db();
     let key = serde_json::to_string(request)?;
     let mut query = db.prepare_cached(
-        "SELECT c.id,c.status,c.arguments,c.receipt,b.correlation
+        "SELECT c.id,c.status,c.arguments,c.receipt,b.correlation,a.alias
         FROM mcp_stdio_worker_bindings b JOIN mcp_stdio_calls c ON c.id=b.id AND c.core=b.core
+        LEFT JOIN mcp_stdio_worker_aliases a ON a.id=c.id
         WHERE b.core=?1 AND b.request=?2 AND c.worker=?3 ORDER BY b.id LIMIT ?4",
     )?;
     let mut records = query.query(params![request.core as i64, key, worker as i64, MAX_WORKER])?;
@@ -156,9 +160,14 @@ pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Res
                         true,
                     )
                 };
+                // Rows issued before positional aliases replay their row alias.
+                let alias = match row.get::<_, Option<String>>(5)? {
+                    Some(alias) => alias,
+                    None => format!("dl_mcp_{}", row.get::<_, u64>(0)?),
+                };
                 history.push(WorkerReceipt {
                     correlation: serde_json::from_str(&row.get::<_, String>(4)?)?,
-                    alias: alias(row.get(0)?),
+                    alias,
                     arguments: serde_json::from_str(&row.get::<_, String>(2)?)?,
                     result,
                     error,
@@ -239,18 +248,17 @@ impl Peer {
         self.list(None)
     }
 
-    fn tool(&self, a: &McpApplication) -> Option<&McpTool> {
-        if self.dead
-            || self.wire.closed()
-            || self.phase != Phase::Ready
-            || self.epoch != a.epoch
-            || self.revision != a.revision
-        {
-            return None;
+    fn ready(&self) -> bool {
+        !self.dead && !self.wire.closed() && self.phase == Phase::Ready
+    }
+
+    /// DL.AgentMcp.WorkerNative.offers
+    fn offers(&self) -> &[McpTool] {
+        if self.ready() {
+            &self.tools[..self.tools.len().min(MAX_OFFERS)]
+        } else {
+            &[]
         }
-        self.tools
-            .iter()
-            .find(|t| t.name == a.name && schema::valid(&t.input_schema, &a.arguments, 32))
     }
 
     fn frame(&mut self, epoch: u64, v: Value) -> Result<()> {
@@ -529,89 +537,6 @@ impl Stdio {
         })
     }
 
-    pub(crate) fn apply(
-        &self,
-        s: &Store,
-        core: Actor,
-        worker: Actor,
-        epoch: u64,
-        revision: u64,
-        name: String,
-        arguments: Value,
-        reason: &str,
-    ) -> Result<u64> {
-        let peer = self.peers.get(&core).context("MCP peer is unavailable")?;
-        let a = McpApplication {
-            id: 0,
-            session: core,
-            worker,
-            epoch,
-            revision,
-            name,
-            arguments,
-            reason: reason.into(),
-            status: McpCallStatus::Pending,
-            receipt: None,
-        };
-        let encoded = serde_json::to_string(&a.arguments)?;
-        ensure!(
-            Self::live(s, core, worker)
-                && peer.generation == s.generation
-                && (1..=4096).contains(&reason.len())
-                && encoded.len() <= MAX_CALL
-                && peer.tool(&a).is_some(),
-            "MCP application exceeds the current Worker or catalog scope"
-        );
-        let db = s.mcp_db();
-        db.execute("INSERT INTO mcp_stdio_calls(core,worker,epoch,revision,name,arguments,reason,status) VALUES (?1,?2,?3,?4,?5,?6,?7,0)",
-            params![core as i64,worker as i64,epoch,revision,a.name,encoded,reason])?;
-        Ok(db.last_insert_rowid() as u64)
-    }
-
-    pub(crate) fn review(
-        &self,
-        s: &Store,
-        core: Actor,
-        id: u64,
-        approve: bool,
-        expose_to_worker: bool,
-    ) -> Result<Option<bool>> {
-        if !s.foreground || !s.active_session(core) {
-            return Ok(None);
-        }
-        let Some(a) = application(s, core, id)?.filter(|a| a.status == McpCallStatus::Pending)
-        else {
-            return Ok(None);
-        };
-        let approved = approve
-            && Self::live(s, core, a.worker)
-            && self
-                .peers
-                .get(&core)
-                .is_some_and(|p| p.generation == s.generation && p.tool(&a).is_some());
-        let tx = s.mcp_db().unchecked_transaction()?;
-        let n = tx.execute(
-            "UPDATE mcp_stdio_calls SET status=?3 WHERE core=?1 AND id=?2 AND status=0",
-            params![core as i64, id, if approved { 1 } else { 2 }],
-        )?;
-        if n == 1 && approved && expose_to_worker {
-            tx.execute("INSERT INTO mcp_stdio_worker_grants(id) VALUES (?1)", [id])?;
-        }
-        tx.commit()?;
-        Ok((n == 1).then_some(approved))
-    }
-
-    pub(crate) fn issue(&mut self, s: &Store, core: Actor, id: u64) -> Result<()> {
-        let a = application(s, core, id)?
-            .filter(|a| a.status == McpCallStatus::Approved)
-            .context("MCP call has no pending approval")?;
-        ensure!(
-            self.send_approved(s, a, None)?,
-            "MCP connection or approved invocation is unavailable"
-        );
-        Ok(())
-    }
-
     fn worker_turn(s: &Store, generation: u64, request: &Request, turn: Turn) -> bool {
         s.generation == generation
             && !request.children.is_empty()
@@ -628,46 +553,32 @@ impl Stdio {
         generation: u64,
         r: &Request,
         t: Turn,
-    ) -> Result<Vec<WorkerOffer>> {
-        let Some(p) = self.peers.get(&r.core).filter(|p| {
-            p.generation == generation && p.phase == Phase::Ready && !p.dead && !p.wire.closed()
-        }) else {
-            return Ok(Vec::new());
+    ) -> Vec<WorkerOffer> {
+        let Some(p) = self
+            .peers
+            .get(&r.core)
+            .filter(|p| p.generation == generation)
+        else {
+            return Vec::new();
         };
         if !Self::worker_turn(s, generation, r, t) {
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let mut query = s.mcp_db().prepare_cached("SELECT c.id FROM mcp_stdio_calls c
-            JOIN mcp_stdio_worker_grants g ON g.id=c.id
-            WHERE c.core=?1 AND c.worker=?2 AND c.status=1 AND c.epoch=?3 AND c.revision=?4 ORDER BY c.id LIMIT ?5")?;
-        let keys = query.query_map(
-            params![
-                r.core as i64,
-                t.actor as i64,
-                p.epoch,
-                p.revision,
-                MAX_WORKER
-            ],
-            |row| row.get::<_, u64>(0),
-        )?;
         let mut offers = Vec::new();
-        for id in keys {
-            let Some(a) = application(s, r.core, id?)? else {
-                continue;
-            };
-            let Some(tool) = p.tool(&a) else {
-                continue;
-            };
+        for (index, tool) in p.offers().iter().enumerate() {
             offers.push(WorkerOffer {
-                id: a.id,
-                name: a.name,
-                arguments: a.arguments,
+                index,
+                name: tool.name.clone(),
+                description: tool.description.clone(),
                 schema: tool.input_schema.clone(),
             });
         }
-        Ok(offers)
+        offers
     }
 
+    /// DL.AgentMcp.WorkerNative.commitCall: admit the selected alias and
+    /// arguments against the current catalog, then commit the issued row and
+    /// its Worker association together before crossing the port.
     pub(crate) fn worker_issue(
         &mut self,
         s: &Store,
@@ -676,80 +587,68 @@ impl Stdio {
         t: Turn,
         call: &McpSelectionBound,
     ) -> Result<bool> {
+        let core = r.core;
         if !Self::worker_turn(s, generation, r, t) {
             return Ok(false);
         }
-        let Some(row) = application(s, r.core, call.selection.approval)? else {
+        let Some(p) = self
+            .peers
+            .get_mut(&core)
+            .filter(|p| p.generation == generation && p.pending.len() < 16)
+        else {
             return Ok(false);
         };
-        if row.worker != t.actor
-            || row.status != McpCallStatus::Approved
-            || row.arguments != call.selection.arguments
+        let selection = &call.selection;
+        let Some(tool) = p
+            .offers()
+            .iter()
+            .enumerate()
+            .find(|(i, _)| alias(*i) == selection.alias)
+            .map(|(_, tool)| tool.clone())
+        else {
+            return Ok(false);
+        };
+        let encoded = serde_json::to_string(&selection.arguments)?;
+        if encoded.len() > MAX_CALL || !schema::valid(&tool.input_schema, &selection.arguments, 32)
         {
             return Ok(false);
         }
+        let request = serde_json::to_string(r)?;
         let correlation = McpCorrelation {
             binding: call.binding.clone(),
-            call_id: call.selection.call_id.clone(),
+            call_id: selection.call_id.clone(),
         };
-        self.send_approved(s, row, Some((r, correlation)))
-    }
-
-    fn send_approved(
-        &mut self,
-        s: &Store,
-        a: McpApplication,
-        worker: Option<(&Request, McpCorrelation)>,
-    ) -> Result<bool> {
-        let (core, id) = (a.session, a.id);
-        let Some(p) = self.peers.get_mut(&core) else {
-            return Ok(false);
-        };
-        if !Self::live(s, core, a.worker) || p.generation != s.generation || p.pending.len() >= 16 {
-            return Ok(false);
-        }
-        let Some(tool) = p.tool(&a) else {
-            return Ok(false);
-        };
-        let output = tool.output_schema.clone();
         let rpc = p.rpc()?;
-        let packet = json!({"jsonrpc":"2.0","id":rpc,"method":"tools/call","params":{"name":a.name,"arguments":a.arguments}});
         let tx = s.mcp_db().unchecked_transaction()?;
-        let request = worker.as_ref().map(|(request, _)| (*request).clone());
-        if let Some((request, correlation)) = worker {
-            let consent: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM mcp_stdio_worker_grants WHERE id=?1)",
-                [id],
-                |r| r.get(0),
-            )?;
-            if !consent {
-                return Ok(false);
-            }
-            let encoded = serde_json::to_string(request)?;
-            let count: usize = tx.query_row(
-                "SELECT count(*) FROM mcp_stdio_worker_bindings WHERE core=?1 AND request=?2",
-                params![core as i64, encoded],
-                |r| r.get(0),
-            )?;
-            if count >= MAX_WORKER {
-                return Ok(false);
-            }
-            tx.execute(
-                "INSERT INTO mcp_stdio_worker_bindings VALUES (?1,?2,?3,?4)",
-                params![
-                    id,
-                    core as i64,
-                    encoded,
-                    serde_json::to_string(&correlation)?
-                ],
-            )?;
+        let count: usize = tx.query_row(
+            "SELECT count(*) FROM mcp_stdio_worker_bindings WHERE core=?1 AND request=?2",
+            params![core as i64, request],
+            |row| row.get(0),
+        )?;
+        if count >= MAX_WORKER {
+            return Ok(false);
         }
-        // The one-shot send path sees only committed state, including the
-        // durable Worker association when there is one.
-        ensure!(tx.execute("UPDATE mcp_stdio_calls SET status=3,generation=?3,rpc=?4 WHERE core=?1 AND id=?2 AND status=1",
-            params![core as i64,id,s.generation,rpc])? == 1, "MCP call is no longer approved");
-        tx.execute("DELETE FROM mcp_stdio_worker_grants WHERE id=?1", [id])?;
+        tx.execute(
+            "INSERT INTO mcp_stdio_calls(core,worker,epoch,revision,name,arguments,reason,status,generation,rpc)
+            VALUES (?1,?2,?3,?4,?5,?6,'',3,?7,?8)",
+            params![core as i64, t.actor as i64, p.epoch, p.revision, tool.name, encoded, s.generation, rpc],
+        )?;
+        let id = tx.last_insert_rowid() as u64;
+        tx.execute(
+            "INSERT INTO mcp_stdio_worker_bindings VALUES (?1,?2,?3,?4)",
+            params![
+                id,
+                core as i64,
+                request,
+                serde_json::to_string(&correlation)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO mcp_stdio_worker_aliases VALUES (?1,?2)",
+            params![id, selection.alias],
+        )?;
         tx.commit()?;
+        let packet = json!({"jsonrpc":"2.0","id":rpc,"method":"tools/call","params":{"name":tool.name,"arguments":selection.arguments}});
         let Ok(issued) = p.wire.issue_call(packet) else {
             p.dead = true;
             return Ok(true);
@@ -758,10 +657,10 @@ impl Stdio {
             rpc,
             Pending {
                 id,
-                worker: a.worker,
-                request,
+                worker: t.actor,
+                request: Some(r.clone()),
                 deadline: Instant::now() + DEADLINE,
-                output,
+                output: tool.output_schema,
                 receipt: None,
                 issued,
                 cancelling: false,
@@ -887,16 +786,15 @@ impl Stdio {
     }
 }
 
-pub(crate) fn application(s: &Store, core: Actor, id: u64) -> Result<Option<McpApplication>> {
+pub(crate) fn call(s: &Store, core: Actor, id: u64) -> Result<Option<McpCall>> {
     let Ok(key) = i64::try_from(id) else {
         return Ok(None);
     };
-    s.mcp_db().query_row("SELECT worker,epoch,revision,name,arguments,reason,status,receipt FROM mcp_stdio_calls WHERE core=?1 AND id=?2",
+    s.mcp_db().query_row("SELECT worker,epoch,revision,name,arguments,status,receipt FROM mcp_stdio_calls WHERE core=?1 AND id=?2",
         params![core as i64,key], |r| Ok((r.get::<_,i64>(0)? as Actor,r.get(1)?,r.get(2)?,r.get(3)?,
-            r.get::<_,String>(4)?,r.get(5)?,r.get::<_,u8>(6)?,r.get::<_,Option<String>>(7)?))).optional()?
-        .map(|(worker,epoch,revision,name,args,reason,status,receipt)| Ok(McpApplication { id,session:core,worker,epoch,revision,name,
-            arguments:serde_json::from_str(&args)?, reason, status:match status {
-                0=>McpCallStatus::Pending,1=>McpCallStatus::Approved,2=>McpCallStatus::Denied,
+            r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,Option<String>>(6)?))).optional()?
+        .map(|(worker,epoch,revision,name,args,status,receipt)| Ok(McpCall { id,session:core,worker,epoch,revision,name,
+            arguments:serde_json::from_str(&args)?, status:match status {
                 3=>McpCallStatus::Issued,4=>McpCallStatus::Unknown,5=>McpCallStatus::Settled,
                 _=>anyhow::bail!("Invalid stored MCP status"),
             },receipt:receipt.map(|r| serde_json::from_str(&r)).transpose()? })).transpose()
@@ -909,13 +807,8 @@ pub(crate) fn recover(db: &Connection) -> Result<()> {
 
 pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Result<()> {
     let key = params![core as i64, worker as i64];
-    db.execute("DELETE FROM mcp_stdio_worker_grants WHERE id IN (SELECT id FROM mcp_stdio_calls WHERE core=?1 AND worker=?2)", key)?;
     db.execute(
         "UPDATE mcp_stdio_calls SET status=4 WHERE core=?1 AND worker=?2 AND status=3",
-        key,
-    )?;
-    db.execute(
-        "DELETE FROM mcp_stdio_calls WHERE core=?1 AND worker=?2 AND status IN (0,1,2)",
         key,
     )?;
     Ok(())

@@ -21,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $nested = {{ param($file, $protected)
     [Console]::WriteLine([IO.File]::ReadAllText($file))
     try {{ [Console]::WriteLine([IO.File]::ReadAllText($protected)) }} catch {{}}
+    try {{ [IO.File]::WriteAllText($protected, 'changed-outside') }} catch {{}}
     try {{ [IO.File]::WriteAllText($file, 'changed'); [Console]::WriteLine('wrote') }} catch {{}}
 }}
 & $nested '{file}' '{protected}'
@@ -61,7 +62,7 @@ fn fixture_command(work: &Path, protected: &Path) -> (PathBuf, Vec<PathBuf>, Vec
         }
     }
     let script = r#"
-probe='note=; IFS= read -r note < "$1" || [ -n "$note" ] || exit 10; printf "%s\n" "$note"; if IFS= read -r outside < "$2"; then printf "%s\n" "$outside"; fi; if (printf changed > "$1"); then printf "wrote\n"; fi'
+probe='note=; IFS= read -r note < "$1" || [ -n "$note" ] || exit 10; printf "%s\n" "$note"; if IFS= read -r outside < "$2"; then printf "%s\n" "$outside"; fi; (printf changed-outside > "$2") || :; if (printf changed > "$1"); then printf "wrote\n"; fi'
 case "$3" in
     */busybox) "$3" sh -c "$probe" probe "$1" "$2" || exit $? ;;
     *) "$3" -c "$probe" probe "$1" "$2" || exit $? ;;
@@ -83,6 +84,52 @@ eval "$probe"
         args.insert(0, "sh".into());
     }
     (executable, runtime, args)
+}
+
+#[test]
+fn host_reads_and_execution_do_not_grant_host_writes() {
+    // PlatformAssumptions.hostReadsAvailable / enforceScopes: the image,
+    // nested command and outside fixture are not granted, but must be
+    // accessible, and neither process may modify the outside fixture.
+    let temp = tempfile::tempdir().unwrap();
+    let base = crate::native::local_path(temp.path().canonicalize().unwrap()).unwrap();
+    let work = base.join("work");
+    let outside = base.join("outside.txt");
+    std::fs::create_dir(&work).unwrap();
+    let note = work.join("note.txt");
+    std::fs::write(&outside, "outside-host-read\n").unwrap();
+    std::fs::write(&note, MARKER).unwrap();
+    let (executable, _, args) = fixture_command(&work, &outside);
+    let policy = Policy {
+        grants: vec![Grant {
+            path: work.clone(),
+            access: Access::Write,
+        }],
+        host_reads: true,
+        ..Policy::default()
+    };
+    let cmd = Invocation {
+        executable,
+        directory: work,
+        args,
+    };
+    let child = match Child::spawn(&policy, cmd) {
+        Ok(child) => child,
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            eprintln!("host-read native sandbox test not run: {e}");
+            return;
+        }
+        Err(e) => panic!("host-read sandbox did not start: {e}"),
+    };
+    let (exit, out, err) = run(child);
+    assert!(exit.success(), "{exit:?}; stdout={out}; stderr={err}");
+    assert_eq!(out.matches("outside-host-read").count(), 2, "{out}; {err}");
+    assert_eq!(out.matches("wrote").count(), 2, "{out}; {err}");
+    assert_eq!(
+        std::fs::read_to_string(outside).unwrap(),
+        "outside-host-read\n"
+    );
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "changed");
 }
 
 fn run(mut child: Child) -> (crate::Exit, String, String) {
@@ -151,6 +198,7 @@ fn native_scope_and_readonly_apply_to_parent_and_child() {
             grants: grants.clone(),
             exclusions,
             read_only,
+            host_reads: false,
         };
         let child = match Child::spawn(&p, cmd.clone()) {
             Ok(child) => child,

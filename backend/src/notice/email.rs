@@ -174,15 +174,14 @@ pub(crate) fn bind(db: &mut Connection, core: Actor, address: &str) -> Result<()
     Ok(())
 }
 
+/// AgentEmailNotice.acceptsBinding: the host may change the recipient. An
+/// issued notice keeps the envelope journaled with it (`stage`/`confirms`).
 pub(crate) fn bind_in(db: &Connection, core: Actor, address: &str) -> Result<()> {
     db.execute(
-        "INSERT INTO agent_email_bindings VALUES (?1,?2) ON CONFLICT(core) DO NOTHING",
+        "INSERT INTO agent_email_bindings VALUES (?1,?2)
+         ON CONFLICT(core) DO UPDATE SET recipient=excluded.recipient",
         params![core as i64, address],
     )?;
-    ensure!(
-        recipient_matches(db, core, address)?,
-        "This Session is already bound to another email recipient"
-    );
     Ok(())
 }
 

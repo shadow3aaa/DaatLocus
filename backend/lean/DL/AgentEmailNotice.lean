@@ -10,10 +10,10 @@ structure Binding where
   recipient : String
   deriving DecidableEq
 
-/-- Disabling a route removes its live credentials, not its durable address.
-    Re-enabling cannot redirect already queued notices to another mailbox. -/
-def acceptsBinding (stored : Option String) (proposed : String) : Bool :=
-  stored.isNone || stored == some proposed
+/-- The host may change the route at any time. The selected envelope is
+    journaled when a notice is issued, so an issued notice is confirmed only
+    against the address it was sent to; a pending one uses the current route. -/
+def acceptsBinding (_stored : Option String) (_proposed : String) : Bool := true
 
 def routes (b : Binding) : Routes := fun core channel =>
   if b.core == core && channel == .email then some (.smtp b.core b.sender b.recipient) else none
@@ -63,7 +63,7 @@ structure SmtpAssumptions (port : SmtpPort) : Prop where
   dataAccepted : ∀ send, port.finalDataReplyOnExchange send 250 → port.relayAccepted send
 
 structure Contract : Prop where
-  recipientCannotChange : ∀ old proposed, acceptsBinding (some old) proposed = true → old = proposed
+  recipientEditable : ∀ old proposed, acceptsBinding old proposed = true
   exactEnvelope : ∀ d up s b stored g c key id out send,
     stage d up s b stored g c key id = some (out, send) →
     stored = some b.recipient ∧ send.notice.key = key ∧ send.envelope = ⟨s.core, b.sender, b.recipient, id⟩ ∧
@@ -106,7 +106,7 @@ private theorem fromStage {d up s b stored g c key id out send}
 
 theorem verified : Contract := by
   constructor
-  · intro old proposed h; simpa [acceptsBinding] using h
+  · intros; rfl
   · intro d up s b stored g c key id out send h
     obtain ⟨stored, staged, target, env⟩ := fromStage h
     obtain ⟨keyEq, fence, gen, core, ⟨pre,row,post,rows,rowKey,pending,decision,_⟩, _⟩ :=

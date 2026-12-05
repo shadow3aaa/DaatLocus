@@ -1,3 +1,6 @@
+import DL.AgentNativeTimer
+import DL.AgentTrace
+import DL.StreamPreview
 import DL.AgentDeployment
 import DL.AgentDeviceDaemon
 import DL.AgentPump
@@ -23,6 +26,7 @@ import DL.AgentNoticeOutbox
 import DL.AgentEmailNotice
 import DL.AgentPullComment
 import DL.AgentGithubRead
+import DL.AgentGithubWrite
 import DL.AgentPermission
 import DL.AgentAutoReview
 import DL.AgentWorkerDeletion
@@ -45,6 +49,9 @@ namespace DL.SuperAgent
     external provider has been connected. -/
 structure Contract : Prop where
   routing : AgentRouting.Contract
+  streamPreview : StreamPreview.Contract
+  trace : AgentTrace.Contract
+  nativeTimer : AgentNativeTimer.Contract
   team : AgentTeam.Contract
   teamDevice : AgentTeamDevice.Contract
   nativeNote : AgentNativeNote.Contract
@@ -81,6 +88,7 @@ structure Contract : Prop where
   github : AgentGithub.Contract
   githubIngress : AgentGithub.NativeIngress.Contract
   githubRead : AgentGithubRead.Contract
+  githubWrite : AgentGithubWrite.Contract
   deployment : AgentDeployment.Contract
   workspaceHandoff : AgentDeployment.WorkspaceHandoff.Contract
   remoteAuthority : AgentDeployment.RemoteAuthority.Contract

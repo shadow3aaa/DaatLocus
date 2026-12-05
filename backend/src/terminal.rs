@@ -33,12 +33,144 @@ const MAX_INPUT: usize = 8192;
 
 /// Trusted host configuration, never derived from model input.
 pub struct TerminalOptions {
-    pub bash_image: PathBuf,
-    pub workspace: PathBuf,
+    /// The trusted `dl-bash` executable image, published privately per Host.
+    pub bash_image: &'static [u8],
     pub runtime_reads: Vec<PathBuf>,
-    pub writable: bool,
+    /// Parent of the workspaces of Sessions without a project folder.
+    pub general_root: PathBuf,
 }
 
+/// DL.Terminal.workspace: each active Session has one writable root.
+/// Reviewed extra writes belong only to the requesting Worker.
+pub(crate) struct Host {
+    bundle: Arc<CommandPath>,
+    runtime_reads: Vec<PathBuf>,
+    general_root: PathBuf,
+    private: Option<PathBuf>,
+}
+
+impl Host {
+    pub fn new(options: TerminalOptions, private: Option<&Path>) -> Result<Self> {
+        std::fs::create_dir_all(&options.general_root)?;
+        let general_root = options.general_root.canonicalize()?;
+        let private = private.map(Path::canonicalize).transpose()?;
+        let bundle = Arc::new(CommandPath::publish(options.bash_image)?);
+        let runtime_reads = canonical_reads(options.runtime_reads)?;
+        let mut fixed = vec![general_root.clone(), bundle.directory().canonicalize()?];
+        fixed.extend(runtime_reads.iter().cloned());
+        disjoint(&fixed, private.as_deref())?;
+        Ok(Self {
+            bundle,
+            runtime_reads,
+            general_root,
+            private,
+        })
+    }
+
+    /// The Session's root, without creating it; `None` unless active.
+    pub(crate) fn workspace(&self, kernel: &Kernel, core: Actor) -> Option<PathBuf> {
+        let session = kernel
+            .session_records
+            .get(&core)
+            .filter(|s| s.status == SessionStatus::Active)?;
+        match session.binding {
+            SessionBinding::Folder(id) => kernel
+                .projects
+                .get(&id)
+                .and_then(|p| Path::new(&p.folder).canonicalize().ok()),
+            SessionBinding::Unbound => {
+                let root = self.general_root.join(format!("workspace-{core}"));
+                Some(root.canonicalize().unwrap_or(root))
+            }
+        }
+    }
+
+    pub fn allows(&self, kernel: &Kernel, core: Actor) -> bool {
+        self.workspace(kernel, core).is_some()
+    }
+
+    /// AgentPermission ceiling for an extra sandbox scope: an existing
+    /// canonical absolute path that is not a volume root and stays clear of
+    /// the bundle, runtime, private storage and other Sessions' workspaces.
+    pub(crate) fn admits(&self, scope: &crate::PermissionScope) -> bool {
+        let crate::PermissionResource::Path(path) = &scope.resource;
+        let path = Path::new(path);
+        if !path.is_absolute() || path.parent().is_none() {
+            return false;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            return false;
+        };
+        let overlaps = |other: &Path| canonical.starts_with(other) || other.starts_with(&canonical);
+        canonical == path
+            && !overlaps(&self.general_root)
+            && !overlaps(self.bundle.directory())
+            && !self.runtime_reads.iter().any(|read| overlaps(read))
+            && !self.private.as_deref().is_some_and(overlaps)
+    }
+
+    /// Resolve (and for a general Session create) the root at launch time,
+    /// adding the launching Worker's reviewed scopes.
+    pub(crate) fn access(
+        &self,
+        kernel: &Kernel,
+        core: Actor,
+        extra: &[crate::PermissionScope],
+    ) -> Result<Access> {
+        let root = self
+            .workspace(kernel, core)
+            .context("Terminal Session is not active")?;
+        std::fs::create_dir_all(&root)?;
+        let extra = extra
+            .iter()
+            .map(|scope| {
+                let crate::PermissionResource::Path(path) = &scope.resource;
+                sandbox::Grant {
+                    path: PathBuf::from(path),
+                    access: sandbox::Access::Write,
+                }
+            })
+            .collect();
+        Access::build(
+            self.bundle.clone(),
+            root.canonicalize()?,
+            &self.runtime_reads,
+            extra,
+            self.private.as_deref(),
+            true,
+        )
+    }
+}
+
+fn canonical_reads(reads: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    reads
+        .into_iter()
+        .map(|read| {
+            ensure!(
+                read.is_absolute(),
+                "Terminal runtime paths must be absolute"
+            );
+            Ok(read.canonicalize()?)
+        })
+        .collect()
+}
+
+fn disjoint(paths: &[PathBuf], private: Option<&Path>) -> Result<()> {
+    for (index, path) in paths.iter().enumerate() {
+        let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
+        ensure!(
+            path.parent().is_some() && !paths[index + 1..].iter().any(|p| overlaps(p)),
+            "Terminal workspace, runtime and command bundle must be disjoint and cannot be volume roots"
+        );
+        ensure!(
+            !private.is_some_and(overlaps),
+            "Terminal scope intersects backend private storage"
+        );
+    }
+    Ok(())
+}
+
+/// One launch scope: a canonical root plus the read-only bundle and runtime.
 pub(crate) struct Access {
     workspace: PathBuf,
     bundle: Arc<CommandPath>,
@@ -46,137 +178,64 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    pub(crate) fn workspace(&self) -> Option<&str> {
-        self.workspace.to_str()
+    /// The device daemon's host-configured profile stays read-only.
+    pub(crate) fn device(
+        bash_image: &Path,
+        workspace: &Path,
+        runtime_reads: Vec<PathBuf>,
+    ) -> Result<Self> {
+        let bundle = Arc::new(CommandPath::publish(&std::fs::read(bash_image)?)?);
+        Self::build(
+            bundle,
+            workspace.canonicalize()?,
+            &canonical_reads(runtime_reads)?,
+            Vec::new(),
+            None,
+            false,
+        )
     }
 
-    pub(crate) fn supports(&self, scope: &crate::PermissionScope, generation: u64) -> bool {
-        use crate::{PermissionOperation::*, PermissionResource::*};
-        let Some(path) = self.workspace() else {
-            return false;
-        };
-        let generation = |id: &str| {
-            id.split_once(':').is_some_and(|(g, n)| {
-                g.parse::<u64>().ok() == Some(generation) && n.parse::<u64>().is_ok_and(|n| n > 0)
-            })
-        };
-        match (&scope.resource, scope.operation) {
-            (Workspace(p), RunReadOnly) => p == path && self.policy.read_only,
-            (Workspace(p), RunWritable) => p == path && !self.policy.read_only,
-            (
-                Process {
-                    workspace,
-                    session_id,
-                },
-                Poll | Input,
-            ) => workspace == path && generation(session_id),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn required(&self, invocation: &Invocation) -> Result<crate::PermissionScope> {
-        use crate::{PermissionOperation::*, PermissionResource::*, PermissionScope};
-        invocation.validate()?;
-        let workspace = self
-            .workspace()
-            .context("Terminal workspace is not UTF-8")?
-            .to_owned();
-        match invocation.name.as_str() {
-            "exec_command" => Ok(PermissionScope {
-                resource: Workspace(workspace),
-                operation: if self.policy.read_only {
-                    RunReadOnly
-                } else {
-                    RunWritable
-                },
-            }),
-            "write_stdin" => {
-                let args: WriteStdin = serde_json::from_value(invocation.arguments.clone())?;
-                Ok(PermissionScope {
-                    resource: Process {
-                        workspace,
-                        session_id: args.session_id,
-                    },
-                    operation: if args.chars.is_empty() { Poll } else { Input },
-                })
-            }
-            _ => anyhow::bail!("Unknown terminal tool"),
-        }
-    }
-
-    pub(crate) fn launch_operation(&self) -> crate::PermissionOperation {
-        if self.policy.read_only {
-            crate::PermissionOperation::RunReadOnly
-        } else {
-            crate::PermissionOperation::RunWritable
-        }
-    }
-
-    pub fn new(options: TerminalOptions, private: Option<&Path>) -> Result<Self> {
-        let workspace = options.workspace.canonicalize()?;
+    fn build(
+        bundle: Arc<CommandPath>,
+        workspace: PathBuf,
+        runtime_reads: &[PathBuf],
+        extra: Vec<sandbox::Grant>,
+        private: Option<&Path>,
+        writable: bool,
+    ) -> Result<Self> {
         ensure!(
             workspace.is_dir() && workspace.parent().is_some(),
             "Terminal requires a non-root workspace directory"
         );
-        let private = private.map(Path::canonicalize).transpose()?;
-        let bundle = Arc::new(CommandPath::publish(&options.bash_image.canonicalize()?)?);
         let mut paths = vec![workspace.clone(), bundle.directory().canonicalize()?];
-        for read in options.runtime_reads {
-            ensure!(
-                read.is_absolute(),
-                "Terminal runtime paths must be absolute"
-            );
-            paths.push(read.canonicalize()?);
-        }
-        for (index, path) in paths.iter().enumerate() {
-            let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
-            ensure!(
-                path.parent().is_some() && !paths[index + 1..].iter().any(|p| overlaps(p)),
-                "Terminal workspace, runtime and command bundle must be disjoint and cannot be volume roots"
-            );
-            ensure!(
-                !private.as_deref().is_some_and(overlaps),
-                "Terminal scope intersects backend private storage"
-            );
-        }
-        let grants = paths
+        paths.extend(runtime_reads.iter().cloned());
+        paths.extend(extra.iter().map(|grant| grant.path.clone()));
+        disjoint(&paths, private)?;
+        let fixed = paths.len() - extra.len();
+        let mut grants: Vec<_> = paths
             .into_iter()
+            .take(fixed)
             .enumerate()
             .map(|(index, path)| sandbox::Grant {
                 path,
-                access: if options.writable && index == 0 {
+                access: if writable && index == 0 {
                     sandbox::Access::Write
                 } else {
                     sandbox::Access::Read
                 },
             })
             .collect();
+        grants.extend(extra);
         Ok(Self {
             workspace,
             bundle,
             policy: sandbox::Policy {
                 grants,
                 exclusions: vec![],
-                read_only: !options.writable,
+                read_only: !writable,
+                host_reads: writable,
             },
         })
-    }
-
-    pub fn allows(&self, kernel: &Kernel, core: Actor) -> bool {
-        let Some(session) = kernel.session_records.get(&core) else {
-            return false;
-        };
-        if session.status != SessionStatus::Active {
-            return false;
-        }
-        let SessionBinding::Folder(id) = session.binding else {
-            return false;
-        };
-        kernel
-            .projects
-            .get(&id)
-            .and_then(|p| Path::new(&p.folder).canonicalize().ok())
-            .is_some_and(|path| path == self.workspace)
     }
 
     fn invocation(&self, args: Exec) -> Result<sandbox::Invocation> {
@@ -195,7 +254,7 @@ impl Access {
             .canonicalize()?;
         ensure!(
             directory.is_dir() && directory.starts_with(&self.workspace),
-            "Terminal working directory is outside the authorized workspace"
+            "Terminal working directory is outside the Session workspace"
         );
         let argv = if cfg!(windows) && args.tty {
             CommandPath::pty_args(args.cmd)
@@ -469,6 +528,7 @@ struct Entry {
     owner: Owner,
     serial: u64,
     launched_by: Request,
+    workspace: PathBuf,
     shared: Arc<Shared>,
     revoked: bool,
     model_cursor: u64,
@@ -556,12 +616,6 @@ impl Terminal {
         ))
     }
 
-    pub(crate) fn owns_session(&self, owner: Owner, id: &str, input: bool) -> bool {
-        self.handles.get(id).is_some_and(|entry| {
-            !entry.revoked && entry.owner == owner && (!input || entry.input.is_some())
-        })
-    }
-
     fn owned(&mut self, id: &str, owner: Owner) -> Result<&mut Entry> {
         self.handles
             .get_mut(id)
@@ -646,6 +700,7 @@ impl Terminal {
             owner,
             serial: self.next,
             launched_by: request.clone(),
+            workspace: access.workspace.clone(),
             shared,
             revoked: false,
             model_cursor: 0,
@@ -707,9 +762,11 @@ impl Terminal {
         Ok(None)
     }
 
-    pub fn fence(&mut self, keep: impl Fn(Owner, &Request) -> bool) {
+    /// `keep` sees the root each handle was launched in, so moving a Session
+    /// to another root fences its earlier processes.
+    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path) -> bool) {
         self.handles.retain(|_, entry| {
-            if !entry.revoked && !keep(entry.owner, &entry.launched_by) {
+            if !entry.revoked && !keep(entry.owner, &entry.launched_by, &entry.workspace) {
                 entry.revoked = true;
                 entry.input = None;
                 entry.shared.stop.store(true, Ordering::Release);
@@ -719,7 +776,7 @@ impl Terminal {
     }
 
     pub fn stop_all(&mut self) {
-        self.fence(|_, _| false);
+        self.fence(|_, _, _| false);
     }
 
     pub(crate) fn stop_device(&mut self) {

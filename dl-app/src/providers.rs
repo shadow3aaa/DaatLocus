@@ -47,7 +47,7 @@ use tessera_components::{
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, Modifier, PxPosition, RenderSlotWith, State,
+    Callback, CallbackWith, Color, Dp, Modifier, PxPosition, RenderSlot, RenderSlotWith, State,
     accesskit::Role,
     launch,
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
@@ -308,6 +308,11 @@ impl ProviderPage {
         } else {
             false
         }
+    }
+
+    /// Whether a provider editor is open, a level below the provider list.
+    pub(crate) fn editing(self) -> bool {
+        self.draft.with(Option::is_some)
     }
 
     pub(crate) fn guard_navigation(self, next: Callback) -> bool {
@@ -624,6 +629,38 @@ impl ProviderPage {
         });
     }
 
+    /// Reuse the sign-in of an installed Codex CLI (`$CODEX_HOME/auth.json`,
+    /// else `~/.codex/auth.json`).
+    fn import_codex(self, name: &str) {
+        let source = std::env::var_os("CODEX_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".codex")))
+            .map(|dir| dir.join("auth.json"));
+        let result = source
+            .ok_or_else(|| anyhow::anyhow!("no home directory"))
+            .and_then(|source| {
+                with_backend(|backend| {
+                    backend.import_codex_auth(name, &source)?;
+                    Ok(backend.config().clone())
+                })
+            });
+        match result {
+            Ok(config) => {
+                self.config.set(Some(config));
+                self.draft.with_mut(|draft| {
+                    if let Some(draft) = draft {
+                        draft.authorized = true;
+                    }
+                });
+                self.auth_notice
+                    .set(Some(("providers-auth-imported", false)));
+            }
+            Err(_) => self
+                .auth_notice
+                .set(Some(("providers-auth-import-failed", true))),
+        }
+    }
+
     fn accept_auth(self, authorization: dl_backend::ProviderAuthorization) -> bool {
         let Some(draft) = self.draft.get() else {
             return false;
@@ -707,7 +744,7 @@ pub(crate) fn provider_scope(content: RenderSlotWith<ProviderPage>) {
 }
 
 #[tessera]
-pub(crate) fn provider_panel(page: ProviderPage, back: Option<Callback>) {
+pub(crate) fn provider_panel(page: ProviderPage, back: Option<Callback>, standalone: Option<bool>) {
     if let Some(draft) = page.draft.get() {
         let title = if draft.name.trim().is_empty() {
             draft.kind.label()
@@ -724,6 +761,7 @@ pub(crate) fn provider_panel(page: ProviderPage, back: Option<Callback>) {
             }
         })
         .back_optional(back)
+        .standalone_optional(standalone)
         .window_chrome(true)
         .bounded(models)
         .title_icon(move |size: Dp| provider_type_mark(kind).size(size))
@@ -742,6 +780,7 @@ pub(crate) fn provider_panel(page: ProviderPage, back: Option<Callback>) {
     } else {
         settings_panel(I18N.text("settings-providers"), move || provider_list(page))
             .back_optional(back)
+            .standalone_optional(standalone)
             .window_chrome(true)
             .bounded(true)
             .tools(move || provider_search(page))
@@ -1078,6 +1117,17 @@ fn configuration(page: ProviderPage) {
     }
     if draft.kind.oauth() {
         authorization(page);
+        if draft.kind == Kind::Codex
+            && let Some(name) = draft.original.clone()
+            && page.auth.with(Option::is_none)
+        {
+            space(Dp(8.0));
+            button()
+                .variant(ButtonVariant::Text)
+                .leading_icon(|| icon().painter(outlined::DOWNLOAD_SVG))
+                .on_click(move || page.import_codex(&name))
+                .child(|| text(I18N.text("providers-auth-import-codex")));
+        }
     } else {
         field(
             "workspace-api-key",
@@ -1738,34 +1788,75 @@ fn authorization(page: ProviderPage) {
     } else {
         (None, None)
     };
+    authorization_card(I18N.text("providers-auth-card"), move || {
+        authorization_display((I18N.text(status.0), status.1))
+            .code_optional(challenge.as_ref().map(|value| value.user_code.clone()));
+        authorization_actions(action, start, confirmed)
+            .cancel_optional(cancel)
+            .confirm_optional(confirm)
+            .challenge_optional(challenge.clone());
+    })
+    .heading_content(move || {
+        if matches!(kind, Kind::Codex | Kind::Copilot) {
+            raster_auth_cover(kind);
+        } else {
+            opencode_cover();
+        }
+    });
+    space(Dp(12.0));
+}
+
+#[tessera]
+pub(crate) fn authorization_card(
+    label: String,
+    body: RenderSlot,
+    heading_content: Option<RenderSlot>,
+) {
     card()
         .elevated()
         .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
             role: Some(Role::Group),
-            label: Some(I18N.text("providers-auth-card")),
+            label: Some(label),
             ..Default::default()
         }))
         .content(move || {
-            let challenge = challenge.clone();
             column()
                 .modifier(Modifier::new().fill_max_width())
                 .children(move || {
-                    if matches!(kind, Kind::Codex | Kind::Copilot) {
-                        raster_auth_cover(kind);
-                    } else {
-                        opencode_cover();
+                    if let Some(heading) = heading_content {
+                        heading.render();
                     }
-                    authorization_display(status).challenge_optional(challenge.clone());
-                    authorization_actions(action, start, confirmed)
-                        .cancel_optional(cancel)
-                        .confirm_optional(confirm)
-                        .challenge_optional(challenge.clone());
+                    body.render();
                 });
         });
-    space(Dp(12.0));
 }
 
 const AUTH_COVER_HEIGHT: Dp = Dp(152.0);
+
+#[tessera]
+pub(crate) fn github_auth_cover() {
+    // The unmodified white lockup from https://github.com/logos.
+    let mark = remember(|| {
+        Painter::from(include_bytes!("../assets/provider_marks/github-lockup-white.png").as_slice())
+    })
+    .get();
+    surface()
+        .modifier(Modifier::new().fill_max_width().height(AUTH_COVER_HEIGHT))
+        .shape(Shape::RECTANGLE)
+        .style(Color::from_rgb_u8(13, 17, 23).into())
+        .block_input(false)
+        .child(move || {
+            let mark = mark.clone();
+            boxed()
+                .modifier(Modifier::new().fill_max_size())
+                .alignment(Alignment::Center)
+                .children(move || {
+                    image()
+                        .painter(mark.clone())
+                        .modifier(Modifier::new().size(Dp(208.0), Dp(47.5)));
+                });
+        });
+}
 
 #[tessera]
 fn raster_auth_cover(kind: Kind) {
@@ -1778,6 +1869,11 @@ fn raster_auth_cover(kind: Kind) {
         Painter::from(bytes)
     })
     .get();
+    authorization_cover(art);
+}
+
+#[tessera]
+fn authorization_cover(art: Painter) {
     boxed()
         .modifier(
             Modifier::new()
@@ -1787,7 +1883,7 @@ fn raster_auth_cover(kind: Kind) {
         )
         .alignment(Alignment::Center)
         .children(move || {
-            // Center-crop the 1200×304 artwork on narrow cards without stretching its wordmark.
+            // Center-crop the 1200×304 artwork on narrow cards without distorting it.
             image()
                 .painter(art.clone())
                 .modifier(Modifier::new().required_size(Dp(600.0), AUTH_COVER_HEIGHT));
@@ -1823,7 +1919,11 @@ fn opencode_cover() {
 }
 
 #[tessera]
-fn authorization_display(status: (MessageKey, bool), challenge: Option<DeviceChallenge>) {
+pub(crate) fn authorization_display(
+    status: (String, bool),
+    code: Option<String>,
+    title: Option<String>,
+) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     column()
         .modifier(Modifier::new().fill_max_width().padding(Padding::new(
@@ -1834,20 +1934,25 @@ fn authorization_display(status: (MessageKey, bool), challenge: Option<DeviceCha
         )))
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .children(move || {
-            let (label, error) = status;
-            let line = text(I18N.text(label))
-                .style(theme.typography.title_medium)
-                .single_line(true);
-            if error {
+            if let Some(title) = &title {
+                text(title.clone()).style(theme.typography.headline_small);
+                space(Dp(4.0));
+            }
+            let line = text(status.0.clone()).style(if title.is_some() {
+                theme.typography.body_medium
+            } else {
+                theme.typography.title_medium
+            });
+            if status.1 {
                 line.color(theme.color_scheme.error)
                     .modifier(Modifier::new().semantics(SemanticsArgs {
                         role: Some(Role::Alert),
                         ..Default::default()
                     }));
             }
-            if let Some(challenge) = &challenge {
+            if let Some(code) = &code {
                 space(Dp(4.0));
-                let code = challenge.user_code.clone();
+                let code = code.clone();
                 let copy = code.clone();
                 button()
                     .variant(ButtonVariant::Text)
@@ -1870,7 +1975,38 @@ fn authorization_actions(
     confirm: Option<Callback>,
     challenge: Option<DeviceChallenge>,
 ) {
-    // Keep action buttons momentary and independently styled, not a single-choice group.
+    authorization_buttons(move || {
+        let Some(cancel) = cancel else {
+            button()
+                .variant(ButtonVariant::Filled)
+                .on_click_shared(start)
+                .child(move || text(I18N.text(action)));
+            return;
+        };
+        button()
+            .variant(ButtonVariant::Text)
+            .on_click_shared(cancel)
+            .child(|| text(I18N.text("providers-auth-cancel")));
+        let address = challenge.as_ref().map(|c| c.verification_url.clone());
+        button()
+            .variant(ButtonVariant::Outlined)
+            .enabled(address.is_some())
+            .on_click(move || {
+                if let Some(address) = &address {
+                    tessera_platform::clipboard::set_text(address);
+                }
+            })
+            .child(|| text(I18N.text("providers-auth-copy-url")));
+        button()
+            .variant(ButtonVariant::Filled)
+            .enabled(challenge.is_some() && !confirmed)
+            .on_click_optional(confirm)
+            .child(|| text(I18N.text("providers-auth-confirm")));
+    });
+}
+
+#[tessera]
+pub(crate) fn authorization_buttons(content: RenderSlot) {
     flow_row()
         .modifier(
             Modifier::new()
@@ -1881,34 +2017,7 @@ fn authorization_actions(
         .cross_axis_alignment(CrossAxisAlignment::Center)
         .item_spacing(Dp(8.0))
         .line_spacing(Dp(4.0))
-        .children(move || {
-            let Some(cancel) = cancel else {
-                button()
-                    .variant(ButtonVariant::Filled)
-                    .on_click_shared(start)
-                    .child(move || text(I18N.text(action)));
-                return;
-            };
-            button()
-                .variant(ButtonVariant::Text)
-                .on_click_shared(cancel)
-                .child(|| text(I18N.text("providers-auth-cancel")));
-            let address = challenge.as_ref().map(|c| c.verification_url.clone());
-            button()
-                .variant(ButtonVariant::Outlined)
-                .enabled(address.is_some())
-                .on_click(move || {
-                    if let Some(address) = &address {
-                        tessera_platform::clipboard::set_text(address);
-                    }
-                })
-                .child(|| text(I18N.text("providers-auth-copy-url")));
-            button()
-                .variant(ButtonVariant::Filled)
-                .enabled(challenge.is_some() && !confirmed)
-                .on_click_optional(confirm)
-                .child(|| text(I18N.text("providers-auth-confirm")));
-        });
+        .children(move || content.render());
 }
 
 #[tessera]

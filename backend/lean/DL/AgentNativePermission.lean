@@ -1,4 +1,5 @@
 import DL.AgentNativeNote
+import DL.AgentPermission
 
 namespace DL.AgentNativePermission
 
@@ -10,18 +11,15 @@ open AgentMcp.WorkerNative (ProviderBinding)
 def alias : String := "dl_request_permission"
 
 structure Input where
-  operation : AgentPermission.Operation
   path : String
   sessionId : Option String
   reason : String
   deriving DecidableEq
 
 def scope (i : Input) : Option Scope :=
-  match i.operation, i.sessionId with
-  | .saveNote, none => if i.path == "notes" then some ⟨.notes,i.operation⟩ else none
-  | .runReadOnly, none | .runWritable, none => some ⟨.workspace i.path,i.operation⟩
-  | .poll, some id | .input, some id => some ⟨.process i.path id,i.operation⟩
-  | _, _ => none
+  match i.sessionId with
+  | none => if i.path.isEmpty then none else some ⟨.path i.path⟩
+  | some _ => none
 
 structure Row where
   request : Request

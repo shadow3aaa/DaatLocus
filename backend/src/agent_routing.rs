@@ -574,7 +574,10 @@ pub(crate) fn stage_github(
     for event in events {
         let (mut input, topic) = event.into_parts();
         ensure!(input.core == core, "GitHub event has a different Session");
-        let policy = assessment_policy(tx, access, &input.origin)?;
+        let mut policy = assessment_policy(tx, access, &input.origin)?;
+        if input.source_id == "github-automation" {
+            policy.rule = Some(policy.rule.unwrap_or(true));
+        }
         if !policy.accepts()
             || trigger_seen(
                 tx,

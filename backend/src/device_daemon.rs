@@ -1,7 +1,5 @@
 //! Durable device dispatch. The server never sends shell source or local paths.
-use crate::{
-    Actor, Request, TerminalOptions, agent_tool::McpCorrelation, deployment, kernel::Turn, terminal,
-};
+use crate::{Actor, Request, agent_tool::McpCorrelation, deployment, kernel::Turn, terminal};
 use anyhow::{Context, Result, ensure};
 use ring::hmac;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -545,15 +543,8 @@ pub fn run(endpoint: &str, credential: Credential, config: LocalConfig) -> Resul
         config.profile.valid() && config.profile == credential.profile,
         "Credential does not match locally approved profile"
     );
-    let access = terminal::Access::new(
-        TerminalOptions {
-            bash_image: config.bash_image,
-            workspace: config.workspace,
-            runtime_reads: config.runtime_reads,
-            writable: false,
-        },
-        None,
-    )?;
+    let access =
+        terminal::Access::device(&config.bash_image, &config.workspace, config.runtime_reads)?;
     let command = terminal::device_invocation(config.command)?;
     let client =
         crate::remote_authority::Client::with_ca(endpoint, config.authority_ca.as_deref())?;

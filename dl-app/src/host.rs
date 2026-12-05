@@ -11,32 +11,45 @@ fn open_backend() -> Result<Backend> {
         Some(dir) => Backend::open(&dir),
         None => Backend::in_memory(),
     }?;
-    if let Some(workspace) = std::env::var_os("DL_TERMINAL_WORKSPACE") {
-        let image = match std::env::var_os("DL_TERMINAL_BASH") {
-            Some(value) => PathBuf::from(value),
-            None => std::env::current_exe()?
-                .with_file_name(format!("dl-bash{}", std::env::consts::EXE_SUFFIX)),
-        };
-        let writable = match std::env::var_os("DL_TERMINAL_WRITE").as_deref() {
-            None => false,
-            Some(value) if value == "0" => false,
-            Some(value) if value == "1" => true,
-            Some(_) => anyhow::bail!("DL_TERMINAL_WRITE 必须是 1 或 0"),
-        };
-        let runtime_reads = std::env::var_os("DL_TERMINAL_RUNTIME_READS")
-            .map(|value| std::env::split_paths(&value).collect())
-            .unwrap_or_default();
-        backend.configure_terminal(dl_backend::TerminalOptions {
-            bash_image: image,
-            workspace: workspace.into(),
-            runtime_reads,
-            writable,
-        })?;
+    // The terminal is part of every Session. Only a target without the
+    // bundled shell leaves it unavailable; that never blocks the app.
+    if let Err(error) = terminal_options().and_then(|options| backend.configure_terminal(options)) {
+        eprintln!("DL terminal unavailable: {error:#}");
     }
     Ok(backend)
 }
 
-fn data_dir() -> Result<Option<PathBuf>> {
+fn terminal_options() -> Result<dl_backend::TerminalOptions> {
+    // Built and embedded by build.rs for this target and profile.
+    const BASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dl-bash"));
+    let home = directories::BaseDirs::new().context("找不到用户目录")?;
+    Ok(dl_backend::TerminalOptions {
+        bash_image: BASH,
+        runtime_reads: runtime_reads(),
+        general_root: home.home_dir().join(".daat-locus"),
+    })
+}
+
+/// System libraries the bundled shell needs at run time, read-only.
+fn runtime_reads() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let paths = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let paths = ["/usr/lib", "/System/Library"].map(PathBuf::from);
+    #[cfg(windows)]
+    let paths = std::env::var_os("SystemRoot").map(PathBuf::from);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let paths: [PathBuf; 0] = [];
+    let mut reads: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| path.canonicalize().ok())
+        .collect();
+    reads.sort();
+    reads.dedup();
+    reads
+}
+
+pub(crate) fn data_dir() -> Result<Option<PathBuf>> {
     let mode = std::env::var_os("DL_IN_MEMORY");
     if mode.as_deref().is_some_and(|v| v == "1") {
         return Ok(None);
@@ -88,6 +101,7 @@ pub struct LocalApp {
 pub(crate) struct ConversationRevision {
     pub messages: u64,
     pub terminal: u64,
+    pub preview: u64,
 }
 
 pub(crate) fn conversation_updates()
@@ -101,6 +115,10 @@ pub(crate) fn conversation_updates()
     .flatten()
 }
 
+const GITHUB_REFRESH: Duration = Duration::from_secs(300);
+/// How soon a new session gets the app-wide MCP server.
+const MCP_ATTACH: Duration = Duration::from_secs(2);
+
 fn drive_backend(
     backend: &Arc<Mutex<Backend>>,
     updates: watch::Sender<ConversationRevision>,
@@ -110,15 +128,44 @@ fn drive_backend(
         .name("dl-backend".into())
         .spawn(move || {
             let mut published = dl_backend::TerminalRevision::default();
+            let mut preview = 0;
             let mut error = None;
+            let mut polled = None::<std::time::Instant>;
+            let (github_tx, github_rx) = std::sync::mpsc::channel();
+            let mut attached = std::time::Instant::now();
             loop {
-                let (messages, terminal) = {
+                let (messages, terminal, streamed) = {
                     let Some(backend) = backend.upgrade() else {
                         break;
                     };
                     let Ok(mut backend) = backend.lock() else {
                         break;
                     };
+                    if polled.is_none_or(|last| last.elapsed() >= GITHUB_REFRESH) {
+                        polled = Some(std::time::Instant::now());
+                        let tx = github_tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("dl-github-refresh".into())
+                            .spawn(move || {
+                                let _ = tx.send(crate::connections::refresh_github_token());
+                            });
+                    }
+                    match github_rx.try_recv() {
+                        Ok(Ok(Some(refresh))) => {
+                            if let Err(error) =
+                                crate::connections::apply_github_refresh(&mut backend, refresh)
+                            {
+                                eprintln!("DL GitHub authorization: {error:#}");
+                            }
+                        }
+                        Ok(Err(error)) => eprintln!("DL GitHub authorization: {error:#}"),
+                        _ => {}
+                    }
+                    if attached.elapsed() >= MCP_ATTACH {
+                        attached = std::time::Instant::now();
+                        crate::connections::ensure_mcp(&mut backend);
+                        crate::connections::ensure_notices(&mut backend);
+                    }
                     let messages = if backend.needs_pump() {
                         match backend.pump() {
                             Ok((changed, _)) => {
@@ -137,15 +184,22 @@ fn drive_backend(
                     } else {
                         false
                     };
-                    (messages, backend.terminal_revision())
+                    (
+                        messages,
+                        backend.terminal_revision(),
+                        backend.stream_preview_revision(),
+                    )
                 };
                 let terminal_changed = published != terminal;
                 published = terminal;
-                if messages || terminal_changed {
+                let preview_changed = preview != streamed;
+                preview = streamed;
+                if messages || terminal_changed || preview_changed {
                     updates.send_modify(|revision| {
                         revision.messages = revision.messages.wrapping_add(u64::from(messages));
                         revision.terminal =
                             revision.terminal.wrapping_add(u64::from(terminal_changed));
+                        revision.preview = streamed;
                     });
                 }
                 std::thread::sleep(Duration::from_millis(33));
@@ -159,6 +213,7 @@ impl LocalApp {
         let conversation = watch::channel(ConversationRevision::default()).0;
         let opened = open_backend().and_then(|mut backend| {
             backend.activate()?;
+            crate::connections::apply_all(&mut backend);
             let directory = snapshot(&mut backend)?;
             let backend = Arc::new(Mutex::new(backend));
             drive_backend(&backend, conversation.clone())?;
@@ -271,6 +326,7 @@ impl Plugin for LocalApp {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
             backend.activate()?;
+            crate::connections::apply_all(&mut backend);
             snapshot(&mut backend)
         })();
         self.active = result.is_ok();

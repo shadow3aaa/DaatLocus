@@ -19,7 +19,7 @@ pub enum Access {
 #[derive(Clone, Debug)]
 pub struct Grant {
     pub path: PathBuf,
-    /// Write permission includes read permission.
+    /// Write permission includes read permission; read grants do not add writes.
     pub access: Access,
 }
 
@@ -28,6 +28,9 @@ pub struct Policy {
     pub grants: Vec<Grant>,
     pub exclusions: Vec<PathBuf>,
     pub read_only: bool,
+    /// Permit ordinary host-file reads and execution without a path grant.
+    /// This does not bypass host permissions or permit writes.
+    pub host_reads: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +139,7 @@ enum Rule<'a> {
 
 struct Plan {
     grants: Vec<Scope>,
+    host_reads: bool,
     #[cfg(any(windows, target_os = "macos"))]
     exclusions: Vec<Object>,
     image: Object,
@@ -179,9 +183,14 @@ impl Plan {
         {
             return Err(invalid("Sandbox grants intersect an exclusion"));
         }
+        if policy.host_reads && !exclusions.is_empty() {
+            return Err(invalid("Host-read sandbox does not accept read exclusions"));
+        }
         let image = Object::resolve(&invocation.executable)?;
         let cwd = Object::resolve(&invocation.directory)?;
-        let readable = |object: &Object| grants.iter().any(|g| g.object.covers(&object.path));
+        let readable = |object: &Object| {
+            policy.host_reads || grants.iter().any(|g| g.object.covers(&object.path))
+        };
         if image.directory
             || !cwd.directory
             || !readable(&image)
@@ -189,11 +198,12 @@ impl Plan {
             || invocation.args.iter().any(|arg| arg.contains('\0'))
         {
             return Err(invalid(
-                "Sandbox requires a granted executable and working directory, and valid arguments",
+                "Sandbox requires an accessible executable and working directory, and valid arguments",
             ));
         }
         Ok(Self {
             grants,
+            host_reads: policy.host_reads,
             #[cfg(any(windows, target_os = "macos"))]
             exclusions,
             image,

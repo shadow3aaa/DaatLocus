@@ -1,7 +1,9 @@
+mod agent_activity;
 mod ambient;
 mod app;
 mod appearance;
 mod composer;
+mod connections;
 mod conversation;
 mod fonts;
 mod host;
@@ -10,6 +12,8 @@ mod providers;
 pub mod res;
 mod settings;
 mod sidebar;
+mod timeline;
+mod workers_panel;
 
 use tessera_ui::EntryPoint;
 

@@ -366,7 +366,7 @@ open WorkspaceHandoff (Authority Installation Prepared Volatile mayOpen)
 
 inductive Operation where
   | status | sessions | newSession | submit | cancelTask | advance | task | prepare | handoff
-  | configureGithub | pollGithub | githubPollStatus | setGithubReadGrant
+  | configureGithub | pollGithub | githubPollStatus
   | activate | workerPermissionReviews | reviewWorkerPermission | setWorkerAutoReview | deleteWorker
   | githubCommentHead | approveGithubComment | startGithubComment | advanceGithubComment | githubCommentStatus
   | conversationNotices

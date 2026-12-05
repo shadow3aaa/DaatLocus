@@ -8,8 +8,8 @@ use crate::device_daemon as device;
 use crate::watchdog;
 use crate::{
     Actor, AppConfig, Backend, ExecutionController, ExecutionLease, GithubCommentProgress,
-    GithubCommentTarget, PermissionApplication, PermissionOperation, Phase, Request, Session,
-    SessionBinding, store::Store,
+    GithubCommentTarget, PermissionApplication, Phase, Request, Session, SessionBinding,
+    store::Store,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -76,7 +76,6 @@ pub enum Command {
     },
     SetWorkerAutoReview {
         core: Actor,
-        policy_operation: PermissionOperation,
         enabled: bool,
     },
     DeleteWorker {
@@ -95,12 +94,6 @@ pub enum Command {
     GithubPollStatus {
         core: Actor,
         connection: u64,
-    },
-    SetGithubReadGrant {
-        core: Actor,
-        worker: Actor,
-        scope: crate::GithubReadScope,
-        enabled: bool,
     },
     GithubCommentHead {
         core: Actor,
@@ -237,9 +230,6 @@ pub enum Reply {
     GithubPollStarted,
     GithubPollStatus {
         status: Option<crate::GithubPollStatus>,
-    },
-    GithubReadGrant {
-        changed: bool,
     },
     GithubCommentHead {
         draft: Option<GithubCommentDraft>,
@@ -815,12 +805,8 @@ fn apply(backend: &mut Backend, request: WireRequest) -> Result<Reply> {
         ReviewWorkerPermission { core, id, approve } => Reply::WorkerPermissionReviewed {
             approved: backend.review_worker_permission(core, id, approve)?,
         },
-        SetWorkerAutoReview {
-            core,
-            policy_operation,
-            enabled,
-        } => {
-            backend.set_worker_auto_review(core, policy_operation, enabled)?;
+        SetWorkerAutoReview { core, enabled } => {
+            backend.set_worker_auto_review(core, enabled)?;
             Reply::WorkerAutoReviewSet
         }
         DeleteWorker { core, worker } => Reply::WorkerDeleted {
@@ -1063,14 +1049,6 @@ fn apply(backend: &mut Backend, request: WireRequest) -> Result<Reply> {
                     backend.start_github_poll(core, connection)?;
                     Reply::GithubPollStarted
                 }
-                SetGithubReadGrant {
-                    core,
-                    worker,
-                    scope,
-                    enabled,
-                } => Reply::GithubReadGrant {
-                    changed: backend.set_worker_github_read(core, worker, scope, enabled)?,
-                },
                 Advance => {
                     let (changed, _) = backend.pump_execution(true)?;
                     Reply::Advanced {

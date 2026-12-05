@@ -10,14 +10,13 @@ use tessera_components::{
     md3::{
         bottom_sheet::{BottomSheetController, bottom_sheet},
         button::{ButtonVariant, button},
-        button_groups::{ButtonGroupsController, ButtonGroupsStyle, button_groups},
         card::{CardColors, CardDefaults, card},
         dialog::{basic_dialog, dialog},
         icon::icon,
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
         loading_indicator::loading_indicator,
         material_icons::{filled, outlined},
-        menus::{MenuController, MenuDefaults, MenuPosition, menu_anchor},
+        menus::{MenuController, MenuDefaults, MenuPlacement, MenuPosition, menu_anchor},
         slider::{SliderSize, slider},
         surface::surface,
         switch::switch,
@@ -32,8 +31,10 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
+use tessera_ui::modifier::FocusModifierExt as _;
 use tessera_ui::{
-    Asset, Callback, CallbackWith, Color, Dp, Modifier, RenderSlotWith, State,
+    Asset, AxisConstraint, Callback, CallbackWith, Color, Dp, LayoutCoordinates, Modifier,
+    RenderSlotWith, State,
     accesskit::{Role, Toggled},
     launch, remember, tessera, use_context, with_frame_time,
 };
@@ -47,16 +48,26 @@ struct Choice {
 }
 
 #[derive(Clone, PartialEq)]
-struct Defaults {
+pub(crate) struct Defaults {
     choices: Arc<Vec<Choice>>,
     chat: String,
     fast: Option<String>,
-    budget: ReasoningBudget,
-    budget_available: bool,
+    worker: Option<String>,
+    fast_budget: Option<ReasoningBudget>,
+    worker_budget: Option<ReasoningBudget>,
+    tiers: Arc<[Vec<ReasoningBudget>; 3]>,
+    pub(crate) chat_budget: Option<ReasoningBudget>,
+    pub(crate) chat_budget_available: bool,
     auto_title: bool,
 }
 
-fn load(backend: &dl_backend::Backend) -> Defaults {
+impl Defaults {
+    pub(crate) fn chat_levels(&self) -> Vec<ReasoningBudget> {
+        self.tiers[0].clone()
+    }
+}
+
+pub(crate) fn load(backend: &dl_backend::Backend) -> Defaults {
     let config = backend.config();
     let choices = config
         .models
@@ -89,66 +100,34 @@ fn load(backend: &dl_backend::Backend) -> Defaults {
         choices: Arc::new(choices),
         chat: config.main_model.clone(),
         fast: config.fast_model.clone(),
-        budget: config.fast_reasoning,
-        budget_available: config.fast_supports_reasoning(),
+        worker: config.worker_model.clone(),
+        fast_budget: config.fast_reasoning,
+        worker_budget: config.worker_reasoning,
+        tiers: Arc::new([
+            config.reasoning_options(&config.main_model),
+            config.reasoning_options(config.worker_model.as_deref().unwrap_or(&config.main_model)),
+            config.reasoning_options(config.fast_model.as_deref().unwrap_or(&config.main_model)),
+        ]),
+        chat_budget: config.chat_reasoning,
+        chat_budget_available: config.chat_supports_reasoning(),
         auto_title: config.auto_title,
     }
 }
 
-#[tessera]
-pub(super) fn default_models_content(prompts: State<bool>) {
-    let tabs = remember(|| {
-        let mut tabs = ButtonGroupsController::new();
-        tabs.set_selected(usize::from(prompts.get()), true);
-        tabs
-    });
-    let group = button_groups()
-        .modifier(Modifier::new().fill_max_width())
-        .controller(tabs)
-        .style(ButtonGroupsStyle::Connected)
-        .variant(ButtonVariant::Filled)
-        .selection_required(true);
-    group.child(
-        || text(I18N.text("default-models-tab-models")),
-        move |selected| {
-            if selected {
-                prompts.set(false);
-            }
-        },
-    );
-    group.child(
-        || text(I18N.text("default-models-tab-prompts")),
-        move |selected| {
-            if selected {
-                prompts.set(true);
-            }
-        },
-    );
-    spacer().modifier(Modifier::new().height(Dp(16.0)));
-    if prompts.get() {
-        prompts_form();
-    } else {
-        models_form();
-    }
-}
-
-fn prompt_labels(kind: Option<PromptKind>) -> (&'static str, &'static str) {
+fn prompt_labels(kind: PromptKind) -> (&'static str, Option<&'static str>) {
     match kind {
-        Some(PromptKind::Main) => ("default-prompts-main", "default-prompts-main-description"),
-        Some(PromptKind::Worker) => (
-            "default-prompts-worker",
-            "default-prompts-worker-description",
-        ),
-        Some(PromptKind::Title) => ("default-prompts-title", "default-prompts-title-description"),
-        None => (
+        PromptKind::Main => ("default-prompts-main", None),
+        PromptKind::Worker => ("default-prompts-worker", None),
+        PromptKind::Title => ("default-prompts-title", None),
+        PromptKind::Review => (
             "default-prompts-review",
-            "default-prompts-review-description",
+            Some("default-prompts-review-description"),
         ),
     }
 }
 
 #[tessera]
-fn prompts_form() {
+pub(super) fn prompts_form() {
     let data = remember(|| with_backend(|backend| Ok(backend.config().prompts.clone())).ok());
     let editing = remember(|| None::<PromptKind>);
     let Some(settings) = data.get() else {
@@ -157,16 +136,16 @@ fn prompts_form() {
     };
     settings_group_rows(vec![
         RenderSlotWith::new(move |shape| {
-            prompt_row(shape, editing).kind(PromptKind::Main);
+            prompt_row(shape, PromptKind::Main, editing);
         }),
         RenderSlotWith::new(move |shape| {
-            prompt_row(shape, editing).kind(PromptKind::Worker);
+            prompt_row(shape, PromptKind::Worker, editing);
         }),
         RenderSlotWith::new(move |shape| {
-            prompt_row(shape, editing).kind(PromptKind::Title);
+            prompt_row(shape, PromptKind::Title, editing);
         }),
         RenderSlotWith::new(move |shape| {
-            prompt_row(shape, editing);
+            prompt_row(shape, PromptKind::Review, editing);
         }),
     ]);
     if let Some(kind) = editing.get() {
@@ -175,10 +154,10 @@ fn prompts_form() {
 }
 
 #[tessera]
-fn prompt_row(shape: Shape, kind: Option<PromptKind>, editing: State<Option<PromptKind>>) {
+fn prompt_row(shape: Shape, kind: PromptKind, editing: State<Option<PromptKind>>) {
     let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
     let (title, description) = prompt_labels(kind);
-    let row = list_item()
+    list_item()
         .shape(shape)
         .min_height(Dp(64.0))
         .modifier(Modifier::new().fill_max_width())
@@ -188,12 +167,9 @@ fn prompt_row(shape: Shape, kind: Option<PromptKind>, editing: State<Option<Prom
             ..ListItemDefaults::colors(&scheme)
         })
         .headline(I18N.text(title))
-        .supporting_text(I18N.text(description))
-        .enabled(kind.is_some());
-    if let Some(kind) = kind {
-        row.on_click(move || editing.set(Some(kind)))
-            .trailing(|| icon().painter(outlined::CHEVRON_RIGHT_SVG));
-    }
+        .supporting_text_optional(description.map(|key| I18N.text(key)))
+        .on_click(move || editing.set(Some(kind)))
+        .trailing(|| icon().painter(outlined::CHEVRON_RIGHT_SVG));
 }
 
 #[tessera]
@@ -203,7 +179,7 @@ fn prompt_dialog(
     editing: State<Option<PromptKind>>,
     data: State<Option<PromptSettings>>,
 ) {
-    let (title, _) = prompt_labels(Some(kind));
+    let (title, _) = prompt_labels(kind);
     let editor = remember(|| {
         let mut controller = TextInputController::new(Dp(16.0), Some(Dp(24.0)));
         controller.set_text(settings.editable_text(kind));
@@ -269,10 +245,9 @@ fn prompt_dialog(
 }
 
 #[tessera]
-fn models_form() {
+pub(super) fn models_form() {
     let data = remember(|| with_backend(|backend| Ok(load(backend))).ok());
     let failed = remember(|| false);
-    let budget_sheet_controller = remember(|| BottomSheetController::new(false));
     let Some(defaults) = data.get() else {
         save_error(I18N.text("default-models-load-error"));
         return;
@@ -290,21 +265,14 @@ fn models_form() {
         }
     });
     let chat = defaults.clone();
+    let worker = defaults.clone();
     let fast = defaults.clone();
     settings_group_rows(vec![
-        RenderSlotWith::new(move |shape| model_card(shape, false, chat.clone(), update)),
-        RenderSlotWith::new(move |shape| model_card(shape, true, fast.clone(), update)),
-    ]);
-    spacer().modifier(Modifier::new().height(Dp(12.0)));
-    settings_group_rows(vec![
+        RenderSlotWith::new(move |shape| model_card(shape, ModelRole::Chat, chat.clone(), update)),
         RenderSlotWith::new(move |shape| {
-            budget_row(
-                shape,
-                defaults.budget,
-                defaults.budget_available,
-                budget_sheet_controller,
-            );
+            model_card(shape, ModelRole::Worker, worker.clone(), update)
         }),
+        RenderSlotWith::new(move |shape| model_card(shape, ModelRole::Fast, fast.clone(), update)),
         RenderSlotWith::new(move |shape| {
             title_row(
                 shape,
@@ -317,12 +285,13 @@ fn models_form() {
     if failed.get() {
         save_error(I18N.text("default-models-save-error"));
     }
-    budget_sheet(
-        budget_sheet_controller,
-        defaults.budget,
-        defaults.budget_available,
-        update,
-    );
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelRole {
+    Chat,
+    Worker,
+    Fast,
 }
 
 #[tessera]
@@ -339,7 +308,7 @@ fn save_error(label: String) {
 #[tessera]
 fn model_card(
     shape: Shape,
-    fast: bool,
+    role: ModelRole,
     defaults: Defaults,
     update: CallbackWith<ModelDefaultUpdate>,
 ) {
@@ -347,18 +316,28 @@ fn model_card(
     let scheme = &theme.color_scheme;
     let background = scheme.primary_container;
     let foreground = scheme.on_primary_container;
-    let (label, description, asset) = if fast {
-        (
+    let (label, description, asset, index, depth) = match role {
+        ModelRole::Fast => (
             "default-models-fast",
-            "default-models-fast-description",
+            Some("default-models-fast-description"),
             outlined::BOLT_SVG,
-        )
-    } else {
-        (
+            2,
+            defaults.fast_budget,
+        ),
+        ModelRole::Worker => (
+            "default-models-worker",
+            Some("default-models-worker-description"),
+            outlined::SMART_TOY_SVG,
+            1,
+            defaults.worker_budget,
+        ),
+        ModelRole::Chat => (
             "default-models-chat",
-            "default-models-chat-description",
+            None,
             outlined::CHAT_BUBBLE_OUTLINE_SVG,
-        )
+            0,
+            defaults.chat_budget,
+        ),
     };
     card()
         .filled()
@@ -384,21 +363,36 @@ fn model_card(
                                 .children(move || {
                                     let theme = use_context::<MaterialTheme>().unwrap().get();
                                     text(I18N.text(label)).style(theme.typography.title_medium);
-                                    text(I18N.text(description))
-                                        .style(theme.typography.body_medium)
-                                        .color(theme.color_scheme.on_surface_variant);
+                                    if let Some(key) = description {
+                                        text(I18N.text(key))
+                                            .style(theme.typography.body_medium)
+                                            .color(theme.color_scheme.on_surface_variant);
+                                    }
                                 });
                         });
                     spacer().modifier(Modifier::new().height(Dp(12.0)));
-                    model_picker(fast, defaults.clone(), update);
+                    model_picker(role == ModelRole::Fast, defaults.clone(), update)
+                        .worker(role == ModelRole::Worker);
+                    role_budget(role, defaults.tiers.clone(), index, update).budget_optional(depth);
                 });
         });
 }
 
 #[tessera]
-fn model_picker(fast: bool, defaults: Defaults, update: CallbackWith<ModelDefaultUpdate>) {
+pub(crate) fn model_picker(
+    fast: bool,
+    defaults: Defaults,
+    update: CallbackWith<ModelDefaultUpdate>,
+    compact: Option<bool>,
+    worker: Option<bool>,
+) {
+    let compact = compact.unwrap_or(false);
+    let worker = worker.unwrap_or(false);
     let menu = remember(MenuController::new);
-    let selected = if fast {
+    let coordinates = remember(LayoutCoordinates::default);
+    let selected = if worker {
+        defaults.worker
+    } else if fast {
         defaults.fast
     } else {
         Some(defaults.chat)
@@ -412,82 +406,125 @@ fn model_picker(fast: bool, defaults: Defaults, update: CallbackWith<ModelDefaul
     let label = found.map(|entry| entry.name.clone()).unwrap_or_else(|| {
         I18N.text(if empty {
             "default-models-none"
-        } else if fast {
+        } else if fast || worker {
             "default-models-follow-chat"
         } else {
             "default-models-choose-chat"
         })
     });
     let options = defaults.choices;
-    menu_anchor()
-        .controller(menu)
+    let popup = menu_anchor().controller(menu);
+    if compact {
+        popup
+            .window_anchor(coordinates)
+            .placement(MenuPlacement::AboveEnd);
+    }
+    popup
         .anchor_content(move || {
             let label = label.clone();
+            let modifier = if compact {
+                Modifier::new().on_layout_coordinates(move |coords| {
+                    coordinates.set_if_changed(coords);
+                })
+            } else {
+                Modifier::new().fill_max_width()
+            };
             let anchor = button()
                 .variant(ButtonVariant::Tonal)
-                .modifier(Modifier::new().fill_max_width())
+                .modifier(modifier)
                 .enabled(!empty)
-                .accessibility_label(I18N.text(if fast {
-                    "default-models-choose-fast"
+                .accessibility_label(if compact {
+                    I18N.format("composer-model", [("name", label.clone().into())])
                 } else {
-                    "default-models-choose-chat"
-                }))
-                .trailing_icon(|| icon().painter(filled::EXPAND_MORE_SVG))
+                    I18N.text(if worker {
+                        "default-models-choose-worker"
+                    } else if fast {
+                        "default-models-choose-fast"
+                    } else {
+                        "default-models-choose-chat"
+                    })
+                })
                 .on_click(move || menu.with_mut(MenuController::open));
-            if let Some((asset, colored)) = art {
-                anchor.leading_icon(move || {
-                    let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
-                    icon()
-                        .painter(asset)
-                        .tint(if colored {
-                            Color::WHITE
-                        } else {
-                            scheme.on_secondary_container
-                        })
-                        .tint_mode(if colored {
-                            TintMode::Multiply
-                        } else {
-                            TintMode::Solid
-                        });
-                });
+            if !compact {
+                anchor.trailing_icon(|| icon().painter(filled::EXPAND_MORE_SVG));
             }
-            anchor.child(move || text(label.clone()).single_line(true));
+            if let Some((asset, colored)) = art {
+                anchor.leading_icon(move || model_art(asset, colored));
+            } else if compact {
+                anchor.leading_icon(|| icon().painter(outlined::SMART_TOY_SVG));
+            }
+            anchor.child(move || {
+                let name = text(label.clone()).single_line(true);
+                if compact {
+                    name.modifier(Modifier::new().constrain(
+                        Some(AxisConstraint::new(0.into(), Some(Dp(152.0).into()))),
+                        None,
+                    ));
+                }
+            });
         })
         .menu_content(move |_| {
-            if fast {
-                default_choice(
+            if fast || worker {
+                menu_choice(
                     menu,
                     I18N.text("default-models-follow-chat"),
                     selected.is_none(),
-                    move || update.call(ModelDefaultUpdate::Fast(None)),
+                    move || {
+                        update.call(if worker {
+                            ModelDefaultUpdate::Worker(None)
+                        } else {
+                            ModelDefaultUpdate::Fast(None)
+                        })
+                    },
                 );
             }
             for item in options.iter() {
                 let key = item.key.clone();
-                default_choice(
+                menu_choice(
                     menu,
                     item.name.clone(),
                     selected.as_ref() == Some(&key),
                     move || {
-                        update.call(if fast {
+                        update.call(if worker {
+                            ModelDefaultUpdate::Worker(Some(key.clone()))
+                        } else if fast {
                             ModelDefaultUpdate::Fast(Some(key.clone()))
                         } else {
                             ModelDefaultUpdate::Chat(key.clone())
                         })
                     },
                 )
-                .supporting_text(item.provider.clone());
+                .supporting_text(item.provider.clone())
+                .art_optional(item.art);
             }
         });
 }
 
 #[tessera]
-fn default_choice(
+fn model_art(asset: Asset, colored: bool) {
+    let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
+    icon()
+        .painter(asset)
+        .tint(if colored {
+            Color::WHITE
+        } else {
+            scheme.on_secondary_container
+        })
+        .tint_mode(if colored {
+            TintMode::Multiply
+        } else {
+            TintMode::Solid
+        });
+}
+
+#[tessera]
+pub(crate) fn menu_choice(
     menu: State<MenuController>,
     label: String,
     selected: bool,
     choose: Callback,
     supporting_text: Option<String>,
+    art: Option<(Asset, bool)>,
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let ink = theme.color_scheme.on_surface;
@@ -531,6 +568,10 @@ fn default_choice(
                 .children(move || {
                     let label = label.clone();
                     let supporting_text = supporting_text.clone();
+                    if let Some((asset, colored)) = art {
+                        model_art(asset, colored);
+                        spacer().modifier(Modifier::new().width(Dp(12.0)));
+                    }
                     column()
                         .modifier(Modifier::new().weight(1.0))
                         .children(move || {
@@ -557,54 +598,71 @@ fn default_choice(
 }
 
 #[tessera]
-fn budget_row(
-    shape: Shape,
-    budget: ReasoningBudget,
-    available: bool,
-    sheet: State<BottomSheetController>,
+fn role_budget(
+    role: ModelRole,
+    budget: Option<ReasoningBudget>,
+    tiers: Arc<[Vec<ReasoningBudget>; 3]>,
+    index: usize,
+    update: CallbackWith<ModelDefaultUpdate>,
 ) {
     let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
-    let value_label = available.then(|| budget_label(budget));
-    list_item()
-        .shape(shape)
-        .min_height(Dp(64.0))
-        .modifier(Modifier::new().fill_max_width())
-        .vertical_alignment(ListItemVerticalAlignment::Center)
-        .colors(ListItemColors {
-            container_color: scheme.surface_container_lowest,
-            ..ListItemDefaults::colors(&scheme)
+    let menu = remember(MenuController::new);
+    let available = !tiers[index].is_empty();
+    let value = if available {
+        budget_value(budget)
+    } else {
+        I18N.text("default-models-budget-unsupported")
+    };
+    menu_anchor()
+        .controller(menu)
+        .anchor_content(move || {
+            list_item()
+                .modifier(Modifier::new().fill_max_width())
+                .min_height(Dp(48.0))
+                .colors(ListItemColors {
+                    container_color: scheme.surface_container_lowest,
+                    ..ListItemDefaults::colors(&scheme)
+                })
+                .headline(I18N.text("default-models-budget"))
+                .enabled(available)
+                .accessibility_description(value.clone())
+                .trailing({
+                    let value = value.clone();
+                    move || text(value.clone())
+                })
+                .on_click(move || menu.with_mut(MenuController::open));
         })
-        .enabled(available)
-        .accessibility_label(I18N.text("default-models-budget"))
-        .accessibility_description_optional(value_label.clone())
-        .headline(I18N.text("default-models-budget"))
-        .on_click(move || sheet.with_mut(BottomSheetController::open))
-        .trailing(move || {
-            let value_label = value_label.clone();
-            row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .children(move || {
-                    budget_mark(budget, available, Dp(40.0));
-                    if let Some(label) = &value_label {
-                        spacer().modifier(Modifier::new().width(Dp(8.0)));
-                        text(label.clone());
-                    }
+        .menu_content(move |_| {
+            for next in std::iter::once(None).chain(tiers[index].iter().copied().map(Some)) {
+                menu_choice(menu, budget_value(next), budget == next, move || {
+                    update.call(match role {
+                        ModelRole::Chat => ModelDefaultUpdate::ChatReasoning(next),
+                        ModelRole::Worker => ModelDefaultUpdate::WorkerReasoning(next),
+                        ModelRole::Fast => ModelDefaultUpdate::FastReasoning(next),
+                    })
                 });
+            }
         });
 }
 
 #[tessera]
-fn budget_sheet(
+pub(crate) fn budget_sheet(
     sheet: State<BottomSheetController>,
-    budget: ReasoningBudget,
+    budget: Option<ReasoningBudget>,
     available: bool,
-    update: CallbackWith<ModelDefaultUpdate>,
+    update: CallbackWith<Option<ReasoningBudget>>,
+    provider_default: Option<bool>,
+    levels: Option<Vec<ReasoningBudget>>,
 ) {
+    let extra = usize::from(provider_default.unwrap_or(false));
+    let levels = Arc::new(levels.unwrap_or_else(|| ReasoningBudget::ALL.to_vec()));
+    let last = (levels.len() + extra).saturating_sub(1);
     bottom_sheet(sheet)
         .accessibility_label(I18N.text("default-models-budget"))
         .bottom_sheet_content(move || {
             let scheme = use_context::<MaterialTheme>().unwrap().get();
-            let current = budget;
+            let current = budget.filter(|b| levels.contains(b));
+            let levels = levels.clone();
             column()
                 .modifier(
                     Modifier::new()
@@ -622,30 +680,41 @@ fn budget_sheet(
                                         .style(scheme.typography.title_medium)
                                         .color(scheme.color_scheme.on_surface_variant);
                                     spacer().modifier(Modifier::new().height(Dp(8.0)));
-                                    text(budget_label(current))
+                                    text(budget_value(current))
                                         .style(scheme.typography.headline_large)
                                         .color(scheme.color_scheme.on_surface);
                                 });
                             spacer().modifier(Modifier::new().width(Dp(12.0)));
-                            budget_mark(current, available, Dp(96.0));
+                            budget_mark(current.unwrap_or_default(), available, Dp(96.0));
                         });
                     spacer().modifier(Modifier::new().height(Dp(28.0)));
-                    let index = budget_index(current);
-                    slider(index as f32 / 5.0)
-                        .modifier(Modifier::new().fill_max_width())
-                        .size(SliderSize::Medium)
-                        .steps(4)
-                        .accessibility_label(I18N.text("default-models-budget-adjust"))
-                        .value_label(budget_label(current))
-                        .on_change(move |value| {
-                            let next = ReasoningBudget::ALL
-                                [(value * 5.0).round().clamp(0.0, 5.0) as usize];
-                            if next != current {
-                                update.call(ModelDefaultUpdate::Reasoning(next));
-                            }
-                        });
+                    let levels = levels.clone();
+                    let index = current
+                        .and_then(|budget| levels.iter().position(|&level| level == budget))
+                        .map_or(0, |i| i + extra);
+                    if last > 0 {
+                        slider(index as f32 / last as f32)
+                            .modifier(Modifier::new().fill_max_width())
+                            .size(SliderSize::Medium)
+                            .steps(last - 1)
+                            .accessibility_label(I18N.text("default-models-budget-adjust"))
+                            .value_label(budget_value(current))
+                            .on_change(move |value| {
+                                let step =
+                                    (value * last as f32).round().clamp(0.0, last as f32) as usize;
+                                let next =
+                                    step.checked_sub(extra).and_then(|i| levels.get(i).copied());
+                                if available && next != current {
+                                    update.call(next);
+                                }
+                            });
+                    }
                 });
         });
+}
+
+pub(crate) fn budget_value(budget: Option<ReasoningBudget>) -> String {
+    budget.map_or_else(|| I18N.text("composer-budget-provider"), budget_label)
 }
 
 fn budget_label(budget: ReasoningBudget) -> String {

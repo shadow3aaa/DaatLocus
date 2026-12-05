@@ -20,13 +20,14 @@ mod native_read;
 mod native_router;
 mod native_router_read;
 mod native_terminal;
+mod native_timer;
 mod notice;
 mod permission;
 pub mod portable_execution;
 pub mod postmark;
-pub use permission::{
-    PermissionApplication, PermissionOperation, PermissionResource, PermissionScope,
-};
+mod stream_preview;
+mod trace;
+pub use permission::{PermissionApplication, PermissionResource, PermissionScope};
 mod opencode_identity;
 mod prompts;
 mod provider_auth;
@@ -51,8 +52,13 @@ pub use config::{
 pub use deployment::{ExecutionController, ExecutionLease};
 pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};
+pub use github::automation::{GithubEventSettings, GithubEventTask, GithubPullFilter};
 pub use github::comment::{GithubCommentProgress, GithubCommentTarget};
-pub use github::read::{GithubReadOperation, GithubReadScope};
+pub use github::read::{GithubReadOperation, GithubReadScope, GithubReadState};
+pub use github::write::{
+    GithubIssueState, GithubMergeMethod, GithubWriteDraft, GithubWriteOperation,
+    GithubWriteReceipt, GithubWriteStatus,
+};
 pub use github::{GithubIngressOptions, GithubIngressReport, GithubPollStatus};
 pub use header_template::{SESSION as HEADER_TEMPLATE_SESSION, TOKENS as HEADER_TEMPLATE_TOKENS};
 pub use kernel::{
@@ -61,7 +67,7 @@ pub use kernel::{
 };
 use kernel::{Event, Resources};
 pub use mcp::{
-    McpApplication, McpCallStatus, McpCatalog, McpHttpOptions, McpReceipt, McpStdioOptions, McpTool,
+    McpCall, McpCallStatus, McpCatalog, McpHttpOptions, McpReceipt, McpStdioOptions, McpTool,
 };
 pub use model_discovery::{
     CatalogError, CatalogStage, CatalogTransport, DiscoveredModel, ModelCapability, ModelDiscovery,
@@ -83,6 +89,7 @@ pub use threads::{
     ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,
     ThreadTopic, Threads, WorkerInboxResult,
 };
+pub use trace::{TraceCall, TraceStep};
 pub use user_profile::{
     AvatarPreset, PreparedAvatar, ProfileAvatar, ProfileChange, UserProfile, UserProfileUpdate,
 };
@@ -109,7 +116,10 @@ pub enum MessageEditMode {
 pub enum ModelDefaultUpdate {
     Chat(String),
     Fast(Option<String>),
-    Reasoning(ReasoningBudget),
+    Worker(Option<String>),
+    FastReasoning(Option<ReasoningBudget>),
+    WorkerReasoning(Option<ReasoningBudget>),
+    ChatReasoning(Option<ReasoningBudget>),
     AutoTitle(bool),
 }
 
@@ -287,95 +297,13 @@ impl Backend {
         self.mcp_stdio.catalog(&self.store, core)
     }
 
-    pub fn request_mcp_stdio_call(
-        &mut self,
-        core: Actor,
-        worker: Actor,
-        epoch: u64,
-        revision: u64,
-        name: String,
-        arguments: serde_json::Value,
-        reason: &str,
-    ) -> Result<u64> {
-        self.request_mcp_call(core, worker, epoch, revision, name, arguments, reason)
+    /// One Worker MCP call and its receipt, if recorded in this Session.
+    pub fn mcp_call(&self, core: Actor, id: u64) -> Result<Option<McpCall>> {
+        mcp::call(&self.store, core, id)
     }
 
-    /// Register a request for a single exact MCP call; this does not send it.
-    pub fn request_mcp_call(
-        &mut self,
-        core: Actor,
-        worker: Actor,
-        epoch: u64,
-        revision: u64,
-        name: String,
-        arguments: serde_json::Value,
-        reason: &str,
-    ) -> Result<u64> {
-        self.mcp_stdio.apply(
-            &self.store,
-            core,
-            worker,
-            epoch,
-            revision,
-            name,
-            arguments,
-            reason,
-        )
-    }
-
-    pub fn review_mcp_stdio_call(
-        &mut self,
-        core: Actor,
-        id: u64,
-        approve: bool,
-    ) -> Result<Option<bool>> {
-        self.review_mcp_call(core, id, approve)
-    }
-
-    /// Review the original immutable application only, without invoking it.
-    pub fn review_mcp_call(&mut self, core: Actor, id: u64, approve: bool) -> Result<Option<bool>> {
-        self.mcp_stdio.review(&self.store, core, id, approve, false)
-    }
-
-    pub fn review_worker_mcp_stdio_call(
-        &mut self,
-        core: Actor,
-        id: u64,
-        approve: bool,
-    ) -> Result<Option<bool>> {
-        self.review_worker_mcp_call(core, id, approve)
-    }
-
-    /// Explicitly allow the Worker model to see the approved arguments and
-    /// call this exact invocation once. Approval never starts or resumes work.
-    pub fn review_worker_mcp_call(
-        &mut self,
-        core: Actor,
-        id: u64,
-        approve: bool,
-    ) -> Result<Option<bool>> {
-        self.mcp_stdio.review(&self.store, core, id, approve, true)
-    }
-
-    pub fn issue_mcp_stdio_call(&mut self, core: Actor, id: u64) -> Result<()> {
-        self.issue_mcp_call(core, id)
-    }
-
-    /// Delegate one already approved call to the peer. Poll its durable status
-    /// using `mcp_call`; `Issued` is not a receipt.
-    pub fn issue_mcp_call(&mut self, core: Actor, id: u64) -> Result<()> {
-        self.mcp_stdio.issue(&self.store, core, id)
-    }
-
-    pub fn mcp_stdio_call(&self, core: Actor, id: u64) -> Result<Option<McpApplication>> {
-        self.mcp_call(core, id)
-    }
-
-    pub fn mcp_call(&self, core: Actor, id: u64) -> Result<Option<McpApplication>> {
-        mcp::application(&self.store, core, id)
-    }
-
-    /// Explicit local host opt-in. Merely adding a project does not authorize it.
+    /// Install the trusted command runtime. Every active Session then gets its
+    /// own sandboxed workspace (DL.Terminal.workspace); there is no mode.
     pub fn configure_terminal(&mut self, options: TerminalOptions) -> Result<()> {
         self.store.configure_terminal(options)?;
         self.runner.stop_terminals();
@@ -399,24 +327,15 @@ impl Backend {
         id: u64,
         approve: bool,
     ) -> Result<Option<bool>> {
-        let generation = self.store.generation;
-        let runner = &self.runner;
-        self.store.review_permission(core, id, approve, |a| {
-            runner.permission_target_live(generation, a)
-        })
+        self.store.review_permission(core, id, approve)
     }
 
-    /// Persistent, default-off opt-in for one operation in one Session. An
-    /// enabled operation may send its requested scope and reason to the
+    /// Persistent, default-off opt-in for automatic write review in one Session.
+    /// When enabled, requests may send their scope and reason to the
     /// configured main model. Disabling fences in-flight review but does not
     /// revoke existing grants. No review runs a tool or resumes a task.
-    pub fn set_worker_auto_review(
-        &mut self,
-        core: Actor,
-        operation: PermissionOperation,
-        enabled: bool,
-    ) -> Result<()> {
-        self.store.set_auto_review(core, operation, enabled)
+    pub fn set_worker_auto_review(&mut self, core: Actor, enabled: bool) -> Result<()> {
+        self.store.set_auto_review(core, enabled)
     }
 
     /// Retire a Worker in this Session. Existing effects are not rolled back;
@@ -451,6 +370,31 @@ impl Backend {
             TerminalRevision::default()
         }
     }
+    /// The answer text received so far for a running main-agent request
+    /// (DL.StreamPreview.visible). It is never stored; the committed answer
+    /// replaces it.
+    pub fn stream_preview(&self, request: &Request) -> Option<(String, String)> {
+        self.runner
+            .previews
+            .lock()
+            .ok()
+            .and_then(|previews| previews.visible(request))
+    }
+
+    /// The request's recorded steps: reasoning, its duration, and each tool
+    /// call with its result once settled (DL.AgentTrace).
+    pub fn trace(&self, request: &Request) -> Result<Vec<TraceStep>> {
+        trace::steps(&self.store, request)
+    }
+
+    /// Changes whenever any stream preview changes.
+    pub fn stream_preview_revision(&self) -> u64 {
+        self.runner
+            .previews
+            .lock()
+            .map_or(0, |previews| previews.revision())
+    }
+
     /// Read offline metadata for this model using the saved provider's catalog.
     pub fn bundled_model(&self, provider: &str, id: &str) -> Option<DiscoveredModel> {
         self.config()
@@ -483,7 +427,17 @@ impl Backend {
                 );
                 next.fast_model = key;
             }
-            ModelDefaultUpdate::Reasoning(budget) => next.fast_reasoning = budget,
+            ModelDefaultUpdate::Worker(key) => {
+                anyhow::ensure!(
+                    key.as_ref()
+                        .is_none_or(|key| next.configured_model(key).is_some()),
+                    "Unknown worker model"
+                );
+                next.worker_model = key;
+            }
+            ModelDefaultUpdate::FastReasoning(budget) => next.fast_reasoning = budget,
+            ModelDefaultUpdate::WorkerReasoning(budget) => next.worker_reasoning = budget,
+            ModelDefaultUpdate::ChatReasoning(budget) => next.chat_reasoning = budget,
             ModelDefaultUpdate::AutoTitle(enabled) => next.auto_title = enabled,
         }
         self.save_config(next)?;
@@ -783,16 +737,48 @@ impl Backend {
         self.github.status(core, connection)
     }
 
-    /// Grant or revoke one exact read for a Worker. Never issues a request.
-    pub fn set_worker_github_read(
+    pub fn set_github_account(&mut self, token: Option<&str>) -> Result<()> {
+        anyhow::ensure!(
+            self.store.foreground
+                && matches!(self.execution_controller(), ExecutionController::Local(_)),
+            "GitHub account requires a local writer"
+        );
+        self.github.set_account(token)
+    }
+
+    pub fn github_write_drafts(&self, core: Actor) -> Result<Vec<GithubWriteDraft>> {
+        self.github.write_drafts(&self.store, core)
+    }
+
+    pub fn github_event_tasks(&self) -> Result<Vec<GithubEventTask>> {
+        github::automation::list(self.store.mcp_db())
+    }
+
+    pub fn save_github_event_task(
+        &mut self,
+        id: Option<u64>,
+        core: Actor,
+        settings: GithubEventSettings,
+    ) -> Result<()> {
+        github::automation::save(&self.store, id, core, settings)
+    }
+
+    pub fn pause_github_event_task(&mut self, id: u64, paused: bool) -> Result<bool> {
+        github::automation::pause(&self.store, id, paused)
+    }
+
+    pub fn remove_github_event_task(&mut self, id: u64) -> Result<bool> {
+        github::automation::remove(&self.store, id)
+    }
+
+    /// Explicit local owner action. Only the exact, still-current draft may be sent.
+    pub fn review_github_write(
         &mut self,
         core: Actor,
-        worker: Actor,
-        scope: GithubReadScope,
-        enabled: bool,
+        draft: &GithubWriteDraft,
+        approve: bool,
     ) -> Result<bool> {
-        self.github
-            .set_read_grant(&mut self.store, core, worker, scope, enabled)
+        self.github.review_write(&self.store, core, draft, approve)
     }
 
     /// Approve the exact text and PR identity for a pending comment at the
@@ -841,9 +827,10 @@ impl Backend {
         self.runner.notices.configure(core, options)
     }
 
-    /// Opt in to SMTP submission for a Session's fixed mailbox. Relay and
-    /// credentials stay in memory; disabling keeps the durable recipient and
-    /// cannot unsend an issued message. Supply options again after reopening.
+    /// Set or change SMTP submission for a Session. Relay and credentials stay
+    /// in memory; a pending notice uses the current recipient, an issued one
+    /// keeps its own. Disabling cannot unsend a message. Supply options again
+    /// after reopening.
     pub fn configure_smtp_notice(
         &mut self,
         core: Actor,
@@ -1154,6 +1141,74 @@ impl Backend {
         self.store.cancel_timer(core, id)
     }
 
+    pub fn pause_timer(&mut self, core: Actor, id: u64, paused: bool) -> Result<bool> {
+        anyhow::ensure!(
+            self.store.foreground && self.store.active_session(core),
+            "Timer requires an active Session"
+        );
+        timer::set_manual_pause(self.store.mcp_db(), core, id, paused)
+    }
+
+    pub fn edit_timer(
+        &mut self,
+        old_core: Actor,
+        id: u64,
+        core: Actor,
+        schedule: timer::Schedule,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.store.foreground
+                && self.store.active_session(old_core)
+                && self.store.active_session(core),
+            "Timer requires active Sessions"
+        );
+        anyhow::ensure!(
+            timer::edit(self.store.mcp_db(), old_core, id, core, schedule)?,
+            "Timer no longer exists"
+        );
+        Ok(())
+    }
+
+    pub fn session_reasoning(&self, core: Actor) -> Option<ReasoningBudget> {
+        self.store
+            .session_reasoning
+            .get(&core)
+            .copied()
+            .unwrap_or(self.store.config.chat_reasoning)
+    }
+
+    pub fn set_session_reasoning(
+        &mut self,
+        core: Actor,
+        budget: Option<ReasoningBudget>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.store.foreground && self.store.active_session(core),
+            "Chat reasoning requires an active Session"
+        );
+        if self.store.config.chat_reasoning == budget {
+            self.store.session_reasoning.remove(&core);
+        } else {
+            self.store.session_reasoning.insert(core, budget);
+        }
+        Ok(())
+    }
+
+    /// Schedules of this Session that can still fire, soonest first.
+    pub fn timers(&self, core: Actor) -> Result<Vec<timer::ScheduledTimer>> {
+        timer::list(self.store.mcp_db(), core)
+    }
+
+    /// Schedules of every Session that can still fire, soonest first.
+    pub fn all_timers(&self) -> Result<Vec<timer::TimerEntry>> {
+        timer::list_all(self.store.mcp_db())
+    }
+
+    /// Whether automatic review is opted in for one sandbox operation.
+    pub fn worker_auto_review(&self, core: Actor) -> Result<bool> {
+        permission::auto_review_enabled(self.store.mcp_db(), core)
+    }
+
     pub fn needs_pump(&self) -> bool {
         let s = &self.store;
         s.foreground
@@ -1162,6 +1217,7 @@ impl Backend {
                 || s.timer_due()
                 || self.mcp_stdio.needs_pump()
                 || self.github.needs_pump()
+                || self.github.automations_due(s)
                 || self.calendar.needs_pump(s)
                 || self.runner.idle_needs_pump(s)
                 || self.runner.team_needs_pump(s)

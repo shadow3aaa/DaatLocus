@@ -165,9 +165,10 @@ namespace StdioHost
 
 open AgentTool (Owner)
 
-/-- The first host slice is explicitly operated and does not grant model or
-    Router authority. One application authorizes one exact tool invocation,
-    including its argument object. Approval is not an execution command. -/
+/-- One tool invocation. A Worker call commits it as issued; there is no
+    separate review. The configured MCP server is a user-trusted external
+    boundary outside the terminal sandbox, so the connection itself is the
+    authorization and the arguments are checked only against its schema. -/
 structure Scope where
   owner : Owner
   server : Nat
@@ -176,30 +177,17 @@ structure Scope where
   name : String
   arguments : Value
 
-inductive Status where | pending | approved | denied | issued | unknown | settled
+inductive Status where | issued | unknown | settled
   deriving DecidableEq
 
 structure Row where
   id : Nat
   scope : Scope
-  reason : String
   status : Status
 
 def current (s : Connection) (scope : Scope) : Bool :=
   s.phase == .ready && s.server == scope.server && s.epoch == scope.epoch && s.catalogRevision == scope.revision &&
     s.catalog.any (fun t => t.name == scope.name && AgentTool.validates 32 t.input scope.arguments)
-
-def review (s : Connection) (live : Owner → Bool) (row : Row) (approve : Bool) : Row :=
-  if row.status == .pending then
-    {row with status := if approve && live row.scope.owner && current s row.scope then .approved else .denied}
-  else row
-
-def issue (s : Connection) (live : Owner → Bool) (row : Row) (core : Actor)
-    (committed : Bool) : Row × Option Scope :=
-  if committed && row.status == .approved && row.scope.owner.session == core &&
-      live row.scope.owner && current s row.scope then
-    ({row with status := .issued}, some row.scope)
-  else (row, none)
 
 def retire (row : Row) : Row :=
   if row.status == .issued then {row with status := .unknown} else row
@@ -255,13 +243,7 @@ structure SdkAssumptions (p : SdkPort) (epoch rpc : Nat) (names : List String) (
   returned : p.toolResult epoch rpc structured
 
 structure Contract : Prop where
-  reviewInert : ∀ s live row approve,
-    (review s live row approve).scope = row.scope ∧ (review s live row approve).id = row.id
-  exactIssue : ∀ s live row core ok next scope, issue s live row core ok = (next, some scope) →
-    ok = true ∧ next.status = .issued ∧ scope = row.scope ∧ scope.owner.session = core ∧
-      live scope.owner = true ∧ current s scope = true
-  noReplay : ∀ s live row core ok,
-    row.status = .issued → (issue s live (retire row) core ok).2 = none
+  retireUnknown : ∀ row, row.status = .issued → (retire row).status = .unknown
   fenced : ∀ generation captured epoch old rpc reply row,
     (generation ≠ captured ∨ epoch ≠ old ∨ rpc ≠ reply) →
     accepts generation captured epoch old rpc reply row = false
@@ -273,15 +255,7 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
-  · intro s live row a; unfold review; split <;> exact ⟨rfl,rfl⟩
-  · intro s live row core ok next scope h
-    unfold issue at h
-    split at h <;> try (have bad := congrArg Prod.snd h; contradiction)
-    rename_i yes
-    cases h
-    simp only [Bool.and_eq_true, beq_iff_eq] at yes
-    exact ⟨yes.1.1.1.1, rfl, rfl, yes.1.1.2, yes.1.2, yes.2⟩
-  · intros s live row core ok issued; simp [issue, retire, issued]
+  · intro row issued; simp [retire, issued]
   · intro g c e old rpc reply row bad
     rcases bad with bad | bad | bad <;> simp [accepts, bad]
   · intro g c e old q reply row value issued
@@ -401,8 +375,7 @@ structure Contract : Prop where
     startCatalog phase epoch observed status = some (next, action) →
     phase = .awaitingInitializedAck ∧ epoch = observed ∧ status = 202 ∧
     next = .discovering ∧ action = .listTools 2 none
-  noReplayOnExpiry : ∀ peer live row core ok, row.status = .issued →
-    (StdioHost.issue peer live (StdioHost.retire row) core ok).2 = none
+  noReplayOnExpiry : ∀ row, row.status = .issued → (StdioHost.retire row).status ≠ .issued
 
 theorem verified : Contract := by
   constructor
@@ -432,7 +405,7 @@ theorem verified : Contract := by
     cases h
     simp only [Bool.and_eq_true, beq_iff_eq] at ready
     exact ⟨ready.1.1, ready.1.2, ready.2, rfl, rfl⟩
-  · exact StdioHost.verified.noReplay
+  · intro row issued; simp [StdioHost.retire, issued]
 
 end StreamableHttp
 
@@ -449,41 +422,64 @@ structure Reply where
   alias : String
   arguments : Value
 
-def alias (id : Nat) : String := "dl_mcp_" ++ toString id
+def alias (index : Nat) : String := "dl_mcp_" ++ toString index
 
 def child : Request → Bool
   | .root .. => false
   | .child .. => true
 
-/-- Host-only approvals do not consent to sending arguments to a model. -/
-def offerable (peer : Connection) (ticket : Ticket) (row : Row) (workerApproved : Bool) : Bool :=
-  workerApproved && child ticket.request && row.status == .approved && row.scope.owner.session == ticket.request.core &&
-    row.scope.owner.worker == ticket.turn.actor && current peer row.scope
+def maxOffers : Nat := 32
+def maxPerRequest : Nat := 8
 
-/-- Lookup in the actual offer snapshot first, then consult the same
-    immutable approval under the writer. Compare decoded JSON values (no
-    coercion or duplicate keys); the send uses the durable row, not the reply.
-    `owned` also checks the foreground live turn, lineage and Session. -/
-noncomputable def admit (peer : Connection) (ticket : Ticket) (generation : Nat)
-    (owned : Bool) (offered : List Nat) (row : Row) (workerApproved : Bool) (reply : Reply) : Bool := by
-  classical
-  exact owned && ticket.generation == generation && offered.contains row.id &&
-    offerable peer ticket row workerApproved && reply.alias == alias row.id && decide (reply.arguments = row.scope.arguments)
+/-- A Worker is offered the first tools of the current catalog under
+    positional aliases. A catalog change bumps the revision, so an alias
+    from an older offer no longer names a callable tool. -/
+def offers (peer : Connection) : List ServerTool :=
+  if peer.phase == .ready then peer.catalog.take maxOffers else []
+
+def findAlias : List ServerTool → Nat → String → Option ServerTool
+  | [], _, _ => none
+  | t :: ts, i, a => if alias i == a then some t else findAlias ts (i + 1) a
+
+theorem findAlias_mem : ∀ {ts : List ServerTool} {i a t}, findAlias ts i a = some t → t ∈ ts
+  | [], _, _, _, h => by simp [findAlias] at h
+  | x :: xs, i, a, t, h => by
+    unfold findAlias at h
+    split at h
+    · cases h; exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (findAlias_mem h)
+
+def scope (peer : Connection) (ticket : Ticket) (tool : ServerTool) (reply : Reply) : Scope :=
+  { owner := { session := ticket.request.core, worker := ticket.turn.actor }
+    server := peer.server, epoch := peer.epoch, revision := peer.catalogRevision
+    name := tool.name, arguments := reply.arguments }
+
+/-- `owned` checks the foreground live turn, lineage and Session; `count` is
+    the number of calls already bound to this request; `bytes` is the
+    encoded argument size. Only a Worker may call, never the main agent. -/
+def admit (peer : Connection) (ticket : Ticket) (generation : Nat) (owned : Bool)
+    (count bytes : Nat) (reply : Reply) : Option Scope :=
+  if owned && ticket.generation == generation && child ticket.request && decide (count < maxPerRequest) &&
+      decide (bytes ≤ maxCallBytes) then
+    match findAlias (offers peer) 0 reply.alias with
+    | some tool => if AgentTool.validates 32 tool.input reply.arguments then some (scope peer ticket tool reply) else none
+    | none => none
+  else none
 
 inductive WorkerCommit where
   | unchanged
   | issued (row : Row) (request : Request) (send : Scope)
 
-/-- Attach the Worker request and mark the original approval issued in one
-    transaction. Only successful commit creates the send capability. -/
-noncomputable def commitCall (peer : Connection) (ticket : Ticket) (generation : Nat)
-    (owned : Bool) (offered : List Nat) (row : Row) (workerApproved : Bool) (reply : Reply) (committed : Bool) : WorkerCommit :=
-  if committed && admit peer ticket generation owned offered row workerApproved reply then
-    .issued {row with status := .issued} ticket.request row.scope
+/-- Insert the issued row and its Worker association in one transaction.
+    Only a successful commit creates the send capability. -/
+def commitCall (peer : Connection) (ticket : Ticket) (generation : Nat) (owned : Bool)
+    (count bytes id : Nat) (reply : Reply) (committed : Bool) : WorkerCommit :=
+  if committed then
+    match admit peer ticket generation owned count bytes reply with
+    | some send => .issued ⟨id, send, .issued⟩ ticket.request send
+    | none => .unchanged
   else .unchanged
 
-def maxOffers : Nat := 8
-def maxPerRequest : Nat := 8
 def maxReceiptBytes : Nat := 8192
 
 inductive Resume where | awaitReceipt | outcomeUnknown | returnReceipt | invalid
@@ -494,7 +490,6 @@ def resume : Status → Resume
   | .issued => .awaitReceipt
   | .unknown => .outcomeUnknown
   | .settled => .returnReceipt
-  | _ => .invalid
 
 inductive Wire where | chatCompletions | messages | responses | codexEvents
   deriving DecidableEq
@@ -556,17 +551,15 @@ structure ProviderAssumptions (p : ProviderPort) : Prop where
     p.selected binding name args callId → p.returned binding callId → p.accepted binding callId
 
 structure Contract : Prop where
-  exact : ∀ p t g own offered row consent reply ok next request send,
-    commitCall p t g own offered row consent reply ok = .issued next request send →
-    ok = true ∧ own = true ∧ t.generation = g ∧ row.id ∈ offered ∧
-    consent = true ∧ child t.request = true ∧ row.status = .approved ∧ next.status = .issued ∧
-    send = row.scope ∧ request = t.request ∧ send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
-    current p send = true ∧ reply.alias = alias row.id ∧ reply.arguments = send.arguments
-  rollback : ∀ p t g own offered row consent reply, commitCall p t g own offered row consent reply false = .unchanged
-  cannotReuse : ∀ p t g own offered row consent reply ok,
-    row.status ≠ .approved → commitCall p t g own offered row consent reply ok = .unchanged
-  hostOnly : ∀ p t g own offered row reply ok,
-    commitCall p t g own offered row false reply ok = .unchanged
+  exact : ∀ p t g own n bytes id reply ok next request send,
+    commitCall p t g own n bytes id reply ok = .issued next request send →
+    ok = true ∧ own = true ∧ t.generation = g ∧ child t.request = true ∧ n < maxPerRequest ∧
+    bytes ≤ maxCallBytes ∧ next.status = .issued ∧ next.scope = send ∧ request = t.request ∧
+    send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
+    current p send = true ∧ send.arguments = reply.arguments
+  rollback : ∀ p t g own n bytes id reply, commitCall p t g own n bytes id reply false = .unchanged
+  mainAgentCannotCall : ∀ p t g own n bytes id reply ok,
+    child t.request = false → commitCall p t g own n bytes id reply ok = .unchanged
   retiredDoesNotResume : ∀ row, row.status = .issued → resume (StdioHost.retire row).status = .outcomeUnknown
   historyBound : ∀ old now, nativeHistory old now = true → old = now
   legacyWithheld : ∀ old now args result, old.endpoint = none → disclose old now args result = none
@@ -576,18 +569,47 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
-  · intro p t g own offered row consent reply ok next request send h
+  · intro p t g own n bytes id reply ok next request send h
     unfold commitCall at h
-    split at h <;> try contradiction
-    rename_i yes
-    cases h
-    simp only [admit, offerable, Bool.and_eq_true, beq_iff_eq, List.contains_iff_mem, decide_eq_true_eq] at yes
-    obtain ⟨ok, ⟨⟨⟨⟨own, gen⟩, mem⟩, scope⟩, name⟩, args⟩ := yes
-    obtain ⟨⟨⟨⟨⟨consent, worker⟩, approved⟩, session⟩, actor⟩, cur⟩ := scope
-    exact ⟨ok, own, gen, mem, consent, worker, approved, rfl, rfl, rfl, session, actor, cur, name, args⟩
+    split at h
+    · rename_i okTrue
+      split at h
+      · rename_i send' admitted
+        cases h
+        unfold admit at admitted
+        split at admitted
+        · rename_i guard
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guard
+          obtain ⟨⟨⟨⟨own', gen⟩, isChild⟩, few⟩, small⟩ := guard
+          split at admitted
+          · rename_i tool found
+            split at admitted
+            · rename_i valid
+              cases admitted
+              have mem : tool ∈ p.catalog := by
+                have inOffers := findAlias_mem found
+                unfold offers at inOffers
+                split at inOffers
+                · exact List.mem_of_mem_take inOffers
+                · simp at inOffers
+              have ready : p.phase = .ready := by
+                have inOffers := findAlias_mem found
+                unfold offers at inOffers
+                split at inOffers
+                · rename_i r; simpa using r
+                · simp at inOffers
+              refine ⟨okTrue, own', gen, isChild, few, small, rfl, rfl, rfl, rfl, rfl, ?_, rfl⟩
+              simp only [current, scope, ready, Bool.and_eq_true, beq_iff_eq, and_self, true_and,
+                List.any_eq_true, decide_eq_true_eq]
+              exact ⟨tool, mem, by simpa using valid⟩
+            · contradiction
+          · contradiction
+        · contradiction
+      · contradiction
+    · contradiction
   · intros; simp [commitCall]
-  · intro p t g own offered row consent reply ok no; simp [commitCall, admit, offerable, no]
-  · intros; simp [commitCall, admit, offerable]
+  · intro p t g own n bytes id reply ok no
+    simp [commitCall, admit, no]
   · intro row issued; simp [StdioHost.retire, issued, resume]
   · intro old now h; exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
   · intro old now args result h; simp [disclose,nativeHistory,h]
@@ -739,6 +761,43 @@ structure Candidate where
 def maxItems : Nat := 32
 def apiWindow : Nat := 20
 def maxPayload : Nat := 2097152
+
+inductive PullFilter where | any | openPull | closedPull
+  deriving DecidableEq
+
+/-- A desktop automation selects reviewed, authenticated PR snapshots only.
+    The sampling interval is a host policy, not a second type of trigger. -/
+def matchesAutomation (filter : PullFilter) (state : String) (newEnough : Bool) : Bool :=
+  newEnough && (match filter with
+    | .any => state == "open" || state == "closed"
+    | .openPull => state == "open"
+    | .closedPull => state == "closed")
+
+def automationContent (message event : String) : String :=
+  if message.isEmpty then event else message
+
+def automationCurrent (sameTask sameAccount sameGeneration active paused : Bool) : Bool :=
+  sameTask && sameAccount && sameGeneration && active && !paused
+
+def automationPage (pastBoundary : Bool) (next : Option Nat) : Option Nat :=
+  if pastBoundary then none else next
+
+/-- A complete traversal may advance the lower time bound. Keep two minutes
+    of overlap with the scan start; duplicates are absorbed by the journal.
+    An interrupted traversal never advances the bound. Page-number polling
+    still observes snapshots, not a complete event stream. -/
+def automationCheckpoint (old sweep : Nat) (complete : Bool) : Nat :=
+  if complete then max old (sweep - 120000) else old
+
+theorem automationCheckpointInert (old sweep : Nat) : automationCheckpoint old sweep false = old := rfl
+
+theorem automationPausedQuiet (task account generation active : Bool) :
+    automationCurrent task account generation active true = false := by simp [automationCurrent]
+
+theorem automationPastQuiet (filter : PullFilter) (state : String) :
+    matchesAutomation filter state false = false := rfl
+
+theorem automationDefaultContent (event : String) : automationContent "" event = event := rfl
 
 def fixedBinding (stored proposed : Option Binding) : Bool :=
   stored.isNone || stored == proposed

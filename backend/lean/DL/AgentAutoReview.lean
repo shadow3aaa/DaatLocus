@@ -25,7 +25,7 @@ structure Ticket extends Lease where
 
 structure State where
   ledger : AgentPermission.State
-  enabled : Actor → Operation → Bool := fun _ _ => false
+  enabled : Actor → Bool := fun _ => false
   claims : Key → Option Lease := fun _ => none
   deferred : Key → Bool := fun _ => false
   next : Nat := 1
@@ -36,7 +36,7 @@ def requestTimeoutMs : Nat := 20000
 def claim (s : State) (foreground online active configured : Bool)
     (generation now : Nat) (key : Key) : Option (State × Ticket) := do
   let a ← pending s.ledger key
-  if foreground && online && active && configured && s.enabled key.1 a.grant.scope.operation &&
+  if foreground && online && active && configured && s.enabled key.1 &&
       (s.claims key).isNone && !s.deferred key && s.next ≤ Thread.maxId then
     let lease := ⟨a, generation, s.next⟩
     some ({s with claims := Thread.put s.claims key (some lease), next := s.next + 1},
@@ -52,7 +52,7 @@ def current (s : State) (foreground : Bool) (generation : Nat) (t : Ticket) : Bo
     unavailable session/target, bad response or timeout leaves a manual row. -/
 def effective (s : State) (online active : Bool) (live : AgentTool.Owner → Bool)
     (ceiling : Grant → Bool) (now : Nat) (t : Ticket) (hint : Advice) : Advice :=
-  if online && active && s.enabled t.original.grant.owner.session t.original.grant.scope.operation &&
+  if online && active && s.enabled t.original.grant.owner.session &&
       admissible live ceiling t.original.grant && now < t.deadline then hint else .defer
 
 def stage (s : State) (foreground online active : Bool) (generation now : Nat)
@@ -72,12 +72,12 @@ def recover (s : State) : State := {s with claims := fun _ => none}
     projection describes the lease invalidation, not the other ledger writes. -/
 def fence (s : State) (key : Key) : State := {s with claims := Thread.put s.claims key none}
 
-def setEnabled (s : State) (core : Actor) (op : Operation) (enabled : Bool) : State :=
-  if s.enabled core op == enabled then s else
+def setEnabled (s : State) (core : Actor) (enabled : Bool) : State :=
+  if s.enabled core == enabled then s else
   {s with
-    enabled := fun c o => if c == core && o == op then enabled else s.enabled c o
+    enabled := fun c => if c == core then enabled else s.enabled c
     claims := fun key => (s.claims key).filter fun l =>
-      !(l.original.grant.owner.session == core && l.original.grant.scope.operation == op)}
+      !(l.original.grant.owner.session == core)}
 
 /-- A read-only Provider exchange offers no tools. The external transport
     must associate the returned body with its own request, without deriving
@@ -124,7 +124,7 @@ structure Contract : Prop where
     (now ≥ t.deadline → out.ledger = s.ledger) ∧
     (∀ grant ∈ out.ledger.granted, grant ∈ s.ledger.granted ∨
       (grant = t.original.grant ∧ hint = .approve ∧
-        s.enabled t.original.grant.owner.session grant.scope.operation = true ∧
+        s.enabled t.original.grant.owner.session = true ∧
         live grant.owner = true ∧ cap grant = true)) ∧
     (out.ledger.audit = s.ledger.audit ∨ ∃ decision,
       out.ledger.audit = (t.original, decision) :: s.ledger.audit ∧
@@ -188,7 +188,7 @@ theorem verified : AgentAutoReview.Contract := by
         first
         | exact .inl (by simpa [review, lookup, Application.key] using mem)
         | have checks : hint = .approve ∧
-              s.enabled t.original.grant.owner.session t.original.grant.scope.operation = true ∧
+              s.enabled t.original.grant.owner.session = true ∧
               admissible live cap t.original.grant = true := by
             unfold effective at decision
             split at decision <;> try contradiction
@@ -206,14 +206,14 @@ theorem verified : AgentAutoReview.Contract := by
         | exact ⟨if admissible live cap t.original.grant then .approved else .denied,
             by simp [review, lookup, Application.key], consumed s.ledger t.original true live cap found⟩
 
-theorem ruleChangeFences {s core op enabled} {t : Ticket} (changed : s.enabled core op ≠ enabled)
-    (sameCore : t.original.grant.owner.session = core) (sameOperation : t.original.grant.scope.operation = op) :
-    (setEnabled s core op enabled).claims (Application.key t.original) ≠ some t.toLease := by
+theorem ruleChangeFences {s core enabled} {t : Ticket} (changed : s.enabled core ≠ enabled)
+    (sameCore : t.original.grant.owner.session = core) :
+    (setEnabled s core enabled).claims (Application.key t.original) ≠ some t.toLease := by
   cases previous : s.claims (Application.key t.original) with
   | none => simp [setEnabled, changed, previous]
   | some l =>
     by_cases same : l = t.toLease
-    · subst l; simp [setEnabled, changed, previous, sameCore, sameOperation]
+    · subst l; simp [setEnabled, changed, previous, sameCore]
     · simp [setEnabled, changed, previous, same]
 
 theorem observedSettlement {j : Journal} (laws : SQLiteAssumptions j) {s staged ok visible}

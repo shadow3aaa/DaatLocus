@@ -45,8 +45,9 @@ pub struct Store {
     authority: crate::deployment::Authority,
     config_dir: Option<PathBuf>,
     private_dir: Option<PathBuf>,
-    pub terminal: Option<crate::terminal::Access>,
+    pub terminal: Option<crate::terminal::Host>,
     pub config: AppConfig,
+    pub(crate) session_reasoning: BTreeMap<Actor, Option<crate::ReasoningBudget>>,
     memory_oauth: BTreeMap<String, OAuthBinding>,
     pub frontend_settings: FrontendSettings,
     pub user_profile: UserProfile,
@@ -71,8 +72,7 @@ impl IssuedTerminal {
 pub struct Boundary<'a> {
     db: &'a Connection,
     k: &'a Kernel,
-    terminal: Option<&'a crate::terminal::Access>,
-    generation: u64,
+    terminal: Option<&'a crate::terminal::Host>,
 }
 
 enum Delegation {
@@ -123,26 +123,26 @@ impl Resources for Boundary<'_> {
     }
 }
 impl Boundary<'_> {
-    fn host_permission(
-        &self,
-        rev: u64,
-        core: Actor,
-        worker: Actor,
-        scope: &crate::PermissionScope,
-    ) -> bool {
-        scope.valid()
-            && self.k.workers.get(&worker) == Some(&core)
+    fn active_worker(&self, core: Actor, worker: Actor) -> bool {
+        self.k.workers.get(&worker) == Some(&core)
             && self
                 .k
                 .session_records
                 .get(&core)
                 .is_some_and(|s| s.status == SessionStatus::Active)
-            && if *scope == crate::PermissionScope::note() {
-                rev % 2 == 1
-            } else {
-                self.terminal
-                    .is_some_and(|a| a.allows(self.k, core) && a.supports(scope, self.generation))
-            }
+    }
+
+    /// AgentPermission.admissible: a live Worker and a path the host allows
+    /// as an extra sandbox scope.
+    fn host_permission(&self, core: Actor, worker: Actor, scope: &crate::PermissionScope) -> bool {
+        scope.valid()
+            && self.active_worker(core, worker)
+            && self.terminal.is_some_and(|host| host.admits(scope))
+    }
+
+    /// DL.Native.authorized: the host notes switch, no Worker grant.
+    fn note_allowed(&self, rev: u64, core: Actor, worker: Actor) -> bool {
+        rev % 2 == 1 && self.active_worker(core, worker)
     }
 
     fn allows_call(&self, rev: u64, call: &Call) -> Result<bool> {
@@ -152,21 +152,16 @@ impl Boundary<'_> {
         if call.request.children.is_empty() {
             return Ok(false);
         }
-        let scope = match call.resource {
-            0 => crate::PermissionScope::note(),
-            crate::terminal::RESOURCE => {
-                let Some(access) = self.terminal else {
-                    return Ok(false);
-                };
-                let invocation = serde_json::from_str(&call.action)?;
-                access.required(&invocation)?
-            }
-            _ => return Ok(false),
-        };
-        Ok(
-            self.host_permission(rev, call.request.core, job.actor, &scope)
-                && crate::permission::allows(self.db, call.request.core, job.actor, &scope)?,
-        )
+        match call.resource {
+            0 => Ok(self.note_allowed(rev, call.request.core, job.actor)),
+            // DL.Terminal.authorized: an assigned Worker in an active Session.
+            crate::terminal::RESOURCE => Ok(self.k.workers.get(&job.actor)
+                == Some(&call.request.core)
+                && self
+                    .terminal
+                    .is_some_and(|host| host.allows(self.k, call.request.core))),
+            _ => Ok(false),
+        }
     }
 
     /// DL.AgentDispatchOutbox.inspect. A waiting parent does not consume a
@@ -325,23 +320,29 @@ impl Store {
         tx.execute_batch(crate::threads::SCHEMA)?;
         tx.execute_batch(crate::permission::SCHEMA)?;
         tx.execute_batch(crate::native_permission::SCHEMA)?;
+        tx.execute_batch(crate::permission::RETIRE_LEGACY_REVIEWS)?;
         tx.execute_batch(crate::mcp::SCHEMA)?;
+        tx.execute_batch(crate::trace::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
         tx.execute_batch(crate::native_router::SCHEMA)?;
         tx.execute_batch(crate::dispatch_route::SCHEMA)?;
         tx.execute_batch(crate::native_router_read::SCHEMA)?;
         tx.execute_batch(crate::github::SCHEMA)?;
+        tx.execute_batch(crate::github::automation::SCHEMA)?;
         tx.execute_batch(crate::github::read::SCHEMA)?;
         tx.execute_batch(crate::github::comment::SCHEMA)?;
+        tx.execute_batch(crate::github::write::SCHEMA)?;
         tx.execute_batch(crate::notice::email::SCHEMA)?;
         tx.execute_batch(crate::device_daemon::SCHEMA)?;
         tx.execute_batch(crate::watchdog::SCHEMA)?;
         tx.execute_batch(crate::team::SCHEMA)?;
         tx.execute_batch(crate::native_note::SCHEMA)?;
+        tx.execute_batch(crate::native_timer::SCHEMA)?;
         tx.execute_batch(crate::native_read::SCHEMA)?;
         tx.execute_batch(crate::native_delegate::SCHEMA)?;
         tx.execute_batch(crate::native_terminal::SCHEMA)?;
         tx.execute_batch(crate::timer::SCHEMA)?;
+        crate::timer::ensure_manual_pause(&tx)?;
         tx.execute_batch(crate::telegram::SCHEMA)?;
         tx.execute_batch(crate::postmark::SCHEMA)?;
         tx.execute_batch(crate::calendar::SCHEMA)?;
@@ -431,6 +432,7 @@ impl Store {
             generation,
             foreground: false,
             volatile: Vec::new(),
+            session_reasoning: BTreeMap::new(),
         })
     }
     pub fn boundary(&self) -> Boundary<'_> {
@@ -438,7 +440,6 @@ impl Store {
             db: &self.db,
             k: &self.kernel,
             terminal: self.terminal.as_ref(),
-            generation: self.generation,
         }
     }
 
@@ -461,28 +462,9 @@ impl Store {
                 .get(request)
                 .is_some_and(|job| job.phase.live())
             && (1..=4096).contains(&reason.len())
-            && self.boundary().host_permission(
-                self.kernel.policy_rev,
-                request.core,
-                turn.actor,
-                scope,
-            )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn submit_permission(
-        &mut self,
-        generation: u64,
-        request: &Request,
-        turn: Turn,
-        scope: &crate::PermissionScope,
-        reason: &str,
-    ) -> Result<u64> {
-        ensure!(
-            self.can_request_permission(generation, request, turn, scope, reason),
-            "Permission request exceeds the current host or Worker scope"
-        );
-        crate::permission::submit(&self.db, request.core, turn.actor, scope, reason)
+            && self
+                .boundary()
+                .host_permission(request.core, turn.actor, scope)
     }
 
     pub(crate) fn submit_native_permission(
@@ -491,7 +473,6 @@ impl Store {
         r: &Request,
         turn: Turn,
         selection: &crate::native_permission::Selection,
-        within_runtime: impl FnOnce(&crate::PermissionScope) -> bool,
     ) -> Result<bool> {
         let Some(scope) = selection.scope() else {
             return Ok(false);
@@ -499,7 +480,6 @@ impl Store {
         if !self.can_request_permission(g, r, turn, &scope, &selection.input.reason)
             || !crate::team::live(&self.kernel, r, turn.actor)
             || self.idle_task_source(r)?.is_some()
-            || !within_runtime(&scope)
         {
             return Ok(false);
         }
@@ -523,22 +503,22 @@ impl Store {
         core: Actor,
         id: u64,
         allow: bool,
-        target_live: impl FnOnce(&crate::PermissionApplication) -> bool,
     ) -> Result<Option<bool>> {
         if !self.foreground || !self.active_session(core) {
             return Ok(None);
         }
-        let kernel = &self.kernel;
-        let host_allows = Self::review_ceiling(kernel, self.terminal.as_ref(), self.generation);
-        crate::permission::review(&mut self.db, core, id, allow, |app| {
-            host_allows(app) && target_live(app)
-        })
+        crate::permission::review(
+            &mut self.db,
+            core,
+            id,
+            allow,
+            Self::review_ceiling(&self.kernel, self.terminal.as_ref()),
+        )
     }
 
     fn review_ceiling<'a>(
         kernel: &'a Kernel,
-        terminal: Option<&'a crate::terminal::Access>,
-        generation: u64,
+        terminal: Option<&'a crate::terminal::Host>,
     ) -> impl Fn(&crate::PermissionApplication) -> bool + 'a {
         move |app| {
             kernel.workers.get(&app.worker) == Some(&app.session)
@@ -546,27 +526,30 @@ impl Store {
                     .session_records
                     .get(&app.session)
                     .is_some_and(|s| s.status == SessionStatus::Active)
-                && if app.scope == crate::PermissionScope::note() {
-                    kernel.policy_rev % 2 == 1
-                } else {
-                    terminal.is_some_and(|a| {
-                        a.allows(kernel, app.session) && a.supports(&app.scope, generation)
-                    })
-                }
+                && app.scope.valid()
+                && terminal.is_some_and(|host| host.admits(&app.scope))
         }
     }
 
-    pub(crate) fn set_auto_review(
-        &mut self,
+    /// AgentPermission.launchScopes for one Worker's next terminal launch.
+    pub(crate) fn launch_scopes(
+        &self,
         core: Actor,
-        op: crate::PermissionOperation,
-        enabled: bool,
-    ) -> Result<()> {
+        worker: Actor,
+    ) -> Result<Vec<crate::PermissionScope>> {
+        let boundary = self.boundary();
+        Ok(crate::permission::launch_scopes(&self.db, core, worker)?
+            .into_iter()
+            .filter(|scope| boundary.host_permission(core, worker, scope))
+            .collect())
+    }
+
+    pub(crate) fn set_auto_review(&mut self, core: Actor, enabled: bool) -> Result<()> {
         ensure!(
             self.foreground && self.kernel.session_records.contains_key(&core),
             "Automatic review policy is unavailable"
         );
-        crate::permission::set_auto_rule(&mut self.db, core, op, enabled)
+        crate::permission::set_auto_rule(&mut self.db, core, enabled)
     }
 
     pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {
@@ -588,24 +571,21 @@ impl Store {
     }
 
     pub(crate) fn can_offer_auto_review(&self, app: &crate::PermissionApplication) -> bool {
-        app.current_tool()
-            && Self::review_ceiling(&self.kernel, self.terminal.as_ref(), self.generation)(app)
+        app.current_tool() && Self::review_ceiling(&self.kernel, self.terminal.as_ref())(app)
     }
 
     pub(crate) fn settle_auto_review(
         &mut self,
         ticket: &crate::permission::AutoTicket,
         advice: crate::permission::Advice,
-        target_live: impl FnOnce(&crate::PermissionApplication) -> bool,
     ) -> Result<()> {
         if !self.foreground || self.generation != ticket.generation {
             return Ok(());
         }
         let online = self.kernel.online();
-        let host_allows =
-            Self::review_ceiling(&self.kernel, self.terminal.as_ref(), self.generation);
+        let host_allows = Self::review_ceiling(&self.kernel, self.terminal.as_ref());
         crate::permission::settle_auto(&mut self.db, ticket, advice, |app| {
-            online && host_allows(app) && target_live(app)
+            online && host_allows(app)
         })
     }
 
@@ -625,6 +605,11 @@ impl Store {
 
     pub(crate) fn github_db(&mut self) -> &mut Connection {
         &mut self.db
+    }
+
+    pub(crate) fn github_push_source(&self, core: Actor) -> Option<(PathBuf, PathBuf)> {
+        let workspace = self.terminal.as_ref()?.workspace(&self.kernel, core)?;
+        Some((workspace, self.private_dir.clone()?))
     }
 
     pub(crate) fn apply_github_webhook(
@@ -692,7 +677,7 @@ impl Store {
             crate::permission::remove_worker(tx, core, worker)?;
             crate::mcp::remove_worker(tx, core, worker)?;
             crate::device_daemon::remove_worker(tx, core, worker)?;
-            crate::github::read::remove_worker(tx, core, worker)?;
+
             crate::threads::remove_worker(tx, core, worker)
         })?;
         self.kernel.workers.remove(&worker);
@@ -1195,7 +1180,6 @@ impl Store {
                     db: &tx,
                     k: &self.kernel,
                     terminal: self.terminal.as_ref(),
-                    generation: self.generation,
                 };
                 match boundary.inspect_delegation(key.core, &request, worker, &goal) {
                     Delegation::Wait => return Ok(None),
@@ -1465,7 +1449,7 @@ impl Store {
     }
 
     pub fn configure_terminal(&mut self, options: crate::TerminalOptions) -> Result<()> {
-        self.terminal = Some(crate::terminal::Access::new(
+        self.terminal = Some(crate::terminal::Host::new(
             options,
             self.private_dir.as_deref(),
         )?);
@@ -1940,7 +1924,6 @@ impl Store {
                 db: &tx,
                 k: &self.kernel,
                 terminal: self.terminal.as_ref(),
-                generation: self.generation,
             };
             let waiting_ready = job
                 .wait
@@ -2183,7 +2166,6 @@ impl Store {
                     db,
                     k: kernel,
                     terminal: self.terminal.as_ref(),
-                    generation: self.generation,
                 };
                 if !kernel.allows(&event, &boundary) {
                     return Ok(());
@@ -2708,7 +2690,6 @@ impl Store {
                         db: &tx,
                         k: &k,
                         terminal: self.terminal.as_ref(),
-                        generation: self.generation,
                     }
                 ),
                 "Batch operation not allowed in the current state"
@@ -2756,11 +2737,43 @@ impl Store {
         {
             return Ok(false);
         }
-        let scope = crate::PermissionScope::note();
         Ok(self
             .boundary()
-            .host_permission(self.kernel.policy_rev, r.core, turn.actor, &scope)
-            && crate::permission::allows(&self.db, r.core, turn.actor, &scope)?)
+            .note_allowed(self.kernel.policy_rev, r.core, turn.actor))
+    }
+
+    /// DL.AgentNativeTimer.eligible
+    pub(crate) fn timer_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
+        Ok(self.foreground
+            && self.generation == g
+            && self.kernel.online()
+            && self.kernel.owns(r, turn)
+            && self.idle_task_source(r)?.is_none()
+            && r.children.is_empty()
+            && crate::native_timer::used(&self.db, r)? < crate::native_timer::MAX_PER_REQUEST
+            && crate::native_timer::existing(&self.db, r.core)?
+                < crate::native_timer::MAX_SCHEDULES)
+    }
+
+    /// DL.AgentNativeTimer.commit: schedule and call row in one transaction.
+    pub(crate) fn schedule_native(
+        &mut self,
+        g: u64,
+        r: &Request,
+        turn: Turn,
+        selection: &crate::native_timer::Selection,
+    ) -> Result<bool> {
+        let now = crate::timer::utc_ms()?;
+        if !self.timer_offer(g, r, turn)?
+            || !self.active_session(r.core)
+            || !crate::native_timer::admits(now, &selection.args)
+        {
+            return Ok(false);
+        }
+        let tx = self.db.transaction()?;
+        crate::native_timer::stage(&tx, r, turn.actor, now, selection)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn save_native_note(

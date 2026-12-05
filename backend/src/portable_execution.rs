@@ -44,8 +44,10 @@ const EXECUTION_TABLES: &[&str] = &[
     "worker_permission_grants",
     "mcp_stdio_epoch",
     "mcp_stdio_calls",
-    "mcp_stdio_worker_grants",
     "mcp_stdio_worker_bindings",
+    "mcp_stdio_worker_aliases",
+    "agent_trace",
+    "native_timer_calls",
     "agent_routers",
     "agent_triggers",
     "agent_assessment_rules",
@@ -74,7 +76,7 @@ const EXECUTION_TABLES: &[&str] = &[
     "github_instances",
     "github_ingress_bindings",
     "github_poll_cursors",
-    "github_worker_read_grants",
+    "github_event_tasks",
     "github_worker_reads",
     "github_comment_grants",
     "agent_email_bindings",
@@ -265,8 +267,8 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
             table,
             crate::dispatch_route::LEGACY_TABLE
                 | "github_poll_cursors"
-                | "github_worker_read_grants"
                 | "github_worker_reads"
+                | "github_event_tasks"
         ) && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM origin.sqlite_schema WHERE type='table' AND name=?1)",
             [table],
@@ -288,9 +290,19 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
             .iter()
             .map(|name| format!("\"{}\"", name.replace('"', "\"\"")))
             .collect::<Vec<_>>();
+        let legacy_timer = table == "agent_timer_schedules" && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_timer_schedules','origin') WHERE name='manual_pause')",
+            [], |row| row.get::<_, bool>(0),
+        )?;
         let select = columns
             .iter()
-            .map(|name| format!("src.{name}"))
+            .map(|name| {
+                if legacy_timer && name == "\"manual_pause\"" {
+                    "0".into()
+                } else {
+                    format!("src.{name}")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
         tx.execute(

@@ -40,6 +40,13 @@ pub(crate) struct AppWindow {
 
 #[tessera]
 pub fn app(updates: DirectoryUpdates) {
+    let applied = tessera_ui::remember(|| false);
+    if !applied.get() {
+        applied.set(true);
+        if let Ok(locale) = crate::host::with_backend(|b| Ok(b.config().locale)) {
+            crate::settings::apply_locale(locale);
+        }
+    }
     crate::appearance::app_theme(move || {
         let updates = updates.clone();
         crate::ambient::light_scene(move || {

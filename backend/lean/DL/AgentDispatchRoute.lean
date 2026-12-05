@@ -56,6 +56,23 @@ def payload (origin : Origin) (target : Target) (original : String) (now : Provi
     (body : AgentTool.Value) : Option AgentTool.Value :=
   if permits origin target original now then some body else none
 
+/-- Only the owner-selected Worker route can receive a verified task goal on
+    a different model. Provider tool receipts still use `nativeHistory` and
+    never cross this boundary. An unknown or ambiguous goal is never sent. -/
+def workerPermits (explicitWorker : Bool) (origin : Origin) (target : Target)
+    (original : String) (now : ProviderBinding) : Bool :=
+  permits origin target original now || (explicitWorker && match origin, target with
+    | .native link, .task _ => link.target == target && link.goal == original
+    | _, _ => false)
+
+theorem workerPermitsUnknown (enabled : Bool) target goal now :
+    workerPermits enabled .unknown target goal now = false := by
+  cases target <;> simp [workerPermits, permits]
+
+theorem workerPermitsUnselected (origin : Origin) target goal now :
+    workerPermits false origin target goal now = permits origin target goal now := by
+  simp [workerPermits]
+
 namespace LegacyFanOut
 
 open AgentPump (Pending Plan Effects Goals ownsCore)

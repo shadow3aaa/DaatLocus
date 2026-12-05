@@ -27,7 +27,8 @@ fn rubash_resolves_native_bundle_across_exec_and_pipelines() {
     // PlatformAssumptions.resolvesBundleFirst. Run a real Rubash process with
     // no system tools on PATH. The probe crosses the platform's executable
     // alias, shell reentry, argument and pipe boundaries, not a mock lookup.
-    let bundle = CommandPath::publish(Path::new(env!("CARGO_BIN_EXE_dl-bash"))).unwrap();
+    let bundle =
+        CommandPath::publish(&std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap()).unwrap();
     let path = bundle.prepend(None).unwrap();
     let work = tempfile::Builder::new()
         .prefix("dl shell space ")

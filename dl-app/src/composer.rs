@@ -2,19 +2,20 @@ use crate::{
     appearance::{Appearance, chat_style},
     host::{submit_message, with_backend},
     res::I18N,
+    settings::default_models,
 };
 use dl_backend::{Actor, Body, FrontendSettings};
 use std::collections::BTreeMap;
 use tessera_components::{
-    alignment::CrossAxisAlignment,
+    alignment::{Alignment, CrossAxisAlignment},
+    boxed::boxed,
     column::column,
     md3::{
-        button::{ButtonVariant, button},
+        bottom_sheet::BottomSheetController,
         chip::chip,
-        icon::icon,
         icon_button::icon_button,
         lazy_list::lazy_row,
-        material_icons::filled,
+        material_icons::{filled, outlined},
         menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
         surface::surface,
         text::text,
@@ -22,7 +23,6 @@ use tessera_components::{
         theme::MaterialTheme,
     },
     row::row,
-    spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::modifier::FocusModifierExt as _;
@@ -35,6 +35,9 @@ use tessera_ui::{
 struct Draft {
     text: String,
     files: Vec<(u64, String)>,
+    constraints: Vec<String>,
+    /// Constraint being typed, when the constraint field is open.
+    constraint: Option<String>,
     revision: u64,
     error: Option<String>,
 }
@@ -62,11 +65,33 @@ fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, B
     if draft.text.trim().is_empty() && draft.files.is_empty() {
         return;
     }
+    let mut constraints = draft.constraints;
+    constraints.extend(
+        draft
+            .constraint
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty()),
+    );
     let body = Body {
         text: draft.text,
         attachments: draft.files.iter().map(|f| f.0).collect(),
-        constraints: Vec::new(),
+        constraints,
     };
+    // A running main task takes the message as a follow-up; the
+    // conversation refresh shows it in that turn.
+    if let Some(request) = running_task(core) {
+        let result = with_backend(|b| b.follow(request, body));
+        edit(model, core, |d| match result {
+            Ok(()) => {
+                *d = Draft {
+                    revision: d.revision + 1,
+                    ..Default::default()
+                }
+            }
+            Err(e) => d.error = Some(e.to_string()),
+        });
+        return;
+    }
     let result = submit_message(core, body.clone());
     edit(model, core, |d| match result {
         Ok(key) => {
@@ -78,6 +103,19 @@ fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, B
         }
         Err(e) => d.error = Some(e.to_string()),
     });
+}
+
+/// The session's live main-agent task, if any.
+fn running_task(core: Actor) -> Option<dl_backend::Request> {
+    with_backend(|b| {
+        Ok(b.tasks(core)
+            .into_iter()
+            .filter(|(r, job, _)| r.children.is_empty() && job.phase.live())
+            .map(|(r, ..)| r)
+            .max_by_key(|r| r.key))
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -131,6 +169,42 @@ pub(crate) fn composer(
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
     });
     let picking = remember(|| false);
+    let defaults = remember(|| with_backend(|b| Ok(default_models::load(b))).ok());
+    let depth = remember(|| {
+        with_backend(|b| Ok(b.session_reasoning(core)))
+            .ok()
+            .flatten()
+    });
+    let budget_sheet = remember(|| BottomSheetController::new(false));
+    let update = CallbackWith::new(move |change| {
+        match with_backend(|b| {
+            b.update_model_defaults(change)?;
+            Ok(default_models::load(b))
+        }) {
+            Ok(next) => {
+                defaults.set(Some(next));
+                depth.set(
+                    with_backend(|b| Ok(b.session_reasoning(core)))
+                        .ok()
+                        .flatten(),
+                );
+                edit(model, core, |d| d.error = None);
+            }
+            Err(error) => edit(model, core, |d| d.error = Some(error.to_string())),
+        }
+    });
+    // Task phase changes decide whether a send is a follow-up.
+    let tick = remember(|| 0_u64);
+    let updates = remember(crate::host::conversation_updates);
+    tessera_ui::launch_once(async move {
+        let Some((_, mut updates)) = updates.get() else {
+            return;
+        };
+        while updates.changed().await.is_ok() {
+            tick.with_mut(|n| *n = n.wrapping_add(1));
+        }
+    });
+    let _ = tick.get();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if picking.get() {
         tessera_ui::launch_once(async move {
@@ -202,60 +276,118 @@ pub(crate) fn composer(
                                 },
                             );
                     }
+                    if !d.constraints.is_empty() {
+                        let constraints = d.constraints.clone();
+                        lazy_row()
+                            .modifier(Modifier::new().fill_max_width().height(Dp(48.0)))
+                            .item_spacing(Dp(4.0))
+                            .items(constraints.len(), move |i| {
+                                let name = constraints[i].clone();
+                                chip()
+                                    .input(name.clone())
+                                    .leading_icon(filled::RULE_SVG)
+                                    .remove_accessibility_label(
+                                        I18N.format(
+                                            "composer-remove",
+                                            [("name", name.clone().into())],
+                                        ),
+                                    )
+                                    .on_remove(move || {
+                                        edit(model, core, |d| {
+                                            if i < d.constraints.len() {
+                                                d.constraints.remove(i);
+                                            }
+                                        })
+                                    });
+                            });
+                    }
+                    if d.constraint.is_some() {
+                        constraint_field(core, d.revision);
+                    }
                     if let Some(error) = &d.error {
                         text(I18N.format("drawer-error", [("reason", error.clone().into())]))
                             .color(theme.color_scheme.error)
                             .style(theme.typography.body_small);
                     }
+                    let following = running_task(core).is_some();
                     let can_send =
                         (!d.text.trim().is_empty() || !d.files.is_empty()) && !picking.get();
                     row()
                         .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children(move || {
-                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            add_menu(core, picking);
+                            permission_menu(core);
+                            let configured = defaults.get();
+                            let available =
+                                configured.as_ref().is_some_and(|d| d.chat_budget_available);
+                            let value = depth.get();
                             icon_button()
                                 .standard()
                                 .round()
-                                .icon(filled::ADD_SVG)
-                                .enabled(!picking.get())
-                                .accessibility_label(I18N.text("workspace-add-attachment"))
-                                .on_click(move || picking.set(true));
-                            spacer().modifier(Modifier::new().weight(1.0));
-                            model_menu(core);
+                                .icon(
+                                    if value.is_some_and(|b| b != dl_backend::ReasoningBudget::Off)
+                                    {
+                                        filled::LIGHTBULB_SVG
+                                    } else {
+                                        outlined::LIGHTBULB_SVG
+                                    },
+                                )
+                                .enabled(available)
+                                .accessibility_label(I18N.text("default-models-budget"))
+                                .accessibility_description(if available {
+                                    default_models::budget_value(value)
+                                } else {
+                                    I18N.text("composer-budget-unavailable")
+                                })
+                                .on_click(move || {
+                                    budget_sheet.with_mut(BottomSheetController::open)
+                                });
+                            boxed()
+                                .modifier(Modifier::new().weight(1.0))
+                                .alignment(Alignment::CenterEnd)
+                                .children(move || {
+                                    if let Some(d) = defaults.get() {
+                                        default_models::model_picker(false, d, update)
+                                            .compact(true);
+                                    }
+                                });
                             icon_button()
                                 .filled()
                                 .round()
                                 .icon(filled::ARROW_UPWARD_SVG)
                                 .enabled(can_send)
-                                .accessibility_label(I18N.text("workspace-send"))
+                                .accessibility_label(I18N.text(if following {
+                                    "composer-follow"
+                                } else {
+                                    "workspace-send"
+                                }))
                                 .on_click(move || send(model, core, accepted));
                         });
                 });
         });
+    if let Some(d) = defaults.get() {
+        default_models::budget_sheet(
+            budget_sheet,
+            d.chat_budget_available,
+            CallbackWith::new(move |next| {
+                match with_backend(|b| b.set_session_reasoning(core, next)) {
+                    Ok(()) => {
+                        depth.set(next);
+                        edit(model, core, |d| d.error = None);
+                    }
+                    Err(error) => edit(model, core, |d| d.error = Some(error.to_string())),
+                }
+            }),
+        )
+        .budget_optional(depth.get())
+        .provider_default(true)
+        .levels(d.chat_levels());
+    }
 }
 
 #[tessera]
-fn model_menu(model: Model<ComposerModel>, core: Actor) {
-    let options = remember(|| {
-        with_backend(|b| {
-            let c = b.config();
-            Ok((
-                c.main_model.clone(),
-                c.models
-                    .iter()
-                    .map(|(key, m)| (key.clone(), m.model_id.clone()))
-                    .collect::<Vec<_>>(),
-            ))
-        })
-        .unwrap_or_default()
-    });
-    let (selected, models) = options.get();
-    let label = models
-        .iter()
-        .find(|(k, _)| k == &selected)
-        .map(|m| m.1.clone())
-        .unwrap_or_else(|| I18N.text("workspace-model"));
+fn add_menu(model: Model<ComposerModel>, core: Actor, picking: State<bool>) {
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
     menu_anchor()
@@ -263,45 +395,145 @@ fn model_menu(model: Model<ComposerModel>, core: Actor) {
         .window_anchor(anchor)
         .placement(MenuPlacement::AboveStart)
         .anchor_content(move || {
-            let name = label.clone();
-            button()
-                .variant(ButtonVariant::Text)
-                .enabled(!selected.is_empty())
+            icon_button()
+                .standard()
+                .round()
+                .icon(filled::ADD_SVG)
+                .enabled(!picking.get())
                 .modifier(Modifier::new().on_layout_coordinates(move |c| {
                     anchor.set_if_changed(c);
                 }))
-                .accessibility_label(
-                    I18N.format("composer-model", [("name", label.clone().into())]),
-                )
-                .trailing_icon(|| icon().painter(filled::EXPAND_MORE_SVG))
-                .child(move || {
-                    text(name.clone())
-                        .single_line(true)
-                        .modifier(Modifier::new().constrain(
-                            Some(AxisConstraint::new(0.into(), Some(Dp(152.0).into()))),
-                            None,
-                        ))
-                })
+                .accessibility_label(I18N.text("workspace-extra"))
                 .on_click(move || menu.with_mut(MenuController::toggle));
         })
         .menu_content(move |scope| {
-            for (key, name) in &models {
-                let key = key.clone();
-                menu_item()
-                    .menu(scope.clone())
-                    .label(format!("{key} · {name}"))
-                    .on_click(move || {
-                        let result = with_backend(|b| {
-                            b.update_model_defaults(dl_backend::ModelDefaultUpdate::Chat(
-                                key.clone(),
-                            ))
-                            .map(|_| ())
-                        });
-                        match result {
-                            Ok(()) => options.with_mut(|o| o.0 = key.clone()),
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            menu_item()
+                .menu(scope.clone())
+                .leading_icon(filled::ATTACH_FILE_SVG)
+                .label(I18N.text("workspace-add-attachment"))
+                .on_click(move || picking.set(true));
+            menu_item()
+                .menu(scope.clone())
+                .leading_icon(filled::RULE_SVG)
+                .label(I18N.text("workspace-add-constraint"))
+                .on_click(move || {
+                    edit(model, core, |d| {
+                        d.constraint.get_or_insert_with(String::new);
+                    })
+                });
+        });
+}
+
+#[tessera]
+fn constraint_field(model: Model<ComposerModel>, core: Actor, revision: u64) {
+    let commit = move || {
+        edit(model, core, |d| {
+            if let Some(c) = d.constraint.take() {
+                let c = c.trim().to_owned();
+                if !c.is_empty() {
+                    d.constraints.push(c);
+                }
+            }
+        })
+    };
+    row()
+        .modifier(Modifier::new().fill_max_width())
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .children(move || {
+            key(revision, || {
+                let input = remember(|| {
+                    tessera_components::md3::text_input::TextInputController::new(
+                        Dp(16.0),
+                        None,
+                    )
+                });
+                // The closing menu hands focus back to its anchor; keep asking
+                // for a few frames until the field holds it.
+                let attempts = remember(|| 0_u8);
+                text_field()
+                    .outlined()
+                    .controller(input)
+                    .modifier(Modifier::new().weight(1.0).on_layout_coordinates(move |_| {
+                        if attempts.get() < 12 && !input.with(|i| i.is_focused()) {
+                            attempts.with_mut(|n| *n += 1);
+                            input.with(
+                                tessera_components::md3::text_input::TextInputController::request_focus,
+                            );
+                        }
+                    }))
+                    .min_width(Dp::ZERO)
+                    .label(I18N.text("workspace-add-constraint"))
+                    .accessibility_label(I18N.text("workspace-add-constraint"))
+                    .on_change(move |s: String| {
+                        edit(model, core, |d| d.constraint = Some(s.clone()));
+                        s
+                    })
+                    .on_submit(commit);
+            });
+            icon_button()
+                .standard()
+                .round()
+                .icon(filled::CHECK_SVG)
+                .accessibility_label(I18N.text("composer-constraint-confirm"))
+                .on_click(commit);
+            icon_button()
+                .standard()
+                .round()
+                .icon(filled::CLOSE_SVG)
+                .accessibility_label(I18N.text("composer-constraint-cancel"))
+                .on_click(move || edit(model, core, |d| d.constraint = None));
+        });
+}
+
+/// Sandbox access for this session's Workers: whether the main model reviews
+/// requests for paths outside the workspace. Pending requests appear in the
+/// conversation.
+#[tessera]
+fn permission_menu(model: Model<ComposerModel>, core: Actor) {
+    let revision = remember(|| 0_u64);
+    let _ = revision.get();
+    let menu = remember(MenuController::new);
+    let anchor = remember(LayoutCoordinates::default);
+    let auto = with_backend(|b| b.worker_auto_review(core)).unwrap_or(false);
+    menu_anchor()
+        .controller(menu)
+        .window_anchor(anchor)
+        .placement(MenuPlacement::AboveStart)
+        .anchor_content(move || {
+            icon_button()
+                .standard()
+                .round()
+                .icon(if auto {
+                    tessera_components::md3::material_icons::outlined::VERIFIED_USER_SVG
+                } else {
+                    tessera_components::md3::material_icons::outlined::SHIELD_SVG
+                })
+                .modifier(Modifier::new().on_layout_coordinates(move |c| {
+                    anchor.set_if_changed(c);
+                }))
+                .accessibility_label(I18N.text("sandbox-title"))
+                .accessibility_description(I18N.text(if auto {
+                    "sandbox-auto"
+                } else {
+                    "sandbox-manual"
+                }))
+                .on_click(move || menu.with_mut(MenuController::toggle));
+        })
+        .menu_content(move |_| {
+            for (enabled, label, description) in [
+                (true, "sandbox-auto", "sandbox-auto-help"),
+                (false, "sandbox-manual", "sandbox-manual-help"),
+            ] {
+                default_models::menu_choice(menu, I18N.text(label), auto == enabled, move || {
+                    if auto != enabled {
+                        match with_backend(|b| b.set_worker_auto_review(core, enabled)) {
+                            Ok(()) => revision.with_mut(|n| *n = n.wrapping_add(1)),
                             Err(e) => edit(model, core, |d| d.error = Some(e.to_string())),
                         }
-                    });
+                    }
+                })
+                .supporting_text(I18N.text(description));
             }
         });
 }
