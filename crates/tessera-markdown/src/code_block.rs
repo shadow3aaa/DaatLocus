@@ -157,7 +157,9 @@ fn code_block_header(language: String, shape: Shape, source: Arc<str>) {
     let scheme = theme.color_scheme;
     let mut label_style = theme.typography.label_large;
     label_style.font_size = HEADER_ITEM_SIZE;
-    label_style.line_height = Some(HEADER_ITEM_SIZE);
+    // Text clips to its own line box; a line as tall as the font would cut
+    // descenders ("json" read as "ison"). The header height is unchanged.
+    label_style.line_height = Some(Dp(HEADER_ITEM_SIZE.0 * 1.5));
     let header_height = Dp(HEADER_ITEM_SIZE.0 + 2.0 * BLOCK_INSET.0);
     // Align the icon to the shared inset, leaving 8 dp around the target
     // so the 5 dp focus ring stays clear of the header edges.

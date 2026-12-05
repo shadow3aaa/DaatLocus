@@ -9,11 +9,11 @@ latex-document = ["dep:hayro", "dep:tempfile", "dep:tectonic", "dep:tectonic_bun
 headless = ["tessera-ui/headless"]
 
 [dependencies]
-cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
-glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
-tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
-tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
-tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "4fecb9cdb69e5ca4f358a1080bc6c9681dae09d5" }
+cosmic-text.workspace = true
+glyphon.workspace = true
+tessera-components.workspace = true
+tessera-foundation.workspace = true
+tessera-ui.workspace = true
 mathra = { version = "1.12", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 roxmltree = "0.21"

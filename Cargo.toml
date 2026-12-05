@@ -2,6 +2,17 @@
 resolver = "3"
 members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/daat-locus-sandbox", "crates/tessera-markdown"]
 
+[workspace.dependencies]
+cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-build = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "efd66ffb6ef0d066ba3a8fe2bc4ed192c370b332" }
+
 [profile.dev]
 debug = 0
 opt-level = 1
