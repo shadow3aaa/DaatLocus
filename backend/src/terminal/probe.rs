@@ -142,7 +142,6 @@ fn verify(
         reads,
         Vec::new(),
         private,
-        true,
     )?;
     // Fixed source, fixed relative names. Neither model input nor user files
     // participate. A denied open alone is not evidence that the shell ran.

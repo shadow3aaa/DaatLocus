@@ -2,11 +2,8 @@ pub mod agent_routing;
 mod agent_tool;
 mod assistant_history;
 mod bash_tools;
-pub mod calendar;
 mod config;
 mod context_compaction;
-mod deployment;
-pub mod device_daemon;
 mod dispatch_route;
 mod fork;
 mod frontend_settings;
@@ -27,7 +24,6 @@ mod native_terminal;
 mod native_timer;
 mod notice;
 mod permission;
-pub mod portable_execution;
 mod stream_preview;
 mod trace;
 pub use permission::{PermissionApplication, PermissionResource, PermissionScope};
@@ -36,24 +32,20 @@ mod prompts;
 mod provider_auth;
 mod provider_probe;
 mod reasoning;
-pub mod remote_authority;
 mod runner;
 pub mod sandbox;
 mod store;
 pub use store::WelcomeText;
 mod team;
-pub mod telegram;
 mod terminal;
 mod threads;
 pub mod timer;
 mod user_profile;
-pub mod watchdog;
 
 use anyhow::{Context, Result, ensure};
 pub use config::{
     AppConfig, Locale, Model, ModelApi, ModelDetails, ModelUpdate, Provider, ReasoningBudget,
 };
-pub use deployment::{ExecutionController, ExecutionLease};
 pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};
 pub use github::api::{GithubApiMethod, GithubApiRequest};
@@ -129,32 +121,10 @@ pub struct Backend {
     runner: Runner,
     mcp_stdio: mcp::Stdio,
     github: github::Github,
-    calendar: calendar::Calendar,
     cursor: u64,
     accepts: BTreeMap<u64, (Request, Body)>,
     auth: BTreeMap<String, AuthSlot>,
     pending_titles: BTreeMap<Actor, u64>,
-}
-
-/// A pre-commit failure returns the still-owning backend. It has not
-/// requested process termination and can continue executing.
-pub struct ExecutionHandoffError {
-    backend: Box<Backend>,
-    cause: anyhow::Error,
-}
-
-impl ExecutionHandoffError {
-    pub fn into_parts(self) -> (Backend, anyhow::Error) {
-        (*self.backend, self.cause)
-    }
-}
-
-impl std::fmt::Debug for ExecutionHandoffError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExecutionHandoffError")
-            .field("cause", &self.cause)
-            .finish_non_exhaustive()
-    }
 }
 
 impl Backend {
@@ -174,74 +144,6 @@ impl Backend {
         Self::from_store(store)
     }
 
-    /// Open the same durable execution authority, initially inactive.
-    /// Does not load source-side configuration, workspace files, process
-    /// handles or credentials. Configure the target's ports before activation.
-    pub fn open_execution(dir: &Path, lease: &ExecutionLease) -> Result<Self> {
-        Self::from_store(Store::open_execution(&dir.join("dl.sqlite"), lease)?)
-    }
-
-    pub fn execution_controller(&self) -> ExecutionController {
-        self.store.execution_controller()
-    }
-
-    /// Prepare a capability the target can retain before attempting handoff.
-    /// No state changes and the target cannot open before a successful commit.
-    pub fn prepare_execution_handoff(&self, target: ExecutionController) -> Result<ExecutionLease> {
-        self.store.prepare_execution_handoff(target)
-    }
-
-    /// Commit the new lease and recovery before requesting old local processes
-    /// to stop. Consumes this writer on success, without waiting for or claiming
-    /// process exit. On failure it returns the unfenced writer with the error.
-    pub fn handoff_execution(
-        mut self,
-        lease: &ExecutionLease,
-    ) -> std::result::Result<(), ExecutionHandoffError> {
-        if let Err(cause) = self.store.fence_execution(lease) {
-            return Err(ExecutionHandoffError {
-                backend: Box::new(self),
-                cause,
-            });
-        }
-        self.stop_handoff_ports();
-        Ok(())
-    }
-
-    fn stop_handoff_ports(&mut self) {
-        self.runner.stop_terminals();
-        // Drop the transport handles (requesting stdio child stop) before
-        // releasing the exclusive SQLite writer on return.
-        self.mcp_stdio = mcp::Stdio::default();
-        self.calendar = calendar::Calendar::default();
-    }
-
-    /// Durable source fence, then stop requests. No provider or device port
-    /// on the old handle can continue advancing after the seal.
-    fn seal_portable_execution(&mut self, offer: &portable_execution::Offer) -> Result<()> {
-        self.store.seal_portable_execution(offer)?;
-        self.stop_handoff_ports();
-        self.runner = Runner::default();
-        self.github = github::Github::default();
-        self.auth.clear();
-        self.pending_titles.clear();
-        self.accepts.clear();
-        Ok(())
-    }
-
-    /// Seal the live local writer for a destination prepared on another
-    /// host. On success this drops the writer so export can open the ledger;
-    /// a stop request is not proof of child termination.
-    pub fn seal_execution_for_transfer(
-        mut self,
-        offer: &portable_execution::Offer,
-    ) -> std::result::Result<(), ExecutionHandoffError> {
-        self.seal_portable_execution(offer)
-            .map_err(|cause| ExecutionHandoffError {
-                backend: Box::new(self),
-                cause,
-            })
-    }
     /// A private workspace with the same executor and store schema. Its data
     /// and settings live for the lifetime of this handle only.
     pub fn in_memory() -> Result<Self> {
@@ -254,7 +156,6 @@ impl Backend {
             runner: Runner::default(),
             mcp_stdio: mcp::Stdio::default(),
             github: github::Github::default(),
-            calendar: calendar::Calendar::default(),
             cursor,
             accepts: BTreeMap::new(),
             auth: BTreeMap::new(),
@@ -271,7 +172,6 @@ impl Backend {
         mcp::recover(self.store.mcp_db())?;
         self.mcp_stdio = mcp::Stdio::default();
         self.github = github::Github::default();
-        self.calendar = calendar::Calendar::default();
         self.store.suspend();
         self.store.checkpoint()
     }
@@ -778,21 +678,6 @@ impl Backend {
         self.github.disconnect(core, connection);
     }
 
-    /// Receive the original, unmodified HTTP body and GitHub event/signature
-    /// headers. The host chooses the configured Session and connection by route,
-    /// never from payload fields. This is a library ingress, not a web server.
-    pub fn ingest_github_webhook(
-        &mut self,
-        core: Actor,
-        connection: u64,
-        event: &str,
-        signature: &str,
-        body: &[u8],
-    ) -> Result<GithubIngressReport> {
-        self.github
-            .webhook(&mut self.store, core, connection, event, signature, body)
-    }
-
     /// Read one page of up to 20 PRs in descending update order. The next
     /// pump commits its Trigger dispositions and next-page cursor together.
     /// After the final page, a new poll starts a fresh sweep.
@@ -806,8 +691,7 @@ impl Backend {
 
     pub fn set_github_account(&mut self, token: Option<&str>) -> Result<()> {
         anyhow::ensure!(
-            self.store.foreground
-                && matches!(self.execution_controller(), ExecutionController::Local(_)),
+            self.store.foreground,
             "GitHub account requires a local writer"
         );
         self.github.set_account(token)
@@ -1108,21 +992,6 @@ impl Backend {
         );
         self.store.attachment(id)
     }
-    pub fn configure_calendar(
-        &mut self,
-        core: Actor,
-        connection: u64,
-        options: Option<calendar::Options>,
-    ) -> Result<()> {
-        ensure!(self.store.foreground, "Inactive execution writer");
-        self.calendar
-            .configure(&mut self.store, core, connection, options)
-    }
-
-    pub fn calendar_status(&self, core: Actor, connection: u64) -> Option<calendar::Status> {
-        self.calendar.status(core, connection)
-    }
-
     pub fn create_timer(&mut self, core: Actor, schedule: timer::Schedule) -> Result<u64> {
         ensure!(self.store.foreground, "Inactive execution writer");
         self.store.create_timer(core, schedule)
@@ -1208,12 +1077,10 @@ impl Backend {
             && (self.runner.terminals_need_fence()
                 || s.terminal_mode_changed
                 || s.terminal.as_ref().is_some_and(|host| host.probe_pending())
-                || (s.kernel.online() && s.device_expiry_due())
                 || s.timer_due()
                 || self.mcp_stdio.needs_pump()
                 || self.github.needs_pump()
                 || self.github.automations_due(s)
-                || self.calendar.needs_pump(s)
                 || self.runner.idle_needs_pump(s)
                 || self.runner.team_needs_pump(s)
                 || s.next_router_local(None).is_ok_and(|head| head.is_some())
@@ -1238,10 +1105,6 @@ impl Backend {
                     })))
     }
     pub fn pump(&mut self) -> Result<(bool, Vec<(Request, Body)>)> {
-        self.pump_execution(false)
-    }
-
-    fn pump_execution(&mut self, remote_advance: bool) -> Result<(bool, Vec<(Request, Body)>)> {
         if !self.store.foreground {
             return Ok((false, vec![]));
         }
@@ -1261,16 +1124,10 @@ impl Backend {
         }
         let mcp_changed = self.mcp_stdio.pump(&self.store);
         let github_changed = self.github.pump(&mut self.store)?;
-        let calendar_changed = !remote_advance && self.calendar.pump(&mut self.store, false)?;
-        let devices_changed = self.store.kernel.online() && self.store.retire_due_devices()?;
-        // Remote authorities have their own bounded producer, independent of Advance.
-        let timers_changed = !remote_advance && self.store.pump_timers(false)?;
-        let timeline_changed = self.runner.pump(
-            &mut self.store,
-            &mut self.mcp_stdio,
-            &mut self.github,
-            remote_advance,
-        )?;
+        let timers_changed = self.store.pump_timers()?;
+        let timeline_changed =
+            self.runner
+                .pump(&mut self.store, &mut self.mcp_stdio, &mut self.github)?;
         let mcp_changed = mcp_changed?;
         let mut accepted = vec![];
         for id in self.store.project(self.cursor)? {
@@ -1285,8 +1142,6 @@ impl Backend {
                 || terminal_mode_changed
                 || timeline_changed
                 || github_changed
-                || calendar_changed
-                || devices_changed
                 || timers_changed
                 || n != self.store.kernel.length
                 || start != self.cursor,

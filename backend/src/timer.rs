@@ -1,13 +1,12 @@
-//! Durable UTC timer cursors. A host pulse admits occurrences, not model actions.
+//! Durable UTC timer cursors. The local pump admits occurrences, not model actions.
 use crate::{Actor, Event, SessionStatus, agent_routing, kernel::Kernel};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIN_INTERVAL_MS: u64 = 60_000;
 const MAX_ID: u64 = i64::MAX as u64;
-pub(crate) const POLL: Duration = Duration::from_secs(1);
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agent_timer_schedules(
  id INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, next_ms INTEGER,
@@ -19,7 +18,7 @@ CREATE INDEX IF NOT EXISTS agent_timer_core ON agent_timer_schedules(core,id);";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Schedule {
-    /// UTC Unix milliseconds. A past deadline becomes eligible on the next pulse.
+    /// UTC Unix milliseconds. A past deadline becomes eligible on the next pump.
     pub first_at_ms: u64,
     /// Fixed interval from the scheduled occurrence, not the actual delivery time.
     pub interval_ms: Option<u64>,

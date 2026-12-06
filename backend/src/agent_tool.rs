@@ -1,5 +1,5 @@
 //! DL.AgentTool's Provider boundary and canonical tool arguments.
-use crate::{device_daemon as device, provider_auth::ProviderWire, terminal};
+use crate::{provider_auth::ProviderWire, terminal};
 use anyhow::{Context, Result, ensure};
 use serde::{
     Deserialize, Serialize,
@@ -58,7 +58,6 @@ pub(crate) struct Offers {
     pub delegate: bool,
     pub router_dispatch: bool,
     pub(crate) router_read: Vec<crate::ThreadLink>,
-    pub device: Option<device::WorkerGrant>,
 }
 
 impl Offers {
@@ -72,7 +71,6 @@ impl Offers {
             || self.channel
             || self.delegate
             || self.router_dispatch
-            || self.device.is_some()
     }
 
     pub fn router_dispatch(router_read: Vec<crate::ThreadLink>, channel: bool) -> Self {
@@ -104,7 +102,6 @@ const REVIEW_FIELDS: &[Field] = &[
 pub(crate) enum NativeCall {
     Terminal(terminal::Invocation, String, String),
     Permission(PermissionInput, String),
-    Device(device::WorkerGrant, String),
     Note(String, String),
     Timer(crate::native_timer::Args, String),
     ThreadRead(crate::ThreadMessageId, String),
@@ -112,7 +109,7 @@ pub(crate) enum NativeCall {
     Delegate(Vec<String>, Vec<Option<String>>, String),
     RouterDispatch(Vec<String>, Vec<Option<String>>, String),
     RouterRead(crate::ThreadLink, String),
-    Team(Vec<String>, Option<(u32, device::WorkerGrant)>, String),
+    Team(Vec<String>, String),
 }
 
 pub(crate) enum GithubCommand {
@@ -128,7 +125,6 @@ impl NativeCall {
         match self {
             Self::Terminal(_, _, id)
             | Self::Permission(_, id)
-            | Self::Device(_, id)
             | Self::Note(_, id)
             | Self::Timer(_, id)
             | Self::ThreadRead(_, id)
@@ -136,7 +132,7 @@ impl NativeCall {
             | Self::Delegate(_, _, id)
             | Self::RouterDispatch(_, _, id)
             | Self::RouterRead(_, id)
-            | Self::Team(_, _, id) => id,
+            | Self::Team(_, id) => id,
         }
     }
 }
@@ -187,11 +183,8 @@ fn worker_definitions(offered: &Offers) -> Vec<(String, String, Value)> {
     if offered.delegate {
         definitions.push((crate::native_delegate::ALIAS.into(), "Delegate one focused goal or several independent goals to new Workers. Use a single goal or an array; short titles are optional. You resume with the outcomes in goal order. Do not delegate to test tools or to send a message.".into(), crate::native_delegate::schema()));
     }
-    if offered.device.is_some() {
-        definitions.push((device::TOOL_NAME.into(), "Run the single host-approved read-only device profile for this Worker task. Use an empty object, and only call if the current task needs this profile.".into(), parameters(&[])));
-    }
     if offered.team {
-        definitions.push((crate::team::ALIAS.into(), "Run one to eight independent analyses of material included in the goals. Team members have no Bash or workspace access and cannot delegate. If device_member is offered, that one selected member can use only the approved read-only profile. Findings return to the calling Worker.".into(), crate::team::schema(offered.device.is_some())));
+        definitions.push((crate::team::ALIAS.into(), "Run one to eight independent analyses of material included in the goals. Team members have no Bash or workspace access and cannot delegate. Findings return to the calling Worker.".into(), crate::team::schema()));
     }
     definitions
 }
@@ -493,15 +486,6 @@ fn parse_call(
             .context("Expected nonempty note text")?;
         return Ok(Some(NativeCall::Note(text.into(), native_id(call_id)?)));
     }
-    if alias == device::TOOL_NAME {
-        let grant = offered
-            .device
-            .clone()
-            .context("Device profile was not offered")?;
-        project_parameters(&[], &mut args)?;
-        validate(&[], &args)?;
-        return Ok(Some(NativeCall::Device(grant, native_id(call_id)?)));
-    }
     if alias == crate::native_read::ALIAS {
         ensure!(
             !offered.thread_read.is_empty(),
@@ -516,8 +500,10 @@ fn parse_call(
     }
     if alias == crate::team::ALIAS {
         ensure!(offered.team, "Team was not offered");
-        let (goals, device) = crate::team::arguments(&args, offered.device.as_ref())?;
-        return Ok(Some(NativeCall::Team(goals, device, native_id(call_id)?)));
+        return Ok(Some(NativeCall::Team(
+            crate::team::arguments(&args)?,
+            native_id(call_id)?,
+        )));
     }
     ensure!(offered.terminal, "Terminal tools were not offered");
     Ok(Some(NativeCall::Terminal(
@@ -629,7 +615,7 @@ pub(crate) fn append_rejection(
 }
 
 /// Durable receipts are untrusted data, even inside native result blocks.
-/// Correlation uses Provider call IDs, never an MCP or device ticket ID.
+/// Correlation uses Provider call IDs, never an MCP ticket ID.
 pub(crate) fn append_native_history(
     messages: &mut Vec<Value>,
     binding: &McpProviderBinding,

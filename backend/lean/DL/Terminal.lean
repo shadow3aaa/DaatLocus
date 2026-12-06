@@ -279,14 +279,12 @@ def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child
 def commandPathArgs (hostReads : Bool) (args : List String) : List String :=
   args ++ if hostReads then ["--dl-host-path"] else []
 
-/-- The device daemon's separately configured profile does not inherit the
-    interactive Session's host-read policy. -/
-def launchPolicy (device : Bool) (grants : List Sandbox.Grant) : Sandbox.Policy :=
-  { grants, exclusions := [], readOnly := device, hostReads := !device }
+def launchPolicy (grants : List Sandbox.Grant) : Sandbox.Policy :=
+  { grants, exclusions := [], readOnly := false, hostReads := true }
 
 theorem sessionReadDoesNotNeedGrant (grants path) :
-    Sandbox.permits (launchPolicy false grants).hostReads
-      (Sandbox.effective (launchPolicy false grants)) .read path = true := by
+    Sandbox.permits (launchPolicy grants).hostReads
+      (Sandbox.effective (launchPolicy grants)) .read path = true := by
   apply Sandbox.hostReadsUnrestricted
 
 /- Implementation boundary: only the trusted host supplies the installed
@@ -300,12 +298,11 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
     workspace binding, resolve the selected workdir to an existing canonical
     directory without shell expansion, then admit it under the same sandbox
     policy. The launch directory never contributes a grant. Existing application
-    data may not overlap the workspace or runtime grants. For host-read launches
-    the shell prepends its own bundle
-   to the forwarded PATH in native search order. Scoped device launches still
-   use only the bundle initially. Source is a single operand, never an option.
+     data may not overlap the workspace or runtime grants. The shell prepends its
+     own bundle to the forwarded PATH in native search order. Source is a
+     single operand, never an option.
     Only the effective full-access mode launches the same bundle as the app's
-    OS user, without changing connector or device privileges or inheriting
+     OS user, without changing connector privileges or inheriting
     additional environment variables. A failed sandbox launch is never retried
     as a direct launch. Full access is not a security boundary.
 
@@ -324,8 +321,7 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
 
      No cumulative call quota. Limits: 16 owned process handles globally and
     16 KiB per output page, not a total log size. Ended handles may be evicted
-    without revoking archive reads. Device receipts stay bounded and do
-    not expose an interactive archive ID. Old IDs are never rebound. Suspend, changes
+     without revoking archive reads. Old IDs are never rebound. Suspend, changes
    to the admitted conversation and cancellation of any job in the launch's
    ancestry fence the handle and request stop. Missing owner jobs fail closed.
     Ordinary pipe launches have closed stdin; PTY launches require native

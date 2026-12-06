@@ -631,8 +631,6 @@ structure Pull where
 
 inductive Kind where | pull | comment | review | check
   deriving DecidableEq
-inductive Source where | webhook | poll
-  deriving DecidableEq
 
 structure Event where
   connection : Nat
@@ -656,27 +654,23 @@ def targeted (c : Connection) (p : Pull) : Bool :=
   p.instanceId == c.instanceId && c.allowedRepositories.contains p.repositoryId && p.number > 0
 
 structure Port where
-  webhookVerified : Nat → Event → Bool
   apiAuthenticated : Nat → Event → Bool
   correspondsToPull : Event → Prop
 
 structure PlatformAssumptions (p : Port) : Prop where
-  webhookBodyBound : ∀ c e, p.webhookVerified c e = true → p.correspondsToPull e
   apiPageBound : ∀ c e, p.apiAuthenticated c e = true → p.correspondsToPull e
 
-def admitting (port : Port) (c : Connection) (source : Source) (e : Event) : Bool :=
+def admitting (port : Port) (c : Connection) (e : Event) : Bool :=
   e.connection == c.id && targeted c e.pull && !e.revision.isEmpty &&
-  match source with
-  | .webhook => port.webhookVerified c.id e
-  | .poll => port.apiAuthenticated c.id e
+    port.apiAuthenticated c.id e
 
 structure Inbox where
   seen : List EventKey := []
   events : List Event := []
   cursor : Nat → Option String := fun _ => none
 
-def ingest (port : Port) (c : Connection) (source : Source) (s : Inbox) (e : Event) : Inbox :=
-  if admitting port c source e && !(s.seen.contains (key e)) then
+def ingest (port : Port) (c : Connection) (s : Inbox) (e : Event) : Inbox :=
+  if admitting port c e && !(s.seen.contains (key e)) then
     { s with seen := key e :: s.seen, events := s.events ++ [e] } else s
 
 /-- Authenticated incremental page, with an opaque cursor for this connection.
@@ -684,8 +678,8 @@ def ingest (port : Port) (c : Connection) (source : Source) (s : Inbox) (e : Eve
     An expired cursor requires connector reconciliation, not invented events. -/
 def commitPage (p : Port) (c : Connection) (s : Inbox) (previous next : Option String)
     (items : List Event) : Option Inbox :=
-  if s.cursor c.id == previous && items.length ≤ 100 && items.all (admitting p c .poll) then
-    let out := items.foldl (ingest p c .poll) s
+  if s.cursor c.id == previous && items.length ≤ 100 && items.all (admitting p c) then
+    let out := items.foldl (ingest p c) s
     some { out with cursor := Thread.put s.cursor c.id next }
   else none
 
@@ -722,14 +716,13 @@ def postAllowed (c : Connection) (revision : Nat) (gs : List AgentTool.Grant) (o
   authorized c revision gs owner pull .postComment && !speculative && !body.isEmpty
 
 structure Contract : Prop where
-  webhookChecked : ∀ p c e, admitting p c .webhook e = true →
-    p.webhookVerified c.id e = true ∧ targeted c e.pull = true
-  apiChecked : ∀ p c e, admitting p c .poll e = true → p.apiAuthenticated c.id e = true
-  admittedPullIsAuthentic : ∀ p, PlatformAssumptions p → ∀ c source e,
-    admitting p c source e = true → p.correspondsToPull e
-  duplicateStable : ∀ p c source s e, s.seen.contains (key e) = true → ingest p c source s e = s
+  apiChecked : ∀ p c e, admitting p c e = true →
+    p.apiAuthenticated c.id e = true ∧ targeted c e.pull = true
+  admittedPullIsAuthentic : ∀ p, PlatformAssumptions p → ∀ c e,
+    admitting p c e = true → p.correspondsToPull e
+  duplicateStable : ∀ p c s e, s.seen.contains (key e) = true → ingest p c s e = s
   pageCheckpoint : ∀ p c s previous next items out, commitPage p c s previous next items = some out →
-    s.cursor c.id = previous ∧ out.cursor c.id = next ∧ items.all (admitting p c .poll) = true ∧
+    s.cursor c.id = previous ∧ out.cursor c.id = next ∧ items.all (admitting p c) = true ∧
     ∀ other, other ≠ c.id → out.cursor other = s.cursor other
   postNeedsGrant : ∀ c rev gs owner pull spec body, postAllowed c rev gs owner pull spec body = true →
     AgentTool.permits gs owner (toolId c rev .postComment) (required pull .postComment) = true ∧ spec = false
@@ -748,12 +741,10 @@ structure Candidate where
   repository : Nat
   associatedRepository : Nat
   number : Nat
-  kind : Kind
   object : Nat
   revision : String
   body : String
 
-def maxItems : Nat := 32
 def apiWindow : Nat := 20
 def maxPayload : Nat := 2097152
 
@@ -797,23 +788,16 @@ theorem automationDefaultContent (event : String) : automationContent "" event =
 def fixedBinding (stored proposed : Option Binding) : Bool :=
   stored.isNone || stored == proposed
 
-def authenticatedWebhook (hasSecret signatureVerified withinLimit : Bool) : Bool :=
-  hasSecret && signatureVerified && withinLimit
-
-/-- Source-specific decoders supply both repository anchors. For API these
-    are the requested numeric repository and the response's PR base repo;
-    for PR/review/check webhooks use the signed repo and the signed PR ref.
-    Issue comments require the signed PR marker and use that issue's repo. -/
+/-- Both the requested numeric repository and the response's PR base
+    repository must match the binding. -/
 def normalize (binding : Binding) (row : Candidate) : Option Event :=
   if row.repository == binding.repository && row.associatedRepository == binding.repository &&
       row.number > 0 && row.object > 0 && !row.revision.isEmpty && !row.body.isEmpty then
     some ⟨binding.connection, ⟨binding.instanceId, binding.repository, row.number⟩,
-      row.kind, row.object, row.revision, row.body⟩
+      .pull, row.object, row.revision, row.body⟩
   else none
 
-/-- Both PR decoders use the same policy for identity. The authenticated
-    timestamp, head SHA, state and draft flag describe a snapshot (not the
-    delivery attempt or action string). -/
+/-- The timestamp, head SHA, state and draft flag identify a PR snapshot. -/
 def pullRevision (updated head state : String) (draft : Bool) : String :=
   updated ++ "/" ++ head ++ "/" ++ state ++ "/" ++ (if draft then "draft" else "ready")
 
@@ -827,7 +811,7 @@ def scopedKey (binding : Binding) (observed : Event) : IngressKey := ⟨binding.
 def stage (expected captured : Binding) (generation capturedGeneration : Nat)
     (active authenticated : Bool) (items : List Candidate) : Option (List Event) := do
   if expected == captured && generation == capturedGeneration && active && authenticated &&
-      items.length ≤ maxItems then items.mapM (normalize expected) else none
+      items.length ≤ apiWindow then items.mapM (normalize expected) else none
 
 structure Journal where
   seen : List IngressKey := []
@@ -843,7 +827,7 @@ def commit (s : Journal) (binding : Binding) (staged : Option (List Event)) (ok 
 
 /-- A REST poll reads one bounded page per host request. `none` starts a
     fresh sweep. Page numbers are traversal state, not a consistent snapshot
-    of a changing repository. Signed webhooks do not modify this cursor. -/
+    of a changing repository. -/
 def pageNumber (cursor : Option Nat) : Nat := cursor.getD 1
 
 def validNext (previous next : Option Nat) (count : Nat) : Bool :=
@@ -857,25 +841,20 @@ def commitPoll (s : Journal) (binding : Binding) (current previous next : Option
   if ok && current == previous && validNext previous next items.length then
     some (commit s binding (some items) true, next) else none
 
-/-- Network/codec boundary. Authenticate bytes before decoding; signature
-    verification itself is not a predicate supplied by models. GitHub TLS
-    responses for numeric repo routes have corresponding PR base IDs.
-    Neither platform property replaces normalization or deduplication. -/
+/-- GitHub TLS responses for numeric repository routes have corresponding
+    PR base IDs. Normalization and deduplication still apply. -/
 structure ExternalPort where
-  platformSigned : Binding → ByteArray → ByteArray → Prop
-  verified : Binding → ByteArray → ByteArray → Prop
   receivedRest : Binding → List Candidate → Prop
   baseScoped : Binding → List Candidate → Prop
 
 structure ExternalAssumptions (p : ExternalPort) : Prop where
-  realDelivery : ∀ b body tag, p.platformSigned b body tag → p.verified b body tag
   restIdentity : ∀ b items, p.receivedRest b items → p.baseScoped b items
 
 structure Contract : Prop where
   normalizedScope : ∀ b c e, normalize b c = some e →
     c.repository = b.repository ∧ c.associatedRepository = b.repository ∧ e.connection = b.connection ∧
     e.pull.instanceId = b.instanceId ∧ e.pull.repositoryId = b.repository ∧ e.pull.number = c.number ∧
-    e.objectId = c.object ∧ e.revision = c.revision
+    e.kind = .pull ∧ e.objectId = c.object ∧ e.revision = c.revision
   staleOrUnauthenticated : ∀ expected captured gen old active authenticated items,
     (expected ≠ captured ∨ gen ≠ old ∨ active = false ∨ authenticated = false) →
     stage expected captured gen old active authenticated items = none
@@ -885,8 +864,6 @@ structure Contract : Prop where
   sameObjectSameKey : ∀ a b x y, a.core = b.core → key x = key y → scopedKey a x = scopedKey b y
   isolatedSession : ∀ a b x y, a.core ≠ b.core → scopedKey a x ≠ scopedKey b y
   noRebind : ∀ stored proposed, fixedBinding (some stored) (some proposed) = true → stored = proposed
-  verifyBeforeDecode : ∀ secret signature size, authenticatedWebhook secret signature size = true →
-    secret = true ∧ signature = true ∧ size = true
   pollAtomic : ∀ s b current previous next staged ok out saved,
     commitPoll s b current previous next staged ok = some (out, saved) →
     ∃ items, staged = some items ∧ ok = true ∧ current = previous ∧
@@ -900,7 +877,7 @@ theorem verified : Contract := by
     rename_i guard
     cases h
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guard
-    exact ⟨guard.1.1.1.1.1, guard.1.1.1.1.2, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    exact ⟨guard.1.1.1.1.1, guard.1.1.1.1.2, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   · intro expected captured gen old active authenticated items no
     rcases no with bad | bad | bad | bad <;> simp [stage, bad]
   · intros; rfl
@@ -909,9 +886,6 @@ theorem verified : Contract := by
   · intro a b x y owner id; simp [scopedKey, owner, id]
   · intro a b x y different h; exact different (congrArg IngressKey.core h)
   · intro stored proposed h; simpa [fixedBinding] using h
-  · intro secret signature size h
-    simp [authenticatedWebhook, Bool.and_eq_true] at h
-    exact ⟨h.1.1, h.1.2, h.2⟩
   · intro s b current previous next staged ok out saved h
     cases staged with
     | none => simp [commitPoll] at h

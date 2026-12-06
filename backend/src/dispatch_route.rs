@@ -5,7 +5,6 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub(crate) const LEGACY_TABLE: &str = "agent_core_legacy_children";
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agent_core_legacy_children(
     core INTEGER NOT NULL, request_key INTEGER NOT NULL, child_key INTEGER NOT NULL,
     epoch INTEGER NOT NULL, ordinal INTEGER NOT NULL, worker INTEGER NOT NULL,

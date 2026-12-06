@@ -60,7 +60,6 @@ fn welcome_facts(text: WelcomeText) -> Result<[Event; 7]> {
 
 pub struct Store {
     db: Connection,
-    authority: crate::deployment::Authority,
     config_dir: Option<PathBuf>,
     private_dir: Option<PathBuf>,
     pub terminal: Option<crate::terminal::Host>,
@@ -129,18 +128,6 @@ impl Resources for Boundary<'_> {
             crate::team::WAIT_REASON => {
                 crate::team::waiting(self.k, r, source)
                     && crate::team::ready(self.db, r, source).unwrap_or(false)
-            }
-            crate::device_daemon::WAIT_REASON => {
-                self.k.workers.get(&source.actor) == Some(&r.core)
-                    && self
-                        .k
-                        .session_records
-                        .get(&r.core)
-                        .is_some_and(|s| s.status == SessionStatus::Active)
-                    && !self.k.superseded(r)
-                    && crate::runner::terminal_lineage(self.k, r)
-                    && crate::device_daemon::resume(self.db, r, source)
-                        .is_ok_and(|resume| resume.is_some())
             }
             _ => false,
         }
@@ -264,11 +251,6 @@ impl Store {
         self.db.path() == Some("")
     }
 
-    pub(crate) fn create_transfer_schema(path: &Path) -> Result<()> {
-        let db = Connection::open(path)?;
-        Self::configure_disk(&db)?;
-        Self::init(db, None, None, crate::deployment::Open::Unmanaged, None).map(drop)
-    }
     pub fn open(path: &Path, welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open(path)?;
         Self::configure_disk(&db)?;
@@ -276,32 +258,7 @@ impl Store {
             db,
             Some(config_dir(path)),
             path.parent().map(Path::to_owned),
-            crate::deployment::Open::Unmanaged,
-            Some(welcome),
-        )
-    }
-
-    pub(crate) fn open_execution(path: &Path, lease: &crate::ExecutionLease) -> Result<Self> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::configure_disk(&db)?;
-        Self::init(
-            db,
-            None,
-            path.parent().map(Path::to_owned),
-            crate::deployment::Open::Leased(lease),
-            None,
-        )
-    }
-
-    pub(crate) fn open_authority_service(path: &Path) -> Result<Self> {
-        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        Self::configure_disk(&db)?;
-        Self::init(
-            db,
-            None,
-            path.parent().map(Path::to_owned),
-            crate::deployment::Open::Service,
-            None,
+            welcome,
         )
     }
 
@@ -315,42 +272,26 @@ impl Store {
     pub fn memory(welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open_in_memory()?;
         db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=MEMORY;")?;
-        Self::init(
-            db,
-            None,
-            None,
-            crate::deployment::Open::Unmanaged,
-            Some(welcome),
-        )
+        Self::init(db, None, None, welcome)
     }
 
     fn init(
         mut db: Connection,
         config_dir: Option<PathBuf>,
         private_dir: Option<PathBuf>,
-        mode: crate::deployment::Open<'_>,
-        welcome: Option<WelcomeText>,
+        welcome: WelcomeText,
     ) -> Result<Self> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
-        tx.execute_batch(crate::deployment::SCHEMA)?;
-        let authority = crate::deployment::Authority::open(&tx, mode)?;
-        let config = if let Some(dir) = &config_dir {
-            AppConfig::load(dir)?
-        } else {
-            let mut config = AppConfig::default();
-            if !matches!(mode, crate::deployment::Open::Unmanaged) {
-                // A handed-off writer does not load source-side settings or
-                // Provider/OAuth bindings. Local ports are explicit opt-ins.
-                config.models.clear();
-                config.providers.clear();
-            }
-            config
-        };
         let initialized: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='facts')",
             [],
             |row| row.get(0),
         )?;
+        let config = if let Some(dir) = &config_dir {
+            AppConfig::load(dir)?
+        } else {
+            AppConfig::default()
+        };
         tx.execute_batch("
             CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS feed(pos INTEGER PRIMARY KEY, ref INTEGER NOT NULL UNIQUE REFERENCES facts(id));
@@ -380,7 +321,6 @@ impl Store {
         tx.execute_batch(crate::context_compaction::SCHEMA)?;
         tx.execute_batch(crate::bash_tools::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
-        tx.execute_batch(crate::agent_routing::RETIRE_REMOVED_NOTICES)?;
         tx.execute_batch(crate::native_router::SCHEMA)?;
         tx.execute_batch(crate::dispatch_route::SCHEMA)?;
         tx.execute_batch(crate::native_router_read::SCHEMA)?;
@@ -388,8 +328,6 @@ impl Store {
         tx.execute_batch(crate::github::automation::SCHEMA)?;
         tx.execute_batch(crate::github::read::SCHEMA)?;
         crate::github::login::init(&tx)?;
-        tx.execute_batch(crate::device_daemon::SCHEMA)?;
-        tx.execute_batch(crate::watchdog::SCHEMA)?;
         crate::team::init(&tx)?;
         crate::native_note::init(&tx)?;
         tx.execute_batch(crate::native_timer::SCHEMA)?;
@@ -398,15 +336,10 @@ impl Store {
         tx.execute_batch(crate::native_terminal::SCHEMA)?;
         tx.execute_batch(crate::timer::SCHEMA)?;
         crate::timer::ensure_manual_pause(&tx)?;
-        tx.execute_batch(crate::telegram::SCHEMA)?;
-        tx.execute_batch(crate::calendar::SCHEMA)?;
-        if !matches!(mode, crate::deployment::Open::Unmanaged) {
-            crate::device_daemon::retire_issued(&tx)?;
-        }
         let frontend_settings = frontend_settings::load(&tx, config_dir.as_deref())?;
         user_profile::init(&tx)?;
         let user_profile = user_profile::load(&tx, config_dir.is_some())?;
-        if let Some(welcome) = welcome.filter(|_| !initialized) {
+        if !initialized {
             for event in welcome_facts(welcome)? {
                 tx.execute(
                     "INSERT INTO facts(body) VALUES (?)",
@@ -417,64 +350,10 @@ impl Store {
                 }
             }
         }
+        let (generation, kernel) = read_kernel(&tx)?;
         tx.commit()?;
-        let snapshot = db
-            .query_row(
-                "SELECT generation,body FROM snapshot_v2 WHERE singleton=1",
-                [],
-                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        let (mut generation, mut kernel) = match snapshot {
-            Some((g, data)) => {
-                let (mut kernel, edits): (Kernel, EditIndex) = bincode::deserialize(&data)?;
-                kernel.edits = edits;
-                (g, kernel)
-            }
-            None => match db
-                .query_row(
-                    "SELECT generation,body FROM snapshot_v1 WHERE singleton=1",
-                    [],
-                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .optional()?
-            {
-                Some((g, data)) => (g, bincode::deserialize::<Kernel>(&data)?),
-                None => (0, Kernel::default()),
-            },
-        };
-        {
-            let mut stmt = db.prepare("SELECT body FROM facts WHERE id>? ORDER BY id")?;
-            for row in stmt.query_map([kernel.length], |r| r.get::<_, String>(0))? {
-                let e: Event =
-                    serde_json::from_str(&row?).context("Failed to decode committed event")?;
-                if matches!(e, Event::Restart) {
-                    generation += 1;
-                }
-                kernel.apply(&e);
-            }
-        }
-        {
-            // Cancellation history still folds normally; the durable
-            // tombstone overlay removes scheduling authority after replay.
-            let mut stmt = db.prepare("SELECT worker,core FROM retired_workers")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as Actor,
-                    row.get::<_, i64>(1)? as Actor,
-                ))
-            })?;
-            for row in rows {
-                let (worker, core) = row?;
-                if kernel.workers.get(&worker) == Some(&core) {
-                    kernel.workers.remove(&worker);
-                    kernel.queues.remove(&worker);
-                }
-            }
-        }
         Ok(Self {
             db,
-            authority,
             config_dir,
             private_dir,
             terminal: None,
@@ -652,12 +531,7 @@ impl Store {
     ) -> Result<bool> {
         use crate::{SandboxStatus, TerminalMode::*};
         ensure!(
-            self.foreground
-                && self.active_session(core)
-                && matches!(
-                    self.execution_controller(),
-                    crate::ExecutionController::Local(_)
-                ),
+            self.foreground && self.active_session(core),
             "Terminal mode can only be changed by the local owner of an active Session"
         );
         let host = self
@@ -767,27 +641,6 @@ impl Store {
         self.private_dir.as_deref()
     }
 
-    pub(crate) fn apply_github_webhook(
-        &mut self,
-        core: Actor,
-        events: Vec<crate::github::Ingress>,
-    ) -> Result<bool> {
-        if !self.kernel.online() {
-            return Ok(false);
-        }
-        if !self.active_session(core) {
-            return Ok(true);
-        }
-        let tx = self.db.transaction()?;
-        if !self.authority.enter_ingress(&tx)? {
-            return Ok(false);
-        }
-        agent_routing::stage_github(&tx, &self.kernel, core, events)?;
-        crate::deployment::leave_remote(&tx)?;
-        tx.commit()?;
-        Ok(true)
-    }
-
     pub(crate) fn active_session(&self, core: Actor) -> bool {
         self.kernel
             .session_records
@@ -831,7 +684,6 @@ impl Store {
             )?;
             crate::permission::remove_worker(tx, core, worker)?;
             crate::mcp::remove_worker(tx, core, worker)?;
-            crate::device_daemon::remove_worker(tx, core, worker)?;
 
             crate::threads::remove_worker(tx, core, worker)
         })?;
@@ -1233,7 +1085,7 @@ impl Store {
         }
         agent_routing::next_local_head(&self.db, after, true, |core, decision| {
             self.active_session(core)
-                && matches!(decision, agent_routing::Decision::Tell { channel: agent_routing::Channel::Conversation, text, .. } if !text.is_empty())
+                && matches!(decision, agent_routing::Decision::Tell { text, .. } if !text.is_empty())
         })
     }
 
@@ -1241,10 +1093,7 @@ impl Store {
         &mut self,
         permit: &agent_routing::NoticePermit,
     ) -> Result<bool> {
-        if !self.foreground
-            || self.generation != permit.issue_fence
-            || permit.channel != agent_routing::Channel::Conversation
-        {
+        if !self.foreground || self.generation != permit.issue_fence {
             return Ok(false);
         }
         agent_routing::confirm_conversation_notice(&mut self.db, permit)
@@ -1577,11 +1426,6 @@ impl Store {
         {
             return Ok(false);
         }
-        if let Some((_, grant)) = &selection.device
-            && self.worker_device_offer(request, source.actor)?.as_ref() != Some(grant)
-        {
-            return Ok(false);
-        }
         self.commit_batch_with(
             generation,
             vec![
@@ -1608,23 +1452,6 @@ impl Store {
         crate::team::settle(&tx, ticket, result)?;
         tx.commit()?;
         Ok(())
-    }
-
-    pub(crate) fn schedule_team_device(
-        &mut self,
-        ticket: &crate::team::Ticket,
-        selection: &crate::device_daemon::Selection,
-    ) -> Result<bool> {
-        if !self.foreground || self.generation != ticket.generation {
-            return Ok(false);
-        }
-        let tx = self.db.transaction()?;
-        if !crate::team::waiting(&self.kernel, &ticket.request, ticket.source) {
-            return Ok(false);
-        }
-        let scheduled = crate::team::schedule_device(&tx, ticket, selection)?;
-        tx.commit()?;
-        Ok(scheduled)
     }
 
     pub(crate) fn finish_idle_task(
@@ -1812,49 +1639,6 @@ impl Store {
             .context("Execution generations exhausted")
     }
 
-    pub(crate) fn execution_controller(&self) -> crate::ExecutionController {
-        self.authority.controller()
-    }
-
-    pub(crate) fn prepare_execution_handoff(
-        &self,
-        target: crate::ExecutionController,
-    ) -> Result<crate::ExecutionLease> {
-        ensure!(
-            self.foreground && self.private_dir.is_some(),
-            "Handoff requires the active durable execution writer"
-        );
-        self.authority.prepare(target)
-    }
-
-    pub(crate) fn fence_execution(&mut self, lease: &crate::ExecutionLease) -> Result<()> {
-        ensure!(
-            self.foreground && self.private_dir.is_some(),
-            "Handoff requires the active durable execution writer"
-        );
-        let generation = self.next_generation()?;
-        self.append_with_history(Event::Restart, None, Some(TransferCommit::Rotate(lease)))?;
-        self.generation = generation;
-        self.foreground = false;
-        Ok(())
-    }
-
-    pub(crate) fn install_remote_guard(&mut self) -> Result<()> {
-        crate::deployment::install_remote_guard(&mut self.db)
-    }
-
-    pub(crate) fn enter_remote(&self, lease: &crate::ExecutionLease) -> Result<bool> {
-        crate::deployment::enter_remote(&self.db, lease)
-    }
-
-    pub(crate) fn leave_remote(&self) -> Result<()> {
-        crate::deployment::leave_remote(&self.db)
-    }
-
-    pub(crate) fn device_db(&mut self) -> &mut Connection {
-        &mut self.db
-    }
-
     pub(crate) fn create_timer(
         &self,
         core: Actor,
@@ -1881,8 +1665,8 @@ impl Store {
                 .unwrap_or(false)
     }
 
-    pub(crate) fn pump_timers(&mut self, service_pulse: bool) -> Result<bool> {
-        if !self.kernel.online() || (!service_pulse && !self.foreground) {
+    pub(crate) fn pump_timers(&mut self) -> Result<bool> {
+        if !self.kernel.online() || !self.foreground {
             return Ok(false);
         }
         let now = crate::timer::utc_ms()?;
@@ -1890,479 +1674,11 @@ impl Store {
             return Ok(false);
         }
         let tx = self.db.transaction()?;
-        if service_pulse && !self.authority.enter_ingress(&tx)? {
-            return Ok(false);
-        }
         let changed = crate::timer::commit(&tx, &self.kernel, now)?;
-        if service_pulse {
-            crate::deployment::leave_remote(&tx)?;
-        }
         tx.commit()?;
         Ok(changed)
     }
 
-    pub(crate) fn provision_telegram(
-        &mut self,
-        epoch: u64,
-        core: Actor,
-        chat: i64,
-    ) -> Result<crate::telegram::Webhook> {
-        ensure!(
-            self.active_session(core),
-            "Telegram requires an active Session"
-        );
-        let tx = self.db.transaction()?;
-        let webhook = crate::telegram::provision(&tx, epoch, core, chat)?;
-        tx.commit()?;
-        Ok(webhook)
-    }
-
-    pub(crate) fn telegram_delivery(
-        &mut self,
-        connection: u64,
-        token: &str,
-        body: &[u8],
-    ) -> Result<crate::telegram::Delivery> {
-        use crate::telegram::{self, Delivery};
-        let tx = self.db.transaction()?;
-        let Some(binding) = telegram::authenticate(&tx, connection, token)? else {
-            return Ok(Delivery::Denied);
-        };
-        let update = serde_json::from_slice::<crate::agent_tool::StrictValue>(body)
-            .and_then(|value| serde_json::from_value::<telegram::Update>(value.0));
-        let Ok(update) = update else {
-            return Ok(Delivery::Malformed);
-        };
-        let Some(message) = update.message else {
-            return Ok(Delivery::Accepted);
-        };
-        let Some(text) = message.group_text(&binding) else {
-            return Ok(Delivery::Accepted);
-        };
-        if !self.kernel.online() {
-            return Ok(Delivery::Unavailable);
-        }
-        if !self
-            .kernel
-            .session_records
-            .get(&binding.core)
-            .is_some_and(|session| session.status == SessionStatus::Active)
-        {
-            return Ok(Delivery::Accepted);
-        }
-        if !self.authority.enter_ingress(&tx)? {
-            return Ok(Delivery::Denied);
-        }
-        crate::agent_routing::stage_group_chat(
-            &tx,
-            &self.kernel,
-            &binding,
-            message.message_id,
-            text,
-        )?;
-        crate::deployment::leave_remote(&tx)?;
-        tx.commit()?;
-        Ok(Delivery::Accepted)
-    }
-
-    pub(crate) fn bind_calendar(&mut self, binding: &crate::calendar::Binding) -> Result<()> {
-        ensure!(
-            self.active_session(binding.core),
-            "Calendar requires an active Session"
-        );
-        let tx = self.db.transaction()?;
-        crate::calendar::bind(&tx, binding)?;
-        crate::threads::open_topic(&tx, binding.core, &binding.topic())?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub(crate) fn calendar_cursor(
-        &self,
-        binding: &crate::calendar::Binding,
-    ) -> Result<Option<crate::calendar::Cursor>> {
-        crate::calendar::cursor(&self.db, binding)
-    }
-
-    pub(crate) fn commit_calendar(
-        &mut self,
-        capture: &crate::calendar::Capture,
-        reply: crate::calendar::Reply,
-        service: bool,
-    ) -> Result<Option<crate::calendar::Report>> {
-        if self.generation != capture.generation
-            || !self.kernel.online()
-            || !self.active_session(capture.binding.core)
-            || (!service && !self.foreground)
-        {
-            return Ok(None);
-        }
-        let tx = self.db.transaction()?;
-        if service && !self.authority.enter_ingress(&tx)? {
-            return Ok(None);
-        }
-        let result = crate::calendar::commit(&tx, &self.kernel, capture, reply)?;
-        if service {
-            crate::deployment::leave_remote(&tx)?;
-        }
-        tx.commit()?;
-        Ok(result)
-    }
-
-    pub(crate) fn enroll_watchdog(
-        &mut self,
-        epoch: u64,
-        request: Request,
-        recover_background: bool,
-    ) -> Result<crate::watchdog::Credential> {
-        ensure!(
-            self.active_session(request.core)
-                && self
-                    .kernel
-                    .jobs
-                    .get(&request)
-                    .is_some_and(|job| job.phase.live())
-                && !self.kernel.superseded(&request),
-            "Watchdog requires a live task"
-        );
-        ensure!(
-            !recover_background || watchdog_background(&self.db, &request)?,
-            "Watchdog recovery requires the direct child of a background dispatch"
-        );
-        crate::watchdog::enroll(&mut self.db, epoch, request, recover_background)
-    }
-
-    pub(crate) fn watchdog_report(
-        &mut self,
-        credential: &crate::watchdog::Credential,
-        expected: Option<crate::watchdog::View>,
-        attempt: Option<&crate::watchdog::Attempt>,
-    ) -> Result<Option<crate::watchdog::Reply>> {
-        use crate::watchdog::{self, Action, Reply};
-        let provider_ready = self.config.main().is_some();
-        let tx = self.db.transaction()?;
-        let Some(opted_in) = watchdog::authenticate(&tx, credential)? else {
-            return Ok(None);
-        };
-        let request = &credential.request;
-        let live = self.kernel.jobs.get(request).filter(|job| {
-            let active_session = self
-                .kernel
-                .session_records
-                .get(&request.core)
-                .is_some_and(|session| session.status == SessionStatus::Active);
-            active_session
-                && !self.kernel.superseded(request)
-                && (request.children.is_empty()
-                    || self.kernel.workers.get(&job.actor) == Some(&request.core))
-                && crate::runner::terminal_lineage(&self.kernel, request)
-        });
-        let mut recovered = None;
-        let mut in_flight = None;
-        let reply = if !self.kernel.online() || !provider_ready {
-            Reply::Unavailable
-        } else if let Some(job) = live {
-            let boundary = Boundary {
-                db: &tx,
-                k: &self.kernel,
-                terminal: self.terminal.as_ref(),
-            };
-            let waiting_ready = job
-                .wait
-                .as_ref()
-                .is_some_and(|(turn, reason)| boundary.satisfied(request, *turn, reason));
-            let background = watchdog_background(&tx, request)?;
-            let owner = self.kernel.owning_turn(request, job);
-            if background {
-                in_flight = owner.and_then(|turn| attempt?.started_for(self.generation, turn));
-            }
-            let started = in_flight.as_deref().copied().flatten();
-            let view = watchdog::view(
-                &tx,
-                &self.kernel,
-                job,
-                request,
-                self.generation,
-                waiting_ready,
-                owner.filter(|_| !background || started.is_some()),
-            )?;
-            match expected {
-                None => Reply::Observation { view },
-                Some(expected) => {
-                    let retry = if opted_in
-                        && background
-                        && view == expected
-                        && job.phase == Phase::Running
-                        && let Some(turn) = view.turn
-                        && started.is_some_and(|at| at.elapsed() >= watchdog::MIN_STALL)
-                        && !self.kernel.intents.contains(request)
-                        && request.parent().is_some_and(|parent| {
-                            !self.kernel.intents.contains(&parent)
-                                && self
-                                    .kernel
-                                    .jobs
-                                    .get(&parent)
-                                    .is_some_and(|j| j.phase.live())
-                        })
-                        && watchdog::requeue_allowed(&tx, &self.kernel, request, turn)?
-                    {
-                        Some(turn)
-                    } else {
-                        None
-                    };
-                    let action =
-                        watchdog::record(&tx, credential, view, expected, retry.is_some())?;
-                    if let Action::Requeued = action {
-                        let turn = retry.context("Missing Watchdog recovery turn")?;
-                        let queue = &self.kernel.queues[&turn.actor];
-                        let events = [
-                            Event::EndTurn(turn),
-                            Event::Wake(
-                                request.clone(),
-                                turn.actor,
-                                turn.slot,
-                                queue.tail(),
-                                Cause::Interrupted,
-                            ),
-                        ];
-                        let mut next = self.kernel.clone();
-                        for event in &events {
-                            ensure!(
-                                next.allows(
-                                    event,
-                                    &Boundary {
-                                        k: &next,
-                                        ..boundary
-                                    }
-                                ),
-                                "Watchdog recovery no longer has a guarded continuation"
-                            );
-                            next.apply(event);
-                        }
-                        watchdog::consume_retry(&tx, credential, turn)?;
-                        // The prefix may contain volatile facts. Recovery creates
-                        // no permits; only its Wake is projected to the feed.
-                        for fact in self.volatile.iter().chain(&events) {
-                            tx.execute(
-                                "INSERT INTO facts(body) VALUES (?)",
-                                [serde_json::to_string(fact)?],
-                            )?;
-                        }
-                        tx.execute("INSERT INTO feed(ref) VALUES (?)", [tx.last_insert_rowid()])?;
-                        recovered = Some(next);
-                    }
-                    crate::deployment::leave_remote(&tx)?;
-                    Reply::Disposition { action }
-                }
-            }
-        } else {
-            Reply::Gone
-        };
-        tx.commit()?;
-        drop(in_flight);
-        if let Some(next) = recovered {
-            self.volatile.clear();
-            self.kernel = next;
-        }
-        Ok(Some(reply))
-    }
-
-    pub(crate) fn authorize_worker_device(
-        &self,
-        profile: &crate::device_daemon::Profile,
-        request: &Request,
-        worker: Actor,
-    ) -> Result<bool> {
-        ensure!(
-            self.kernel.online() && self.live_device_worker(request, worker),
-            "Device authorization requires a live Worker task"
-        );
-        crate::device_daemon::authorize_worker(&self.db, profile, request, worker)
-    }
-
-    fn live_device_worker(&self, request: &Request, worker: Actor) -> bool {
-        !request.children.is_empty()
-            && self.active_session(request.core)
-            && self.kernel.workers.get(&worker) == Some(&request.core)
-            && self
-                .kernel
-                .jobs
-                .get(request)
-                .is_some_and(|job| job.actor == worker && job.phase.live())
-            && !self.kernel.superseded(request)
-            && crate::runner::terminal_lineage(&self.kernel, request)
-    }
-
-    pub(crate) fn worker_device_offer(
-        &self,
-        request: &Request,
-        worker: Actor,
-    ) -> Result<Option<crate::device_daemon::WorkerGrant>> {
-        if !self.kernel.online() || !self.live_device_worker(request, worker) {
-            return Ok(None);
-        }
-        crate::device_daemon::worker_grant(&self.db, request, worker)
-    }
-
-    pub(crate) fn schedule_worker_device(
-        &mut self,
-        g: u64,
-        request: &Request,
-        turn: Turn,
-        selection: &crate::device_daemon::Selection,
-    ) -> Result<bool> {
-        use crate::device_daemon as device;
-        if !self.foreground
-            || self.generation != g
-            || !self.kernel.owns(request, turn)
-            || self.worker_device_offer(request, turn.actor)?.as_ref() != Some(&selection.grant)
-        {
-            return Ok(false);
-        }
-        self.commit_batch_with(
-            g,
-            vec![
-                Event::WaitFor(request.clone(), device::WAIT_REASON.into(), turn),
-                Event::EndTurn(turn),
-            ],
-            |tx| device::schedule_worker(tx, request, turn, selection).map(drop),
-        )?;
-        Ok(true)
-    }
-
-    pub(crate) fn resume_worker_device(
-        &self,
-        request: &Request,
-        worker: Actor,
-    ) -> Result<Option<crate::device_daemon::Resume>> {
-        use crate::device_daemon as device;
-        // The last wait can later be for children or another tool; receipt history remains bound
-        // to the original device turn, not to whichever wait was most recent.
-        let Some(source) = device::worker_source(&self.db, request, worker)? else {
-            return Ok(None);
-        };
-        Ok(Some(device::resume(&self.db, request, source)?.context(
-            "Device Worker resumed without a durable disposition",
-        )?))
-    }
-
-    pub(crate) fn device_expiry_due(&self) -> bool {
-        crate::device_daemon::expiry_due(&self.db).unwrap_or(false)
-    }
-
-    pub(crate) fn retire_due_devices(&self) -> Result<bool> {
-        crate::device_daemon::retire_due(&self.db)
-    }
-
-    pub(crate) fn device_command(
-        &mut self,
-        wire: crate::device_daemon::Wire<'_>,
-    ) -> Result<Option<crate::device_daemon::Reply>> {
-        let kernel = &self.kernel;
-        let mut woken = None;
-        let reply = crate::device_daemon::execute(
-            &mut self.db,
-            &wire.credential,
-            wire.command,
-            kernel.online(),
-            |db, id, request| {
-                let live = kernel
-                    .session_records
-                    .get(&request.core)
-                    .is_some_and(|s| s.status == SessionStatus::Active)
-                    && kernel.jobs.get(request).is_some_and(|job| job.phase.live())
-                    && !kernel.superseded(request)
-                    && crate::runner::terminal_lineage(kernel, request);
-                if !live {
-                    return Ok(false);
-                }
-                let Some(turn) = crate::device_daemon::waiting_turn(db, id)? else {
-                    return Ok(true);
-                };
-                if crate::team::device_linked(db, id)? {
-                    return Ok(crate::team::waiting(kernel, request, turn));
-                }
-                Ok(kernel.workers.get(&turn.actor) == Some(&request.core)
-                && kernel.jobs.get(request).is_some_and(|job| {
-                    job.actor == turn.actor && matches!((&job.phase, &job.wait), (Phase::Waiting(reason),Some((source, wait)))
-                        if reason == crate::device_daemon::WAIT_REASON && wait == reason && *source == turn)
-                }))
-            },
-            |db, id, request| {
-                use crate::device_daemon as device;
-                if crate::team::device_linked(db, id)? {
-                    return Ok(());
-                }
-                let Some(source) = device::waiting_turn(db, id)? else {
-                    return Ok(());
-                };
-                let job = &kernel.jobs[request];
-                let event = Event::Wake(
-                    request.clone(),
-                    source.actor,
-                    job.slot,
-                    kernel.queues[&source.actor].tail(),
-                    Cause::Signal(source, device::WAIT_REASON.into()),
-                );
-                let boundary = Boundary {
-                    db,
-                    k: kernel,
-                    terminal: self.terminal.as_ref(),
-                };
-                if !kernel.allows(&event, &boundary) {
-                    return Ok(());
-                }
-                // Wake is public but not owner ingress. Commit its prefix and
-                // feed through the same transaction that settled this issue.
-                for fact in self.volatile.iter().chain(std::iter::once(&event)) {
-                    db.execute(
-                        "INSERT INTO facts(body) VALUES (?)",
-                        [serde_json::to_string(fact)?],
-                    )?;
-                    if fact.public() {
-                        db.execute("INSERT INTO feed(ref) VALUES (?)", [db.last_insert_rowid()])?;
-                    }
-                }
-                woken = Some(event);
-                Ok(())
-            },
-        )?;
-        if let Some(event) = woken {
-            self.volatile.clear();
-            self.kernel.apply(&event);
-        }
-        Ok(reply)
-    }
-
-    pub(crate) fn prepare_remote(
-        &self,
-        target: crate::ExecutionController,
-    ) -> Result<crate::ExecutionLease> {
-        self.authority.prepare(target)
-    }
-
-    pub(crate) fn rotate_remote(&mut self, lease: &crate::ExecutionLease) -> Result<()> {
-        let generation = self.next_generation()?;
-        self.append_with_history(Event::Restart, None, Some(TransferCommit::Rotate(lease)))?;
-        self.generation = generation;
-        self.terminal = None;
-        Ok(())
-    }
-    pub(crate) fn seal_portable_execution(
-        &mut self,
-        offer: &crate::portable_execution::Offer,
-    ) -> Result<()> {
-        ensure!(
-            self.private_dir.is_some(),
-            "Portable handoff requires a durable execution store"
-        );
-        let generation = self.next_generation()?;
-        self.append_with_history(Event::Restart, None, Some(TransferCommit::Seal(offer)))?;
-        self.generation = generation;
-        self.foreground = false;
-        self.terminal = None;
-        Ok(())
-    }
     pub fn suspend(&mut self) {
         self.foreground = false;
     }
@@ -2412,14 +1728,13 @@ impl Store {
         }
     }
     fn append(&mut self, e: Event) -> Result<()> {
-        self.append_with_history(e, None, None)
+        self.append_with_history(e, None)
     }
 
     fn append_with_history(
         &mut self,
         e: Event,
         history: Option<(Actor, &[InheritedTurn])>,
-        handoff: Option<TransferCommit<'_>>,
     ) -> Result<()> {
         let json = serde_json::to_string(&e)?;
         let tx = self.db.transaction()?;
@@ -2446,24 +1761,7 @@ impl Store {
             crate::mcp::recover(&tx)?;
         }
         crate::agent_routing::stage_owner_ingress(&tx, &self.kernel, self.kernel.length, &e)?;
-        // The recovery writes are checked against the old lease. Rotating
-        // last in the very same transaction prevents either half escaping.
-        let authority = if let Some(handoff) = handoff {
-            crate::device_daemon::retire_for_handoff(&tx)?;
-            match handoff {
-                TransferCommit::Rotate(lease) => Some(self.authority.stage(&tx, lease)?),
-                TransferCommit::Seal(offer) => {
-                    self.authority.seal_source(&tx, offer)?;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         tx.commit()?;
-        if let Some(authority) = authority {
-            self.authority = authority;
-        }
         self.volatile.clear();
         self.kernel.apply(&e);
         Ok(())
@@ -2527,7 +1825,7 @@ impl Store {
         let inherited = self.inherited_through(source, point.key())?;
         let turns = fork::through(&self.kernel, source, inherited, point)
             .context("Fork message is no longer visible")?;
-        self.append_with_history(event, Some((fresh, &turns)), None)?;
+        self.append_with_history(event, Some((fresh, &turns)))?;
         Ok(fresh)
     }
     /// seek by cursor, never OFFSET. Position 1 is the first unconsumed row at cursor 0.
@@ -3034,14 +2332,45 @@ impl Store {
     }
 }
 
-fn watchdog_background(db: &Connection, request: &Request) -> Result<bool> {
-    Ok(request.children.as_slice() == [0]
-        && agent_routing::idle_task_source(db, request)?.is_some())
-}
-
-enum TransferCommit<'a> {
-    Rotate(&'a crate::ExecutionLease),
-    Seal(&'a crate::portable_execution::Offer),
+fn read_kernel(db: &Connection) -> Result<(u64, Kernel)> {
+    let snapshot = |sql| -> Result<Option<(u64, Vec<u8>)>> {
+        Ok(db
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    };
+    let (mut generation, mut kernel) = if let Some((g, data)) =
+        snapshot("SELECT generation,body FROM snapshot_v2 WHERE singleton=1")?
+    {
+        let (mut kernel, edits): (Kernel, EditIndex) = bincode::deserialize(&data)?;
+        kernel.edits = edits;
+        (g, kernel)
+    } else if let Some((g, data)) =
+        snapshot("SELECT generation,body FROM snapshot_v1 WHERE singleton=1")?
+    {
+        (g, bincode::deserialize(&data)?)
+    } else {
+        (0, Kernel::default())
+    };
+    let mut stmt = db.prepare("SELECT body FROM facts WHERE id>? ORDER BY id")?;
+    for row in stmt.query_map([kernel.length], |r| r.get::<_, String>(0))? {
+        let event: Event =
+            serde_json::from_str(&row?).context("Failed to decode committed event")?;
+        if matches!(event, Event::Restart) {
+            generation += 1;
+        }
+        kernel.apply(&event);
+    }
+    // Cancellation history still folds normally before the tombstone overlay.
+    let mut stmt = db.prepare("SELECT worker,core FROM retired_workers")?;
+    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for row in rows {
+        let (worker, core): (Actor, Actor) = row?;
+        if kernel.workers.get(&worker) == Some(&core) {
+            kernel.workers.remove(&worker);
+            kernel.queues.remove(&worker);
+        }
+    }
+    Ok((generation, kernel))
 }
 
 fn open_code_session_shape(id: &str) -> bool {

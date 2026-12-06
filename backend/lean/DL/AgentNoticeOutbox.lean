@@ -56,13 +56,6 @@ def deliverLocal (foreground : Bool) (s : Router) (generation : Nat) (p : Permit
   let out ← settleExternal s ⟨p.key, p.fence, true⟩ (fun _ => true)
   pure (out, p)
 
-/-- Preserve old delivery history without letting obsolete destinations block the outbox. -/
-def retireRemoved (row : ActionRow) : ActionRow :=
-  match row.decision with
-  | .tell _ .im _ | .tell _ .email _ =>
-    if row.state == .pending || row.state == .issued then {row with state := .unknown} else row
-  | _ => row
-
 structure Contract : Prop where
   issueOrdered : ∀ dir up routes s gen captured key out permit,
     stageIssue dir up routes s gen captured key = some (out, permit) →
@@ -73,8 +66,6 @@ structure Contract : Prop where
     (∀ row ∈ out.outbox, row.key = key → row.state = .issued ∧ row.issuedAt = some gen)
   commitBound : ∀ old next committed stored permit, issueCommit old next committed = (stored, some permit) →
     committed = true ∧ next = some (stored, permit)
-  retireExact : ∀ row kind ch text, row.decision = .tell kind ch text → (ch = .im ∨ ch = .email) →
-    (row.state = .pending ∨ row.state = .issued) → retireRemoved row = {row with state := .unknown}
   restartNoResend : ∀ dir up routes s gen captured key,
     (∀ row ∈ s.outbox, row.key = key → row.state ≠ .pending) →
     stageIssue dir up routes (recover s) gen captured key = none
@@ -115,8 +106,6 @@ theorem verified : AgentNoticeOutbox.Contract := by
         by_cases eq : before.key = key <;> simp_all
   · intro s next ok out p h
     cases ok <;> cases next <;> simp_all [issueCommit, Prod.ext_iff]
-  · intro row kind ch text decision channel stage
-    rcases channel with rfl | rfl <;> rcases stage with h | h <;> simp [retireRemoved, decision, h]
   · intro dir up routes s gen cap key absent
     cases eq : stageIssue dir up routes (recover s) gen cap key with
     | none => rfl

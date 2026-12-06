@@ -6,7 +6,6 @@ namespace DL.AgentTimer
 open AgentRouting
 
 def batchLimit : Nat := 32
-def pollMs : Nat := 1000
 def minIntervalMs : Nat := 60000
 def maxContentBytes : Nat := 4096
 

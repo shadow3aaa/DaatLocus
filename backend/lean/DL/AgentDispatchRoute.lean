@@ -135,9 +135,6 @@ def opens (p : Pending) (settled : Bool) (row : Link) (child : Request) (w : Act
     settled && row.parent == p.request && row.batch == p.batch && row.child == child &&
       row.worker == w && direct p.request child && p.plan.valid && goals[row.ordinal]? == some goal
 
-/-- Images made before this ledger was introduced cannot supply any links. -/
-def restore (rows : Option (List Link)) : List Link := rows.getD []
-
 private theorem goalsPrefix {dev r src body before goals after}
     (h : Goals dev r src body before goals after) :
     ∃ pre, after = pre ++ before ∧ (pre.reverse.filterMap (assignment r)).map Assignment.goal = goals := by
@@ -181,8 +178,6 @@ structure Contract : Prop where
   exact : ∀ p settled row child w goal, opens p settled row child w goal = true →
     settled = true ∧ row.parent = p.request ∧ row.batch = p.batch ∧ row.child = child ∧ row.worker = w ∧
     direct p.request child = true ∧ ∃ goals, p.plan = .fanOut goals ∧ goals[row.ordinal]? = some goal
-  preLedgerEmpty : restore none = []
-  restoredExact : ∀ rows, restore (some rows) = rows
 
 theorem verified : Contract := by
   constructor
@@ -198,9 +193,6 @@ theorem verified : Contract := by
     | fanOut goals =>
       simp [opens,eq,Bool.and_eq_true,beq_iff_eq,and_assoc] at h
       exact ⟨h.1,h.2.1,h.2.2.1,h.2.2.2.1,h.2.2.2.2.1,h.2.2.2.2.2.1,goals,rfl,h.2.2.2.2.2.2.2⟩
-  · rfl
-  · intros; rfl
-
 end LegacyFanOut
 
 structure Contract : Prop where

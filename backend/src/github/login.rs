@@ -1,8 +1,7 @@
 //! A signed-out tool call settles locally; it never enters a GitHub adapter.
 use super::{Github, live};
 use crate::{
-    Actor, ExecutionController, Request, agent_tool::McpCorrelation, kernel::Turn,
-    mcp::WorkerReceipt, store::Store,
+    Actor, Request, agent_tool::McpCorrelation, kernel::Turn, mcp::WorkerReceipt, store::Store,
 };
 use anyhow::Result;
 use rusqlite::{Connection, params};
@@ -57,13 +56,12 @@ pub(crate) struct Selection {
 }
 
 impl Github {
-    pub(crate) fn login_required(&self, s: &Store, core: Actor) -> bool {
-        matches!(s.execution_controller(), ExecutionController::Local(_))
-            && !self.has_bound_repository(core)
+    pub(crate) fn login_required(&self, core: Actor) -> bool {
+        !self.has_bound_repository(core)
     }
 
     pub(crate) fn login_offer(&self, s: &Store, r: &Request, turn: Turn) -> Result<bool> {
-        if !self.login_required(s, r.core)
+        if !self.login_required(r.core)
             || !live(s, r.core)
             || !s.kernel.owns(r, turn)
             || !crate::team::live(&s.kernel, r, turn.actor)

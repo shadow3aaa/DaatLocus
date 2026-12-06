@@ -1,14 +1,10 @@
 import DL.AgentNativeTimer
 import DL.AgentTrace
 import DL.StreamPreview
-import DL.AgentDeployment
-import DL.AgentDeviceDaemon
 import DL.AgentPump
 import DL.AgentIdle
 import DL.AgentIdleDispatch
-import DL.AgentWatchdogRecovery
 import DL.AgentTeam
-import DL.AgentTeamDevice
 import DL.AgentNativeNote
 import DL.AgentNativePermission
 import DL.AgentNativeRead
@@ -29,8 +25,6 @@ import DL.AgentPermission
 import DL.AgentAutoReview
 import DL.AgentWorkerDeletion
 import DL.AgentTimer
-import DL.AgentGroupChat
-import DL.AgentCalendar
 
 namespace DL.SuperAgent
 
@@ -41,7 +35,6 @@ namespace DL.SuperAgent
     F10 Trigger identity; F11 Gate; F12 Assessment; F13 direct mailbox delivery;
     F14 GitHub; F15 speculative effects; F16 batches; F17 preemption and stop;
     F18 notifications; F19 persistent scoped grants; F20 explicit review;
-    F21 recovery and device placement; F22 fenced handoff; F23 Watchdog.
     This is a backend specification, not evidence that a Rust port or an
     external provider has been connected. -/
 structure Contract : Prop where
@@ -50,7 +43,6 @@ structure Contract : Prop where
   trace : AgentTrace.Contract
   nativeTimer : AgentNativeTimer.Contract
   team : AgentTeam.Contract
-  teamDevice : AgentTeamDevice.Contract
   nativeNote : AgentNativeNote.Contract
   nativePermission : AgentNativePermission.Contract
   nativeRead : AgentNativeRead.Contract
@@ -61,8 +53,6 @@ structure Contract : Prop where
   dispatchRoute : AgentDispatchRoute.Contract
   routerRead : AgentRouterRead.Contract
   timer : AgentTimer.Contract
-  groupChat : AgentGroupChat.Contract
-  calendar : AgentCalendar.Contract
   pump : AgentPump.Contract
   idle : AgentIdle.Contract
   idleDispatch : AgentIdleDispatch.Contract
@@ -85,15 +75,6 @@ structure Contract : Prop where
   githubIngress : AgentGithub.NativeIngress.Contract
   githubRead : AgentGithubRead.Contract
   githubWrite : AgentGithubWrite.Contract
-  deployment : AgentDeployment.Contract
-  workspaceHandoff : AgentDeployment.WorkspaceHandoff.Contract
-  remoteAuthority : AgentDeployment.RemoteAuthority.Contract
-  deviceDaemon : AgentDeviceDaemon.Contract
-  deviceScheduling : AgentDeviceDaemon.Scheduling.Contract
-  watchdog : AgentWatchdog.Contract
-  watchdogProduction : AgentWatchdog.Production.Contract
-  watchdogRecovery : AgentWatchdog.Recovery.Contract
-  portableExecution : AgentDeployment.PortableExecution.Contract
   terminal : ∀ port, Sandbox.FeatureSpec port → CommandRuntime.FeatureSpec → Terminal.FeatureSpec port
 
 end DL.SuperAgent

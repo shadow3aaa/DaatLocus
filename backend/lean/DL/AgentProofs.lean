@@ -150,14 +150,9 @@ theorem verified : Contract := by
   · intro p c e h
     simp only [admitting, Bool.and_eq_true] at h
     exact ⟨h.2, h.1.1.2⟩
-  · intro p c e h
-    exact (Bool.and_eq_true_iff.mp h).2
-  · intro p laws c source e h
-    have bound := (Bool.and_eq_true_iff.mp h).2
-    cases source with
-    | webhook => exact laws.webhookBodyBound c.id e bound
-    | poll => exact laws.apiPageBound c.id e bound
-  · intro p c source s e seen
+  · intro p laws c e h
+    exact laws.apiPageBound c.id e (Bool.and_eq_true_iff.mp h).2
+  · intro p c s e seen
     simp [ingest, List.contains_iff_mem.mp seen]
   · intro p c s previous next items out h
     unfold commitPage at h
@@ -402,113 +397,18 @@ theorem verified : Contract := by
 
 end DL.AgentRouting
 
-namespace DL.AgentDeployment
-
-private theorem transferShape {s old direction out} (h : transfer s old direction = some out) :
-    old = s.lease ∧ ∃ next, target s.lease.controller direction = some next ∧
-      out.state = { s with
-        lease := ⟨s.lease.core, next, s.lease.epoch + 1⟩
-        checkpoint := recoverCompute s.checkpoint } := by
-  cases found : target s.lease.controller direction with
-  | none => by_cases ok : old = s.lease <;> simp [transfer, current, ok, found] at h
-  | some next =>
-    by_cases ok : old = s.lease
-    · simp [transfer, current, ok, found] at h
-      subst out
-      exact ⟨ok, next, rfl, rfl⟩
-    · simp [transfer, current, ok] at h
-
-private theorem oldLeaseFenced {s old direction out} (h : transfer s old direction = some out) :
-    current out.state old = false := by
-  obtain ⟨rfl, _, _, hs⟩ := transferShape h
-  rw [hs]
-  apply Bool.eq_false_iff.mpr
-  intro same
-  exact Nat.ne_of_lt (Nat.lt_succ_self _) (congrArg Lease.epoch (beq_iff_eq.mp same))
-
-theorem verified (tools : AgentTool.Contract) : Contract := by
-  constructor
-  · intro s a b ha hb
-    exact (beq_iff_eq.mp ha).trans (beq_iff_eq.mp hb).symm
-  · intros; rfl
-  · intro s id task off
-    simp [pauseForDevice, off]
-  · intro s dev id task online waiting unobserved
-    simp [resumeDevice, online, waiting, unobserved]
-  · intro s token out h
-    unfold restart at h
-    split at h <;> try contradiction
-    cases h
-    exact ⟨rfl, rfl, rfl, rfl⟩
-  · intro s old direction out h
-    obtain ⟨_, _, _, hs⟩ := transferShape h
-    exact ⟨oldLeaseFenced h, by rw [hs], by rw [hs]⟩
-  · intro s old direction out h
-    obtain ⟨_, _, _, hs⟩ := transferShape h
-    rw [hs]
-    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-  · intro s old direction out record dir gs epoch h mem
-    obtain ⟨_, _, _, hs⟩ := transferShape h
-    rw [hs] at mem
-    obtain ⟨original, _, rfl⟩ := List.mem_map.mp mem
-    exact tools.noRecoveryIssue dir gs epoch original.call
-  · intro s token dir role defn call row seen
-    simp [stageCall, seen]
-  · intro s old direction out dir threadDir id port receipt actions epoch key notice authentic h
-    have stale := oldLeaseFenced h
-    simp [registerCall, issueCall, settleCall, releaseRouterBatch, claimRouterNotice,
-      settleRouterNotice, stale]
-  · intro s old direction out dev dir key before next after result h localStep
-    cases localStep with
-    | commit allowed _ _ => simp [oldLeaseFenced h] at allowed
-  · intro p laws dev token revision h
-    obtain ⟨commit, durable⟩ := laws.runnerFenced dev token revision h
-    exact ⟨laws.conditionalCommit token revision commit, durable⟩
-
-end DL.AgentDeployment
-
-namespace DL.AgentWatchdog
-
-theorem verified : Contract := by
-  constructor
-  · intro cfg s check same
-    simp [tick, due, same]
-  · intro cfg s check n h
-    unfold recovery at h
-    split at h <;> try contradiction
-    rename_i safe
-    simp [Bool.or_eq_true, Bool.not_eq_true, Nat.not_le] at safe
-    exact ⟨safe.1.1, safe.1.2, safe.2⟩
-  · intro cfg s check same
-    simp [tick, due, same]
-  · intro cfg s id v flag stale
-    simp [decide, stale]
-  · intro cfg s id v unresolved out h
-    by_cases fresh : s.assessment = some id
-    · cases v <;> cases unresolved <;>
-        by_cases limit : cfg.maxWorkerRestarts ≤ s.workerRestarts <;>
-        simp_all [decide, Nat.not_le]
-    · simp [decide, fresh] at h
-  · intro t
-    cases h : t.waiting <;> simp [restartWorker, AgentDeployment.fenceTask, h]
-
-end DL.AgentWatchdog
-
 namespace DL.SuperAgent
 
 theorem verified : Contract :=
-  ⟨AgentRouting.verified, StreamPreview.verified, AgentTrace.verified, AgentNativeTimer.verified, AgentTeam.verified AgentRouting.verified, AgentTeamDevice.verified, AgentNativeNote.verified, AgentNativePermission.verified,
+  ⟨AgentRouting.verified, StreamPreview.verified, AgentTrace.verified, AgentNativeTimer.verified, AgentTeam.verified AgentRouting.verified, AgentNativeNote.verified, AgentNativePermission.verified,
     AgentNativeRead.verified, AgentNativeTerminal.verified, AgentNativeDelegate.verified, AgentNativeParallel.verified, AgentRouterNative.verified, AgentDispatchRoute.verified, AgentRouterRead.verified,
-    AgentTimer.verified, AgentGroupChat.verified, AgentCalendar.verified,
+    AgentTimer.verified,
     AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
      AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, Thread.Channel.verified, AgentDispatchOutbox.verified,
     AgentNoticeOutbox.verified, AgentPermission.verified,
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
     AgentTool.verified, AgentTool.Bash.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
      AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,
-     AgentGithubWrite.verified, AgentDeployment.verified AgentTool.verified, AgentDeployment.WorkspaceHandoff.verified,
-    AgentDeployment.RemoteAuthority.verified, AgentDeviceDaemon.verified, AgentDeviceDaemon.Scheduling.verified,
-      AgentWatchdog.verified, AgentWatchdog.Production.verified, AgentWatchdog.Recovery.verified,
-     AgentDeployment.PortableExecution.verified AgentTool.verified, Terminal.verified⟩
+     AgentGithubWrite.verified, Terminal.verified⟩
 
 end DL.SuperAgent

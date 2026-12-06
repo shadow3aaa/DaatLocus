@@ -10,11 +10,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) const LIMIT: u32 = 32;
 
-// Retire legacy external notices without dropping their history or blocking the next action.
-pub(crate) const RETIRE_REMOVED_NOTICES: &str = "
-UPDATE agent_actions SET stage=2 WHERE stage IN (0,1)
-    AND json_extract(body,'$.tell.channel') IN ('im','email');";
-
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agent_routers(
     core INTEGER PRIMARY KEY, next_id INTEGER NOT NULL, epoch INTEGER NOT NULL, active INTEGER);
@@ -46,7 +41,7 @@ CREATE TABLE IF NOT EXISTS agent_actions(
 CREATE INDEX IF NOT EXISTS agent_actions_head ON agent_actions(core,stage,batch,ordinal);
 CREATE TABLE IF NOT EXISTS agent_notice_receipts(
     core INTEGER NOT NULL, batch INTEGER NOT NULL, ordinal INTEGER NOT NULL,
-    issue_fence INTEGER NOT NULL, remote_id TEXT,
+     issue_fence INTEGER NOT NULL,
     PRIMARY KEY(core,batch,ordinal)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS agent_local_results(
     core INTEGER NOT NULL, batch INTEGER NOT NULL, ordinal INTEGER NOT NULL, body TEXT NOT NULL,
@@ -81,10 +76,6 @@ pub enum GithubKind {
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Human(u64),
-    Chat(u64),
-    // Historical inbound mail records.
-    Mail(u64),
-    Calendar(u64),
     Github {
         connection: u64,
         instance: u64,
@@ -102,9 +93,6 @@ pub enum Source {
 #[serde(rename_all = "snake_case")]
 pub enum Channel {
     Conversation,
-    Im,
-    // Historical mail records; IM is still used for Telegram ingress.
-    Email,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,9 +143,6 @@ impl Admission {
 #[serde(rename_all = "snake_case")]
 pub enum AssessmentScope {
     Human(u64),
-    Chat(u64),
-    Mail(u64),
-    Calendar(u64),
     Github(u64, u64, u64),
     Timer(u64),
     Worker(Actor),
@@ -167,9 +152,6 @@ impl From<&Source> for AssessmentScope {
     fn from(source: &Source) -> Self {
         match *source {
             Source::Human(id) => Self::Human(id),
-            Source::Chat(id) => Self::Chat(id),
-            Source::Mail(id) => Self::Mail(id),
-            Source::Calendar(id) => Self::Calendar(id),
             Source::Github {
                 connection,
                 instance,
@@ -399,14 +381,8 @@ impl Decision {
                 !threads::is_channel_link(db, access.core, link)?
                     && access.resolves(db, ThreadPrincipal::Router, link)?
             }
-            Self::Tell {
-                kind,
-                channel,
-                text,
-            } => {
-                *channel == Channel::Conversation
-                    && !text.is_empty()
-                    && (reactive || *kind != Notice::Progress)
+            Self::Tell { kind, text, .. } => {
+                !text.is_empty() && (reactive || *kind != Notice::Progress)
             }
         })
     }
@@ -444,17 +420,8 @@ pub(crate) struct NoticePermit {
     pub key: ActionKey,
     pub issue_fence: u64,
     pub kind: Notice,
-    pub channel: Channel,
     pub text: String,
     _committed: (),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NoticeDelivery {
-    pub key: ActionKey,
-    pub stage: ActionStage,
-    pub issue_fence: Option<u64>,
-    pub remote_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -511,12 +478,7 @@ impl Router<'_> {
         ensure!(
             !matches!(
                 input.origin,
-                Source::Human(0)
-                    | Source::Github { .. }
-                    | Source::Timer(_)
-                    | Source::Chat(_)
-                    | Source::Mail(_)
-                    | Source::Calendar(_)
+                Source::Human(0) | Source::Github { .. } | Source::Timer(_)
             ),
             "Reserved trigger source"
         );
@@ -551,7 +513,7 @@ impl Router<'_> {
     }
 }
 
-pub(crate) fn stage_github(
+fn stage_github(
     tx: &Connection,
     kernel: &Kernel,
     core: Actor,
@@ -665,82 +627,6 @@ pub(crate) fn stage_timer(
         policy,
     )?;
     Ok(())
-}
-
-pub(crate) fn stage_group_chat(
-    tx: &Connection,
-    kernel: &Kernel,
-    binding: &crate::telegram::Binding,
-    message: i64,
-    text: &str,
-) -> Result<()> {
-    let core = binding.core;
-    let access = threads::Access { kernel, core };
-    let origin = Source::Chat(binding.id);
-    let source_id = message.to_string();
-    let policy = assessment_policy(tx, access, &origin)?;
-    if !policy.accepts()
-        || trigger_seen(
-            tx,
-            core as i64,
-            &serde_json::to_string(&origin)?,
-            &source_id,
-        )?
-    {
-        return Ok(());
-    }
-    let thread = threads::open_topic(tx, core, &binding.topic())?;
-    ingest_in(
-        tx,
-        access,
-        Trigger {
-            origin,
-            source_id,
-            core,
-            thread: Some(thread),
-            channel: Channel::Im,
-            content: text.to_owned(),
-            links: vec![ThreadLink::Thread(thread)],
-            changes_goal: false,
-        },
-        policy,
-    )?;
-    Ok(())
-}
-
-pub(crate) fn stage_calendar(
-    tx: &Connection,
-    kernel: &Kernel,
-    binding: &crate::calendar::Binding,
-    id: i64,
-    text: &str,
-) -> Result<bool> {
-    let core = binding.core;
-    let access = threads::Access { kernel, core };
-    let origin = Source::Calendar(binding.connection);
-    let policy = assessment_policy(tx, access, &origin)?;
-    if !policy.accepts() {
-        return Ok(false);
-    }
-    let thread = threads::open_topic(tx, core, &binding.topic())?;
-    Ok(!matches!(
-        ingest_in(
-            tx,
-            access,
-            Trigger {
-                origin,
-                source_id: id.to_string(),
-                core,
-                thread: Some(thread),
-                channel: Channel::Conversation,
-                content: text.into(),
-                links: vec![ThreadLink::Thread(thread)],
-                changes_goal: false,
-            },
-            policy
-        )?,
-        Dispatch::Ignored
-    ))
 }
 
 fn ingest_in(
@@ -1102,17 +988,6 @@ impl Router<'_> {
         key: ActionKey,
         generation: u64,
     ) -> Result<Option<NoticePermit>> {
-        self.claim_notice_checked(key, generation, |_, _, channel, text| {
-            Ok(channel == Channel::Conversation && !text.is_empty())
-        })
-    }
-
-    fn claim_notice_checked(
-        &mut self,
-        key: ActionKey,
-        generation: u64,
-        route: impl FnOnce(&Connection, Notice, Channel, &str) -> Result<bool>,
-    ) -> Result<Option<NoticePermit>> {
         self.writable()?;
         if generation != self.generation || key.core != self.core || !self.kernel.online() {
             return Ok(None);
@@ -1121,15 +996,10 @@ impl Router<'_> {
         let Some(row) = head_action(&tx, self.core)? else {
             return Ok(None);
         };
-        let Decision::Tell {
-            kind,
-            channel,
-            text,
-        } = row.decision
-        else {
+        let Decision::Tell { kind, text, .. } = row.decision else {
             return Ok(None);
         };
-        if row.key != key || row.issued_at.is_some() || !route(&tx, kind, channel, &text)? {
+        if row.key != key || row.issued_at.is_some() || text.is_empty() {
             return Ok(None);
         }
         ensure!(tx.execute("UPDATE agent_actions SET stage=1,issued_at=?4 WHERE core=?1 AND batch=?2 AND ordinal=?3 AND stage=0 AND issued_at IS NULL",
@@ -1139,39 +1009,8 @@ impl Router<'_> {
             key,
             issue_fence: generation,
             kind,
-            channel,
             text,
             _committed: (),
-        }))
-    }
-
-    pub fn notice_delivery(&self, key: ActionKey) -> Result<Option<NoticeDelivery>> {
-        self.notice_delivery_on(key, None)
-    }
-
-    fn notice_delivery_on(
-        &self,
-        key: ActionKey,
-        required: Option<Channel>,
-    ) -> Result<Option<NoticeDelivery>> {
-        if key.core != self.core || key.batch > i64::MAX as u64 {
-            return Ok(None);
-        }
-        let Some(row) = action_by_key(self.db, key)? else {
-            return Ok(None);
-        };
-        if row.key != key
-            || !matches!(row.decision, Decision::Tell { channel, .. } if required.is_none_or(|c| c == channel))
-        {
-            return Ok(None);
-        }
-        let remote_id = self.db.query_row("SELECT remote_id FROM agent_notice_receipts WHERE core=?1 AND batch=?2 AND ordinal=?3",
-            params![key.core as i64,key.batch,key.index], |r| r.get::<_,Option<String>>(0)).optional()?.flatten();
-        Ok(Some(NoticeDelivery {
-            key,
-            stage: row.stage,
-            issue_fence: row.issued_at,
-            remote_id,
         }))
     }
 }
@@ -1188,23 +1027,10 @@ fn action_by_key(db: &Connection, key: ActionKey) -> Result<Option<ActionRow>> {
     .transpose()
 }
 
-/// For Conversation this row *is* the inbox delivery. It becomes visible at
-/// the same commit as the settlement. A remote id is never sourced from a
-/// model or a caller-supplied authenticity flag.
+/// The receipt is the inbox delivery and commits with settlement.
 pub(crate) fn confirm_conversation_notice(
     db: &mut Connection,
     permit: &NoticePermit,
-) -> Result<bool> {
-    confirm_notice_checked(db, permit, None, |_, channel| {
-        Ok(channel == Channel::Conversation)
-    })
-}
-
-fn confirm_notice_checked(
-    db: &mut Connection,
-    permit: &NoticePermit,
-    remote_id: Option<&str>,
-    agrees: impl FnOnce(&Connection, Channel) -> Result<bool>,
 ) -> Result<bool> {
     let tx = db.transaction()?;
     let key = permit.key;
@@ -1213,15 +1039,15 @@ fn confirm_notice_checked(
     };
     if !matches!(row.stage, ActionStage::Issued | ActionStage::Unknown)
         || row.issued_at != Some(permit.issue_fence)
-        || !matches!(&row.decision, Decision::Tell { channel,kind,text }
-            if *channel == permit.channel && *kind == permit.kind && text == &permit.text)
-        || (permit.channel == Channel::Conversation) != remote_id.is_none()
-        || !agrees(&tx, permit.channel)?
+        || !matches!(&row.decision, Decision::Tell { kind, text, .. }
+            if *kind == permit.kind && text == &permit.text)
     {
         return Ok(false);
     }
-    tx.execute("INSERT INTO agent_notice_receipts(core,batch,ordinal,issue_fence,remote_id) VALUES (?1,?2,?3,?4,?5)",
-        params![key.core as i64,key.batch,key.index,permit.issue_fence,remote_id])?;
+    tx.execute(
+        "INSERT INTO agent_notice_receipts(core,batch,ordinal,issue_fence) VALUES (?1,?2,?3,?4)",
+        params![key.core as i64, key.batch, key.index, permit.issue_fence],
+    )?;
     tx.execute(
         "UPDATE agent_actions SET stage=3,result=1 WHERE core=?1 AND batch=?2 AND ordinal=?3",
         params![key.core as i64, key.batch, key.index],
@@ -1244,7 +1070,7 @@ pub(crate) fn visit_conversation_notices(
     let mut stmt = db.prepare_cached(
         "SELECT n.batch,n.ordinal,a.body FROM agent_notice_receipts n CROSS JOIN agent_actions a
         ON a.core=n.core AND a.batch=n.batch AND a.ordinal=n.ordinal
-        WHERE n.core=?1 AND (n.batch,n.ordinal)>(?2,?3) AND n.remote_id IS NULL AND a.stage=3
+         WHERE n.core=?1 AND (n.batch,n.ordinal)>(?2,?3) AND a.stage=3
         ORDER BY n.batch,n.ordinal LIMIT ?4",
     )?;
     let mut rows = stmt.query(params![core as i64, batch, ordinal, limit.min(LIMIT)])?;
@@ -1272,7 +1098,7 @@ pub(crate) fn visit_conversation_notices(
     Ok(())
 }
 
-pub(crate) fn notice_cursor_allowed(core: Actor, after: Option<ActionKey>) -> bool {
+fn notice_cursor_allowed(core: Actor, after: Option<ActionKey>) -> bool {
     after.is_none_or(|key| key.core == core && key.batch <= i64::MAX as u64)
 }
 

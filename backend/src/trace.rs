@@ -422,12 +422,6 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
             .into_iter()
             .map(|(_, receipt)| receipt),
     );
-    if let Some(source) = crate::device_daemon::worker_source(db, r, worker)? {
-        all.extend(
-            crate::device_daemon::resume(db, r, source)?
-                .map(crate::device_daemon::Resume::observation),
-        );
-    }
     for call in crate::runner::terminal_calls(&s.kernel, r) {
         let outcome = s.kernel.confirmed.get(call);
         if outcome.is_none()

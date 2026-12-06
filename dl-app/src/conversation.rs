@@ -100,7 +100,7 @@ impl TaskState {
             Phase::Running => Self::Thinking,
             Phase::Waiting(reason) => Self::Waiting(match reason.as_str() {
                 "child" | "team" => "activity-worker-waiting-workers",
-                "device" | "device-profile" => "activity-worker-waiting-device",
+                "device" => "activity-worker-waiting-tool",
                 "permission-review" => "activity-worker-waiting-permission",
                 _ => "activity-worker-waiting",
             }),

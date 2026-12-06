@@ -44,8 +44,7 @@ def covers (root : Object) (path : Path) : Bool :=
 def overlap (a b : Object) : Bool := covers a b.path || covers b a.path
 
 /-- The Session terminal admits reads and execution of ordinary host files
-    under OS permissions. Separately configured device profiles stay scoped.
-    Neither read policy adds a writable path. -/
+    under OS permissions. Host reads do not add writable paths. -/
 def permits (hostReads : Bool) (grants : List Grant) (mode : Access) (path : Path) : Bool :=
   (hostReads && mode == .read) ||
     grants.any fun g => covers g.object path && (g.mode == .write || mode == .read)

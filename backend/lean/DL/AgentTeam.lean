@@ -20,16 +20,11 @@ def goalItems (value : AgentTool.Value) : Option (List String) :=
     | .text goal => some goal
     | _ => none
 
-def readArguments (args : AgentTool.Value) (deviceOffered : Bool) : Option (List String × Option Nat) := do
+def readArguments (args : AgentTool.Value) : Option (List String) := do
   let fields ← AgentTool.NativeInput.object args
   let value ← AgentTool.NativeInput.target fields
   let goals ← goalItems value
-  if !validGoals goals then none else
-  match fields.lookup "device_member" with
-  | none => some (goals, none)
-  | some (.integer n) => if deviceOffered && 0 < n && n ≤ Int.ofNat goals.length then
-      some (goals, some n.toNat) else none
-  | _ => none
+  if validGoals goals then some goals else none
 
 theorem singletonGoal (goal : String) : goalItems (.text goal) = goalItems (.array [.text goal]) := rfl
 

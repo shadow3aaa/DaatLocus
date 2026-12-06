@@ -287,7 +287,6 @@ impl Host {
             &self.runtime_reads,
             extra,
             self.private.as_deref(),
-            true,
         )?;
         access.recheck = Some(self.probe.recheck());
         Ok(access)
@@ -345,30 +344,12 @@ impl Access {
         }
         Ok(self)
     }
-    /// The device daemon's host-configured profile stays read-only.
-    pub(crate) fn device(
-        bash_image: &Path,
-        workspace: &Path,
-        runtime_reads: Vec<PathBuf>,
-    ) -> Result<Self> {
-        let bundle = Arc::new(CommandPath::publish(&std::fs::read(bash_image)?)?);
-        Self::build(
-            bundle,
-            workspace.canonicalize()?,
-            &canonical_reads(runtime_reads)?,
-            Vec::new(),
-            None,
-            false,
-        )
-    }
-
     fn build(
         bundle: Arc<CommandPath>,
         workspace: PathBuf,
         runtime_reads: &[PathBuf],
         extra: Vec<sandbox::Grant>,
         private: Option<&Path>,
-        writable: bool,
     ) -> Result<Self> {
         ensure!(
             workspace.is_dir() && workspace.parent().is_some(),
@@ -385,7 +366,7 @@ impl Access {
             .enumerate()
             .map(|(index, path)| sandbox::Grant {
                 path,
-                access: if writable && index == 0 {
+                access: if index == 0 {
                     sandbox::Access::Write
                 } else {
                     sandbox::Access::Read
@@ -399,8 +380,8 @@ impl Access {
             policy: Some(sandbox::Policy {
                 grants,
                 exclusions: vec![],
-                read_only: !writable,
-                host_reads: writable,
+                read_only: false,
+                host_reads: true,
             }),
             recheck: None,
         })
@@ -570,7 +551,6 @@ const TOOLS: &[Registration] = &[
                 &call.request,
                 serde_json::from_value(args)?,
                 None,
-                true,
             )
         },
     },
@@ -895,54 +875,6 @@ fn deadline(ms: Option<u64>) -> Instant {
 }
 
 impl Terminal {
-    pub(crate) fn invoke_device(
-        &mut self,
-        access: &Access,
-        epoch: u64,
-        request: &Request,
-        invocation: &Invocation,
-    ) -> Result<Wait> {
-        ensure!(
-            access
-                .policy
-                .as_ref()
-                .is_some_and(|policy| policy.read_only)
-                && invocation.name == "bash"
-                && invocation.arguments["tty"] == false,
-            "Device profile requires a read-only pipe invocation"
-        );
-        invocation.validate()?;
-        let owner = Owner {
-            generation: epoch,
-            core: request.core,
-            actor: request.core,
-        };
-        self.exec(
-            access,
-            owner,
-            request,
-            serde_json::from_value(invocation.arguments.clone())?,
-            None,
-            false,
-        )
-    }
-
-    pub(crate) fn poll_device(&mut self, wait: &Wait) -> Result<Option<Value>> {
-        let entry = self.owned(&wait.id, wait.owner)?;
-        let log = entry.shared.log();
-        if !log.status.finished() {
-            return Ok(None);
-        }
-        let start = log.stream.len.saturating_sub(1024);
-        let bytes = log.stream.read(start, log.stream.len)?;
-        let output = String::from_utf8_lossy(&bytes);
-        let (code, signal) = log.exit_fields();
-        Ok(Some(
-            json!({"state":log.status,"exit_code":code,"signal":signal,
-            "output":output,"omitted_bytes":start,"output_incomplete":log.incomplete()}),
-        ))
-    }
-
     fn owned(&mut self, id: &str, owner: Owner) -> Result<&mut Entry> {
         self.handles
             .get_mut(id)
@@ -972,7 +904,6 @@ impl Terminal {
                         &call.request,
                         serde_json::from_value(invocation.arguments)?,
                         Some(port),
-                        true,
                     )
                 } else {
                     self.invoke(access, owner, &call, invocation)
@@ -999,7 +930,6 @@ impl Terminal {
         request: &Request,
         args: Exec,
         port: Option<&Path>,
-        interactive: bool,
     ) -> Result<Wait> {
         let until = deadline(args.yield_time_ms);
         let tty = args.tty;
@@ -1025,22 +955,18 @@ impl Terminal {
             .checked_add(1)
             .context("Terminal session IDs exhausted")?;
         let id = format!("{}:{}", owner.generation, self.next);
-        let (output_id, spool) = if interactive {
-            let mut random = [0; 16];
-            getrandom::fill(&mut random)
-                .map_err(|_| anyhow::anyhow!("Terminal archive randomness unavailable"))?;
-            let output_id = Builder::from_random_bytes(random).into_uuid().to_string();
-            ensure!(
-                !self.archives.contains_key(&output_id),
-                "Terminal archive ID collision"
-            );
-            if self.spool.is_none() {
-                self.spool = Some(archive::Spool::new()?);
-            }
-            (output_id, self.spool.as_ref().unwrap().clone())
-        } else {
-            (String::new(), archive::Spool::new()?)
-        };
+        let mut random = [0; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| anyhow::anyhow!("Terminal archive randomness unavailable"))?;
+        let output_id = Builder::from_random_bytes(random).into_uuid().to_string();
+        ensure!(
+            !self.archives.contains_key(&output_id),
+            "Terminal archive ID collision"
+        );
+        if self.spool.is_none() {
+            self.spool = Some(archive::Spool::new()?);
+        }
+        let spool = self.spool.as_ref().unwrap().clone();
         let log = Arc::new(Mutex::new(Log::new(spool)));
         let shared = Arc::new(Shared {
             log: log.clone(),
@@ -1073,16 +999,14 @@ impl Terminal {
                     log.incomplete = true;
                 }
             })?;
-        if interactive {
-            self.archives.insert(
-                output_id.clone(),
-                Archived {
-                    owner,
-                    serial: self.next,
-                    log,
-                },
-            );
-        }
+        self.archives.insert(
+            output_id.clone(),
+            Archived {
+                owner,
+                serial: self.next,
+                log,
+            },
+        );
         let mut entry = Entry {
             launch: if access.policy.is_some() {
                 Launch::Sandboxed
@@ -1190,21 +1114,6 @@ impl Terminal {
 
     pub(crate) fn stop_session(&mut self, core: Actor) {
         self.fence(|owner, _, _, _| owner.core != core);
-    }
-
-    pub(crate) fn stop_device(&mut self) {
-        self.stop_all();
-        // Let the supervisor observe the stop before the daemon executable
-        // exits. This budget is not an acknowledgement of child termination.
-        let until = Instant::now() + Duration::from_secs(2);
-        while self
-            .handles
-            .values()
-            .any(|entry| !entry.shared.log().status.finished())
-            && Instant::now() < until
-        {
-            thread::sleep(Duration::from_millis(20));
-        }
     }
 
     pub fn needs_fence(&self) -> bool {
@@ -1362,14 +1271,6 @@ impl Terminal {
         writer.write_all(b"]")?;
         Ok(())
     }
-}
-
-pub(crate) fn device_invocation(cmd: String) -> Result<Invocation> {
-    ensure!(
-        !cmd.is_empty() && !cmd.contains('\0'),
-        "Empty or invalid locally approved command"
-    );
-    resolve_call("bash", json!({"cmd":cmd,"tty":false}))
 }
 
 impl Drop for Terminal {

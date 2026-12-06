@@ -5,7 +5,6 @@ use crate::{
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
-use ring::hmac;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
@@ -23,11 +22,7 @@ pub(crate) mod login;
 pub(crate) mod read;
 pub(crate) mod search;
 pub(crate) mod write;
-pub(crate) const WEBHOOK_PATH: &str = "/v1/github/{core}/{connection}";
-pub(crate) const WEBHOOK_LIMIT: usize = MAX_PAYLOAD;
-
 const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
-const MAX_ITEMS: usize = 32;
 const API_WINDOW: usize = 20;
 
 pub(crate) const SCHEMA: &str = "
@@ -49,8 +44,6 @@ pub struct GithubIngressOptions {
     pub api_base: String,
     /// Optional for public API reads. Stored only in memory.
     pub token: Option<String>,
-    /// Optional; without a secret, this binding never accepts webhooks.
-    pub webhook_secret: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -90,7 +83,6 @@ impl Ingress {
 struct Candidate {
     associated_repository: u64,
     number: u64,
-    kind: GithubKind,
     object: u64,
     revision: String,
     body: Value,
@@ -114,7 +106,7 @@ impl Binding {
                     instance: self.instance,
                     repository,
                     pull: row.number,
-                    kind: row.kind,
+                    kind: GithubKind::Pull,
                     object: row.object,
                     revision: row.revision,
                 },
@@ -143,7 +135,6 @@ type Receiver = mpsc::Receiver<Result<PollPage>>;
 pub(super) struct Route {
     binding: Binding,
     token: Option<HeaderValue>,
-    secret: Option<hmac::Key>,
     job: Option<(u64, Option<u64>, Receiver)>,
     status: GithubPollStatus,
     identity: Arc<()>,
@@ -273,41 +264,14 @@ impl Github {
             repository: options.repository,
             api: checked_api(&options.api_base)?,
         };
-        let token = options
-            .token
-            .map(|token| {
-                ensure!(
-                    !token.is_empty()
-                        && token.len() <= 4096
-                        && token.bytes().all(|b| b.is_ascii_graphic()),
-                    "Invalid GitHub token"
-                );
-                let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
-                auth.set_sensitive(true);
-                Ok(auth)
-            })
-            .transpose()?;
-        let secret = options
-            .webhook_secret
-            .map(|secret| {
-                ensure!(
-                    (1..=4096).contains(&secret.len()),
-                    "Invalid GitHub webhook secret length"
-                );
-                Ok(hmac::Key::new(hmac::HMAC_SHA256, &secret))
-            })
-            .transpose()?;
-        let mut epoch = [0; 16];
-        getrandom::fill(&mut epoch)
-            .map_err(|_| anyhow::anyhow!("Could not create GitHub binding identity"))?;
-        let write_epoch = format!("{:032x}", u128::from_be_bytes(epoch));
+        let token = options.token.as_deref().map(auth_header).transpose()?;
+        let write_epoch = epoch()?;
         install_binding(s.github_db(), &binding)?;
         self.routes.insert(
             key,
             Route {
                 binding,
                 token,
-                secret,
                 job: None,
                 status: GithubPollStatus::Idle,
                 identity: Arc::new(()),
@@ -319,47 +283,6 @@ impl Github {
 
     pub(crate) fn disconnect(&mut self, core: Actor, connection: u64) {
         self.routes.remove(&(core, connection));
-    }
-
-    pub(crate) fn webhook(
-        &self,
-        s: &mut Store,
-        core: Actor,
-        connection: u64,
-        event: &str,
-        signature: &str,
-        body: &[u8],
-    ) -> Result<GithubIngressReport> {
-        ensure!(live(s, core), "GitHub Session is unavailable");
-        let events = self.verify_webhook(core, connection, event, signature, body)?;
-        s.agent_router(core).ingest_github(events, |_| Ok(()))
-    }
-
-    pub(crate) fn verify_webhook(
-        &self,
-        core: Actor,
-        connection: u64,
-        event: &str,
-        signature: &str,
-        body: &[u8],
-    ) -> Result<Vec<Ingress>> {
-        let route = self
-            .routes
-            .get(&(core, connection))
-            .context("GitHub binding is unavailable")?;
-        let secret = route
-            .secret
-            .as_ref()
-            .context("GitHub webhook ingress is disabled")?;
-        ensure!(
-            (1..=MAX_PAYLOAD).contains(&body.len()),
-            "Invalid GitHub webhook body length"
-        );
-        let tag = signature_tag(signature).context("Invalid GitHub webhook signature")?;
-        hmac::verify(secret, body, &tag)
-            .map_err(|_| anyhow::anyhow!("Invalid GitHub webhook signature"))?;
-        let body = decode(body)?;
-        webhook_rows(&route.binding, event, &body)
     }
 
     pub(crate) fn start_poll(&mut self, s: &mut Store, core: Actor, connection: u64) -> Result<()> {
@@ -494,25 +417,6 @@ fn install_binding(db: &mut Connection, b: &Binding) -> Result<()> {
     Ok(())
 }
 
-fn signature_tag(signature: &str) -> Option<[u8; 32]> {
-    let hex = signature.strip_prefix("sha256=")?.as_bytes();
-    if hex.len() != 64 {
-        return None;
-    }
-    fn nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        }
-    }
-    let mut bytes = [0; 32];
-    for (out, pair) in bytes.iter_mut().zip(hex.chunks_exact(2)) {
-        *out = nibble(pair[0])? * 16 + nibble(pair[1])?;
-    }
-    Some(bytes)
-}
-
 fn decode(bytes: &[u8]) -> Result<Value> {
     let crate::agent_tool::StrictValue(value) =
         serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("Invalid GitHub JSON body"))?;
@@ -597,7 +501,6 @@ fn pull(row: &Value) -> Result<Candidate> {
     Ok(Candidate {
         associated_repository: positive(&row["base"]["repo"]["id"])?,
         number,
-        kind: GithubKind::Pull,
         object: positive(&row["id"])?,
         revision: format!(
             "{updated}/{head}/{state}/{}",
@@ -606,81 +509,6 @@ fn pull(row: &Value) -> Result<Candidate> {
         body: json!({"kind":"pull","number":number,"title":bounded_text(&row["title"]), "state":state,"draft":draft,"head":head,"updated_at":updated,
             "body":bounded_text(&row["body"])}),
     })
-}
-
-fn webhook_rows(binding: &Binding, event: &str, root: &Value) -> Result<Vec<Ingress>> {
-    if !matches!(
-        event,
-        "pull_request" | "issue_comment" | "pull_request_review" | "check_run"
-    ) {
-        return Ok(Vec::new());
-    }
-    let repository = positive(&root["repository"]["id"])?;
-    ensure!(
-        repository == binding.repository,
-        "GitHub webhook is from a different repository"
-    );
-    let action = root["action"]
-        .as_str()
-        .filter(|s| {
-            !s.is_empty() && s.len() <= 48 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        })
-        .context("Invalid GitHub webhook action")?;
-    let mut rows = Vec::new();
-    match event {
-        "pull_request" => {
-            let row = pull(&root["pull_request"])?;
-            ensure!(
-                positive(&root["number"])? == row.number,
-                "Conflicting GitHub PR number"
-            );
-            rows.push(row);
-        }
-        "issue_comment" if root["issue"]["pull_request"].is_object() => {
-            let row = &root["comment"];
-            let number = positive(&root["issue"]["number"])?;
-            rows.push(Candidate { associated_repository:repository, number, kind:GithubKind::Comment, object:positive(&row["id"])?,
-                revision:format!("{}/{action}", stamp(&row["updated_at"])?), body:json!({"kind":"comment", "action":action, "number":number, "body":bounded_text(&row["body"])}) });
-        }
-        "pull_request_review" => {
-            let pr = &root["pull_request"];
-            let row = &root["review"];
-            let number = positive(&pr["number"])?;
-            let body = bounded_text(&row["body"]);
-            let digest = ring::digest::digest(
-                &ring::digest::SHA256,
-                row["body"].as_str().unwrap_or_default().as_bytes(),
-            );
-            let revision = digest
-                .as_ref()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
-            rows.push(Candidate { associated_repository:positive(&pr["base"]["repo"]["id"])?, number, kind:GithubKind::Review, object:positive(&row["id"])?,
-                revision:format!("{}/{action}/{revision}", stamp(&row["submitted_at"])?), body:json!({"kind":"review", "action":action,"number":number,"body":body,"state":bounded_text(&row["state"])}) });
-        }
-        "check_run" if action == "completed" => {
-            let check = &root["check_run"];
-            let refs = check["pull_requests"]
-                .as_array()
-                .context("Missing GitHub check-run PR references")?;
-            ensure!(
-                refs.len() <= MAX_ITEMS,
-                "Too many GitHub check-run PR references"
-            );
-            let object = positive(&check["id"])?;
-            let completed = stamp(&check["completed_at"])?;
-            for pr in refs {
-                let number = positive(&pr["number"])?;
-                rows.push(Candidate { associated_repository:positive(&pr["base"]["repo"]["id"])?, number, kind:GithubKind::Check, object,
-                    revision:completed.to_owned(), body:json!({"kind":"check","number":number,"name":bounded_text(&check["name"]),"conclusion": bounded_text(&check["conclusion"]),"completed_at":completed}) });
-            }
-        }
-        _ => {}
-    }
-    rows.into_iter()
-        .map(|row| binding.normalize(repository, row))
-        .collect()
 }
 
 fn next_page(headers: &ureq::http::HeaderMap, root: &url::Url, page: u64) -> Result<Option<u64>> {

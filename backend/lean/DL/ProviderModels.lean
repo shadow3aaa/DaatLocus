@@ -274,20 +274,14 @@ def delegateGuidance : String :=
 def teamGuidance : String :=
   " Use create_team for independent analysis of material you already have, such as comparing two proposals. Provide the relevant material in each goal: members receive only their goal, not your conversation or workspace. They have no Bash or workspace access, cannot delegate, and return findings only to you. Do not use create_team to inspect a repository or run commands."
 
-def teamDeviceGuidance : String :=
-  " The only exception is the one explicitly selected device_member, which can use the exact offered read-only device profile, not Bash."
-
 /-- Explain the actual catalog of this turn, not tools the Worker cannot use. -/
-def workerCoordination (delegateOffered teamOffered deviceOffered : Bool) : String :=
+def workerCoordination (delegateOffered teamOffered : Bool) : String :=
   (if delegateOffered then delegateGuidance else "") ++
-    (if teamOffered then teamGuidance ++ (if deviceOffered then teamDeviceGuidance else "") else "")
+    (if teamOffered then teamGuidance else "")
 
-theorem noUnofferedCoordination (deviceOffered : Bool) :
-    workerCoordination false false deviceOffered = "" := rfl
+theorem noUnofferedCoordination : workerCoordination false false = "" := rfl
 
-theorem teamExplanationDoesNotRequireDelegation (deviceOffered : Bool) :
-    workerCoordination false true deviceOffered =
-      teamGuidance ++ (if deviceOffered then teamDeviceGuidance else "") := by
+theorem teamExplanationDoesNotRequireDelegation : workerCoordination false true = teamGuidance := by
   simp only [workerCoordination, Bool.false_eq_true, ite_false, ite_true, String.empty_append]
 
 def bashGuidance : String :=

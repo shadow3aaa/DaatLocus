@@ -329,7 +329,6 @@ fn connect_github(backend: &mut Backend, core: Actor, route: &GithubRoute) -> Re
             repository: route.repository,
             api_base: GITHUB_API.into(),
             token: Some(token),
-            webhook_secret: None,
         },
     )
 }

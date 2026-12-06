@@ -83,7 +83,7 @@ fn phase_label(phase: &Phase) -> String {
         Phase::Running => "activity-worker-running",
         Phase::Waiting(reason) => match reason.as_str() {
             "child" | "team" => "activity-worker-waiting-workers",
-            "device" | "device-profile" => "activity-worker-waiting-device",
+            "device" => "activity-worker-waiting-tool",
             "permission-review" => "activity-worker-waiting-permission",
             _ => "activity-worker-waiting",
         },

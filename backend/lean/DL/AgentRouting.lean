@@ -6,12 +6,11 @@ namespace DL.AgentRouting
 abbrev EventId := Nat
 
 inductive Source where
-  | human (channel : Nat) | chat (connection : Nat) | mail (connection : Nat)
-  | calendar (connection : Nat) | github (key : AgentGithub.EventKey)
+  | human (channel : Nat) | github (key : AgentGithub.EventKey)
   | timer (schedule : Nat) | worker (actor : Actor)
   deriving DecidableEq
 
-inductive Channel where | conversation | im | email
+inductive Channel where | conversation
   deriving DecidableEq
 
 inductive Notice where | progress | ready | decision | blocked
@@ -244,15 +243,11 @@ def begin (s : Router) : Option (Router × Batch) :=
 
 def proactive (n : Notice) : Bool := n != .progress
 
-def Channel.deliverable : Channel → Bool
-  | .conversation => true
-  | .im | .email => false
-
 def allowedDecision (d : Thread.Directory) (ts : Thread.State) (core : Actor) (reactive : Bool) : Decision → Bool
   | .delegate request w goal => request.core == core && Thread.belongs d core w && !goal.isEmpty
   | .idleDispatch event goal => event > 0 && Thread.fits 16384 goal
   | .read link => !Thread.isChannelLink ts core link && Thread.resolves d ts core .router link
-  | .tell n ch text => ch.deliverable && !text.isEmpty && (reactive || proactive n)
+  | .tell n _ text => !text.isEmpty && (reactive || proactive n)
 
 def commit (d : Thread.Directory) (ts : Thread.State) (s : Router) (epoch : Nat) (actions : List Decision) :
     Option (Router × List Decision) :=
@@ -404,13 +399,6 @@ def teamCall (s : Team) (member : Nat) (c : AgentTool.Call) : Option AgentTool.C
 
 def stopAllowed (p : Policy) (e : Trigger) (target : Request) : Bool :=
   priority e && accepted p e && e.core == target.core
-
-inductive Style where | concise | conversational
-  deriving DecidableEq
-
-def style : Channel → Style
-  | .im => .concise
-  | _ => .conversational
 
 /-- Optimistic conflict check only for resources with a trustworthy revision
     guard. For resources without one, coordination uses Thread messages and

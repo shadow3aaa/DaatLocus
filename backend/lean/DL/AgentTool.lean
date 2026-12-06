@@ -133,8 +133,6 @@ inductive Role where | router | worker
   deriving DecidableEq
 inductive Effect where | coordination | observation | preparation | publication
   deriving DecidableEq
-inductive Location where | controller | device (id : Nat)
-  deriving DecidableEq
 inductive DurationKind where | immediate | background (stoppable : Bool)
   deriving DecidableEq
 inductive Operation where | read | write | publish
@@ -147,7 +145,6 @@ structure Definition where
   input : Schema
   output : Schema
   effect : Effect
-  location : Location
   duration : DurationKind
 
 structure Scope where
@@ -330,7 +327,6 @@ structure Directory where
   workerCore : Actor → Option Actor
   turnCurrent : Request → Actor → Bool
   activeTool : ToolId → Bool
-  available : Location → Bool
   -- Trusted effect extraction; `none` means permission cannot be determined.
   required : ToolId → Value → Option (List Scope)
 
@@ -376,7 +372,7 @@ def register (dir : Directory) (grants : List Grant) (e : Entry) : Option Entry 
     some { e with phase := .registered } else none
 
 def issue (dir : Directory) (grants : List Grant) (fence : Nat) (e : Entry) : Option Entry :=
-  if e.phase == .registered && e.issuedAt.isNone && dir.available e.definition.location &&
+  if e.phase == .registered && e.issuedAt.isNone &&
     allowed dir grants e.role e.definition e.call then
     some { e with phase := .issued, issuedAt := some fence } else none
 

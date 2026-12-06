@@ -6,15 +6,12 @@ open AgentRouting
 
 /-- Policy is scoped to a session and source, not to a message revision. -/
 inductive Scope where
-  | human (id : Nat) | chat (id : Nat) | mail (id : Nat) | calendar (id : Nat)
+  | human (id : Nat)
   | github (connection instanceId repository : Nat) | timer (id : Nat) | worker (actor : Actor)
   deriving DecidableEq
 
 def Scope.ofSource : Source → Scope
   | .human id => .human id
-  | .chat id => .chat id
-  | .mail id => .mail id
-  | .calendar id => .calendar id
   | .github (connection, pull, _, _, _) => .github connection pull.instanceId pull.repositoryId
   | .timer id => .timer id
   | .worker id => .worker id

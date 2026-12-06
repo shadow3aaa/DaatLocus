@@ -129,8 +129,8 @@ def LoginTool.alias : LoginTool → String
   | .write => "github_write"
   | .clone => "github_clone"
 
-def loginRequired (onDevice signedIn sessionRoute : Bool) : Bool :=
-  onDevice && !signedIn && !sessionRoute
+def loginRequired (signedIn sessionRoute : Bool) : Bool :=
+  !signedIn && !sessionRoute
 
 def loginRequiredCode : String := "github_login_required"
 
@@ -352,9 +352,9 @@ structure Contract : Prop where
   searchResults : ∀ (α : Type) query repo isPull (rows : List α),
     (Search.results query repo isPull rows).length ≤ Search.resultLimit ∧
       ∀ hit ∈ Search.results query repo isPull rows, Search.matchesHit query (repo hit) (isPull hit) = true
-  loginReceiptScoped : ∀ tool onDevice signedIn bound current reported result,
-    loginReceipt tool (loginRequired onDevice signedIn bound) current reported = some result →
-    onDevice = true ∧ signedIn = false ∧ bound = false ∧ current = true ∧
+  loginReceiptScoped : ∀ tool signedIn bound current reported result,
+    loginReceipt tool (loginRequired signedIn bound) current reported = some result →
+    signedIn = false ∧ bound = false ∧ current = true ∧
       reported = false ∧ result = tool
   safePage : ∀ same p advertised n, nextPage same p advertised = some n →
     same = true ∧ n = p + 1 ∧ boundedId n = true
@@ -385,8 +385,8 @@ theorem verified : Contract := by
     refine ⟨by rw [Search.results, List.length_take]; omega, ?_⟩
     intro hit h
     exact (List.mem_filter.mp (List.mem_of_mem_take h)).2
-  · intro tool onDevice signedIn bound current reported result h
-    cases onDevice <;> cases signedIn <;> cases bound <;> cases current <;> cases reported <;>
+  · intro tool signedIn bound current reported result h
+    cases signedIn <;> cases bound <;> cases current <;> cases reported <;>
       simp_all [loginReceipt, loginRequired]
   · intro _ _ _ _ h; exact nextPageSequential h
   · intro _ h notContents; exact validPathScoped h notContents

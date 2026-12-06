@@ -2,13 +2,12 @@
 use crate::{
     Request,
     agent_tool::McpCorrelation,
-    device_daemon as device,
     dispatch_route::Origin,
     kernel::{Actor, Kernel, Phase, SessionStatus, Turn},
     mcp::WorkerReceipt,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -26,51 +25,21 @@ CREATE TABLE IF NOT EXISTS agent_teams(
   UNIQUE(core,request,worker,source), UNIQUE(core,request,worker,correlation));
 CREATE TABLE IF NOT EXISTS agent_team_members(
  team INTEGER NOT NULL REFERENCES agent_teams(id), member INTEGER NOT NULL,
- goal TEXT NOT NULL, result TEXT, PRIMARY KEY(team,member)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS agent_team_device_slots(
- team INTEGER PRIMARY KEY REFERENCES agent_teams(id), member INTEGER NOT NULL, grant_body TEXT NOT NULL,
- task_id INTEGER UNIQUE REFERENCES device_tasks(id), FOREIGN KEY(team,member) REFERENCES agent_team_members(team,member));";
+  goal TEXT NOT NULL, result TEXT, PRIMARY KEY(team,member)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS agent_team_pending ON agent_team_members(team,member) WHERE result IS NULL;";
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
-    let legacy: bool = db.query_row(
-        "SELECT NOT EXISTS(
-        SELECT 1 FROM pragma_index_list('agent_teams') i, pragma_index_info(i.name) c
-        WHERE i.origin='u' AND c.name='source')",
-        [],
-        |r| r.get(0),
-    )?;
-    if legacy {
-        db.execute_batch(
-            "ALTER TABLE agent_team_device_slots RENAME TO legacy_team_slots;
-            ALTER TABLE agent_team_members RENAME TO legacy_team_members;
-            ALTER TABLE agent_teams RENAME TO legacy_teams;",
-        )?;
-        db.execute_batch(SCHEMA)?;
-        db.execute_batch(
-            "INSERT INTO agent_teams SELECT * FROM legacy_teams;
-            INSERT INTO agent_team_members SELECT * FROM legacy_team_members;
-            INSERT INTO agent_team_device_slots SELECT * FROM legacy_team_slots;
-            DROP TABLE legacy_team_slots;
-            DROP TABLE legacy_team_members;
-            DROP TABLE legacy_teams;",
-        )?;
-    }
-    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_team_pending ON agent_team_members(team,member) WHERE result IS NULL;")?;
     Ok(())
 }
 
 #[derive(Debug)]
 pub(crate) struct Selection {
     pub goals: Vec<String>,
-    pub device: Option<(u32, device::WorkerGrant)>,
     pub correlation: McpCorrelation,
 }
 
-pub(crate) fn arguments(
-    value: &Value,
-    offer: Option<&device::WorkerGrant>,
-) -> Result<(Vec<String>, Option<(u32, device::WorkerGrant)>)> {
+pub(crate) fn arguments(value: &Value) -> Result<Vec<String>> {
     let object = crate::agent_tool::native_object(value)?;
     let items = crate::agent_tool::goal_items(object)?;
     ensure!(
@@ -89,31 +58,14 @@ pub(crate) fn arguments(
         valid_goals(&goals),
         "Expected one to eight bounded Team goals"
     );
-    let device = if let Some(member) = object.get("device_member") {
-        let member = member
-            .as_u64()
-            .filter(|&n| (1..=goals.len() as u64).contains(&n))
-            .context("Invalid Team device member ordinal")? as u32;
-        let Some(grant) = offer else {
-            anyhow::bail!("Device profile was not offered to the parent Worker");
-        };
-        Some((member, grant.clone()))
-    } else {
-        None
-    };
-    Ok((goals, device))
+    Ok(goals)
 }
 
-pub(crate) fn schema(device: bool) -> Value {
+pub(crate) fn schema() -> Value {
     let goal = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL});
     let goals = crate::agent_tool::array_first(Some(MAX_MEMBERS), goal.clone(), [goal]);
-    let mut schema = json!({"type":"object","properties":{"goal":goals},
-        "required":["goal"],"additionalProperties":true});
-    if device {
-        schema["properties"]["device_member"] = json!({"type":"integer","minimum":1,"maximum":MAX_MEMBERS,
-        "description":"Optional one-based goal index allowed to use the parent’s one approved read-only device profile"});
-    }
-    schema
+    json!({"type":"object","properties":{"goal":goals},
+        "required":["goal"],"additionalProperties":true})
 }
 
 fn valid_goals(goals: &[String]) -> bool {
@@ -192,16 +144,6 @@ pub(crate) fn create(
     for (index, goal) in selection.goals.iter().enumerate() {
         insert.execute(params![id, index + 1, goal])?;
     }
-    if let Some((member, grant)) = &selection.device {
-        ensure!(
-            device::worker_grant(db, request, source.actor)?.as_ref() == Some(grant),
-            "Team requires the exact current Worker device grant"
-        );
-        db.execute(
-            "INSERT INTO agent_team_device_slots(team,member,grant_body) VALUES (?1,?2,?3)",
-            params![id, member, serde_json::to_string(grant)?],
-        )?;
-    }
     Ok(())
 }
 
@@ -225,8 +167,6 @@ pub(crate) fn next(
     let mut query = db.prepare_cached(
         "SELECT m.team,m.member,t.request,t.source,m.goal,t.correlation,t.core,t.worker FROM agent_team_members m
          JOIN agent_teams t ON t.id=m.team WHERE m.result IS NULL AND (m.team,m.member)>(?1,?2)
-         AND NOT EXISTS(SELECT 1 FROM agent_team_device_slots x JOIN device_tasks d ON d.id=x.task_id
-             WHERE (x.team,x.member)=(m.team,m.member) AND d.stage IN (0,1))
         ORDER BY m.team,m.member",
     )?;
     let MemberId(team, member) = after.unwrap_or(MemberId(0, 0));
@@ -266,74 +206,11 @@ pub(crate) fn next(
     Ok(None)
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "status", content = "text", rename_all = "snake_case")]
 pub(crate) enum MemberResult {
     Finished(String),
     Failed,
-    DeviceReceipt(String),
-    DeviceUnknown,
-}
-
-pub(crate) enum DeviceStep {
-    NoTool,
-    Offer(device::WorkerGrant),
-    Wait,
-    Result(MemberResult),
-}
-
-pub(crate) fn device_step(db: &Connection, ticket: &Ticket) -> Result<DeviceStep> {
-    let MemberId(team, member) = ticket.id;
-    let slot = db.query_row("SELECT x.grant_body,x.task_id FROM agent_team_device_slots x
-        JOIN agent_team_members m ON (m.team,m.member)=(x.team,x.member) JOIN agent_teams t ON t.id=x.team
-        WHERE (x.team,x.member,t.core,t.request,t.worker,t.source)=(?1,?2,?3,?4,?5,?6) AND m.result IS NULL",
-        params![team,member,ticket.request.core,serde_json::to_string(&ticket.request)?,ticket.source.actor,serde_json::to_string(&ticket.source)?],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).optional()?;
-    let Some((grant, task)) = slot else {
-        return Ok(DeviceStep::NoTool);
-    };
-    if let Some(task) = task {
-        let resume = device::resume_task(db, &ticket.request, ticket.source, Some(task))?;
-        return Ok(match resume {
-            None => DeviceStep::Wait,
-            Some(device::Resume::Unknown(_)) => DeviceStep::Result(MemberResult::DeviceUnknown),
-            Some(device::Resume::Receipt { result, .. }) => {
-                DeviceStep::Result(MemberResult::DeviceReceipt(result))
-            }
-        });
-    }
-    let grant = serde_json::from_str(&grant)?;
-    Ok(
-        if device::worker_grant(db, &ticket.request, ticket.source.actor)?.as_ref() == Some(&grant)
-        {
-            DeviceStep::Offer(grant)
-        } else {
-            DeviceStep::NoTool
-        },
-    )
-}
-
-pub(crate) fn schedule_device(
-    db: &Connection,
-    ticket: &Ticket,
-    selection: &device::Selection,
-) -> Result<bool> {
-    if !matches!(device_step(db,ticket)?,DeviceStep::Offer(grant) if grant == selection.grant) {
-        return Ok(false);
-    }
-    let id = device::schedule_worker(db, &ticket.request, ticket.source, selection)?;
-    let MemberId(team, member) = ticket.id;
-    ensure!(db.execute("UPDATE agent_team_device_slots SET task_id=?3 WHERE (team,member)=(?1,?2) AND task_id IS NULL",
-        params![team,member,id])? == 1, "Team device slot has changed");
-    Ok(true)
-}
-
-pub(crate) fn device_linked(db: &Connection, task: u64) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_team_device_slots WHERE task_id=?1)",
-        [task],
-        |r| r.get(0),
-    )?)
 }
 
 impl MemberResult {
@@ -347,16 +224,6 @@ impl MemberResult {
 }
 
 pub(crate) fn settle(db: &Connection, ticket: &Ticket, result: &MemberResult) -> Result<()> {
-    let matches_source = match device_step(db, ticket)? {
-        DeviceStep::Result(durable) => &durable == result,
-        DeviceStep::Wait => false,
-        DeviceStep::NoTool | DeviceStep::Offer(_) => {
-            matches!(result, MemberResult::Finished(_) | MemberResult::Failed)
-        }
-    };
-    if !matches_source {
-        return Ok(());
-    }
     let MemberId(team, member) = ticket.id;
     db.execute("UPDATE agent_team_members SET result=?3 WHERE (team,member)=(?1,?2) AND result IS NULL
         AND EXISTS(SELECT 1 FROM agent_teams WHERE (id,core,request,worker,source)=(?1,?4,?5,?6,?7))",
@@ -416,21 +283,10 @@ fn receipt(db: &Connection, team: i64, correlation: &str) -> Result<Option<Worke
         goals.push(row.get::<_, String>(1)?);
         results.push(json!({"member":member,"result":result}));
     }
-    let member: Option<u32> = db
-        .query_row(
-            "SELECT member FROM agent_team_device_slots WHERE team=?1",
-            [team],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let mut arguments = json!({"goals":goals});
-    if let Some(member) = member {
-        arguments["device_member"] = json!(member);
-    }
     Ok(Some(WorkerReceipt {
         correlation: serde_json::from_str(correlation)?,
         alias: ALIAS.into(),
-        arguments,
+        arguments: json!({"goals":goals}),
         result: json!({"members":results}),
         error: false,
     }))

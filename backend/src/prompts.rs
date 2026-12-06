@@ -6,23 +6,14 @@ pub(crate) const CHANNEL_GUIDANCE: &str = "Thread channels are shared by Actors 
 
 const DELEGATE_GUIDANCE: &str = " Use delegate to give new Workers independent subtasks that need their own investigation or execution, such as reading a repository, running Bash, or verifying a change. Workers get tools according to their task permissions; they do not inherit your grants.";
 const TEAM_GUIDANCE: &str = " Use create_team for independent analysis of material you already have, such as comparing two proposals. Provide the relevant material in each goal: members receive only their goal, not your conversation or workspace. They have no Bash or workspace access, cannot delegate, and return findings only to you. Do not use create_team to inspect a repository or run commands.";
-const TEAM_DEVICE_GUIDANCE: &str = " The only exception is the one explicitly selected device_member, which can use the exact offered read-only device profile, not Bash.";
 
 /// ProviderModels.workerCoordination: describe only capabilities offered on this turn.
-pub(crate) fn append_worker_coordination(
-    prompt: &mut String,
-    delegate: bool,
-    team: bool,
-    device: bool,
-) {
+pub(crate) fn append_worker_coordination(prompt: &mut String, delegate: bool, team: bool) {
     if delegate {
         prompt.push_str(DELEGATE_GUIDANCE);
     }
     if team {
         prompt.push_str(TEAM_GUIDANCE);
-        if device {
-            prompt.push_str(TEAM_DEVICE_GUIDANCE);
-        }
     }
 }
 

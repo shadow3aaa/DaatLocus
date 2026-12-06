@@ -337,11 +337,6 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             I18N.text("tool-github-clone"),
             text_arg(args, "destination"),
         ),
-        "run_device_profile" => (
-            outlined::DEVICES_SVG,
-            I18N.text("tool-device"),
-            String::new(),
-        ),
         alias if alias.starts_with("mcp__") => (
             outlined::EXTENSION_SVG,
             I18N.format(

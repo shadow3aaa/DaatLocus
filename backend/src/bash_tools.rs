@@ -518,7 +518,7 @@ impl Port {
         self.begin(s, id, &alias, None, &args)?;
         if self.offers.github_login {
             ensure!(
-                github.login_required(s, self.request.core),
+                github.login_required(self.request.core),
                 "GitHub connection changed; start a new Bash call"
             );
         }
