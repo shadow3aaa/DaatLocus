@@ -627,16 +627,7 @@ pub(crate) fn core_message(
             header.render();
             spacer().modifier(Modifier::new().height(Dp(8.0)));
         }
-        provide_context(theme.clone(), || {
-            tessera_markdown::markdown(source.clone())
-                .wrap_code_blocks(prefs.wrap_code_blocks)
-                .code_block_copy(tessera_markdown::CodeBlockCopy {
-                    label: I18N.text("message-copy-code"),
-                    on_copy: CallbackWith::new(|code: Arc<str>| {
-                        tessera_platform::clipboard::set_text(&code)
-                    }),
-                });
-        });
+        provide_context(theme.clone(), || message_markdown(source.clone()));
         if let Some(footer) = footer {
             footer.render();
         }
@@ -655,6 +646,20 @@ pub(crate) fn core_message(
             }
         });
     });
+}
+
+#[tessera]
+pub(crate) fn message_markdown(source: Arc<str>) {
+    let prefs = use_context::<Appearance>()
+        .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
+    tessera_markdown::markdown(source)
+        .wrap_code_blocks(prefs.wrap_code_blocks)
+        .code_block_copy(tessera_markdown::CodeBlockCopy {
+            label: I18N.text("message-copy-code"),
+            on_copy: CallbackWith::new(|code: Arc<str>| {
+                tessera_platform::clipboard::set_text(&code)
+            }),
+        });
 }
 
 #[tessera]

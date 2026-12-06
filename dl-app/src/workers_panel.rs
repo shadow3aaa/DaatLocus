@@ -386,9 +386,7 @@ fn worker_detail(
                                 .style(theme.typography.label_large)
                                 .color(scheme.primary);
                             spacer().modifier(Modifier::new().height(Dp(4.0)));
-                            text(body.text.clone())
-                                .style(theme.typography.body_medium)
-                                .color(scheme.on_surface);
+                            crate::conversation::message_markdown(body.text.as_str().into());
                         }
                         Phase::Finished(Outcome::Failure(reason)) => {
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
