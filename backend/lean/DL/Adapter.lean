@@ -48,7 +48,7 @@ def resolveMain {α β : Type} (models : String → Option (String × α)) (prov
 def priorTurns (core : Actor) (key : Nat) (descending : List Request) :=
   (descending.filter fun r => match r with
     | .root c k => c == core && k < key
-    | .child .. => false).take 12
+    | .child .. => false)
 
 /-- Atomic delegation install: validate on a private prefix, then commit the
     whole prefix (including the wait); failure exposes only the old state. -/
@@ -115,7 +115,7 @@ structure Contract (d : Device) : Prop where
   replay : ∀ {α} (db : DiskRep α), ((db.rows.filter fun r => db.checkpointLength < r.1).map Prod.snd) = db.suffix
   missingModel : ∀ {α β} (ms : String → Option (String × α)) (ps : String → Option β) k,
     ms k = none → resolveMain ms ps k = none
-  historyBound : ∀ c k rs, (priorTurns c k rs).length ≤ 12
+  historyBound : ∀ c k rs, (priorTurns c k rs).length ≤ rs.length
   batch : ∀ {s t}, Reach (model d) s → FanOut d s t →
     afterCommit s t false = s ∧ Reach (model d) (afterCommit s t true)
   callAbort : ∀ {s c src fg gen captured result},
@@ -151,7 +151,7 @@ theorem verified (d : Device) : Contract d := by
   · exact fun db => db.marker
   · intro α db; rw [db.dense,db.checkpoint]; simpa using scanSuffix db.committedPrefix db.suffix 0
   · intros; simp_all [resolveMain]
-  · intros; simp [priorTurns,Nat.min_le_left]
+  · intros; exact List.length_filter_le _ _
   · intro s t rs batch; refine ⟨rfl, ?_⟩; change Reach (model d) t
     induction batch with
     | empty => exact rs

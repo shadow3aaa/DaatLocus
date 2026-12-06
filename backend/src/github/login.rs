@@ -5,13 +5,33 @@ use crate::{
     mcp::WorkerReceipt, store::Store,
 };
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::json;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS github_login_receipts(
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS github_login_receipts(
     core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,
     alias TEXT NOT NULL, correlation TEXT NOT NULL,
-    PRIMARY KEY(core,request,worker)) WITHOUT ROWID;";
+    PRIMARY KEY(core,request,worker,correlation)) WITHOUT ROWID;";
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let legacy: bool = db.query_row(
+        "SELECT pk=0 FROM pragma_table_info('github_login_receipts') WHERE name='correlation'",
+        [],
+        |row| row.get(0),
+    )?;
+    if legacy {
+        db.execute_batch(
+            "ALTER TABLE github_login_receipts RENAME TO legacy_github_login_receipts;",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO github_login_receipts SELECT * FROM legacy_github_login_receipts;
+            DROP TABLE legacy_github_login_receipts;",
+        )?;
+    }
+    Ok(())
+}
 const CODE: &str = "github_login_required";
 pub(crate) const MESSAGE: &str = "Ask the user to sign in to GitHub in Settings → User → Connections, then ask them to retry. No GitHub operation was performed.";
 
@@ -58,11 +78,7 @@ impl Github {
         {
             return Ok(false);
         }
-        Ok(!s.mcp_db().query_row(
-            "SELECT EXISTS(SELECT 1 FROM github_login_receipts WHERE (core,request,worker)=(?1,?2,?3))",
-            params![r.core, serde_json::to_string(r)?, turn.actor],
-            |row| row.get::<_, bool>(0),
-        )?)
+        Ok(true)
     }
 
     pub(crate) fn record_login_required(
@@ -89,17 +105,14 @@ impl Github {
     }
 }
 
-pub(crate) fn receipt(
-    db: &Connection,
-    r: &Request,
-    worker: Actor,
-) -> Result<Option<WorkerReceipt>> {
-    let row = db.query_row(
-        "SELECT alias,correlation FROM github_login_receipts WHERE (core,request,worker)=(?1,?2,?3)",
-        params![r.core, serde_json::to_string(r)?, worker],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    ).optional()?;
-    row.map(|(alias, correlation)| {
+pub(crate) fn receipts(db: &Connection, r: &Request, worker: Actor) -> Result<Vec<WorkerReceipt>> {
+    let mut query = db.prepare_cached(
+        "SELECT alias,correlation FROM github_login_receipts WHERE (core,request,worker)=(?1,?2,?3)")?;
+    let rows = query.query_map(params![r.core, serde_json::to_string(r)?, worker], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    rows.map(|row| {
+        let (alias, correlation) = row?;
         Ok(WorkerReceipt {
             alias,
             correlation: serde_json::from_str(&correlation)?,
@@ -108,5 +121,5 @@ pub(crate) fn receipt(
             error: true,
         })
     })
-    .transpose()
+    .collect()
 }

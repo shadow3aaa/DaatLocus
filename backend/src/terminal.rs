@@ -1,4 +1,5 @@
 //! Translation of DL.Terminal; native effects belong to the library ports.
+mod archive;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod native_tests;
 
@@ -9,12 +10,13 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use daat_locus_bash::CommandPath;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -23,11 +25,13 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use uuid::{Builder, Uuid};
 
 pub(crate) const RESOURCE: u64 = 1;
-pub(crate) const MAX_CALLS: usize = 16;
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS terminal_workspaces (
+    core INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16)
+);";
 const MAX_HANDLES: usize = 16;
-const TAIL: usize = 64 * 1024;
 const CHUNK: usize = 16 * 1024;
 const MAX_INPUT: usize = 8192;
 
@@ -50,6 +54,10 @@ pub(crate) struct Host {
 }
 
 impl Host {
+    pub(crate) fn active(kernel: &Kernel, core: Actor) -> bool {
+        Self::binding(kernel, core).is_some()
+    }
+
     pub fn new(options: TerminalOptions, private: Option<&Path>) -> Result<Self> {
         std::fs::create_dir_all(&options.general_root)?;
         let general_root = options.general_root.canonicalize()?;
@@ -67,26 +75,98 @@ impl Host {
         })
     }
 
-    /// The Session's root, without creating it; `None` unless active.
-    pub(crate) fn workspace(&self, kernel: &Kernel, core: Actor) -> Option<PathBuf> {
-        let session = kernel
+    fn binding(kernel: &Kernel, core: Actor) -> Option<SessionBinding> {
+        kernel
             .session_records
             .get(&core)
-            .filter(|s| s.status == SessionStatus::Active)?;
-        match session.binding {
-            SessionBinding::Folder(id) => kernel
-                .projects
-                .get(&id)
-                .and_then(|p| Path::new(&p.folder).canonicalize().ok()),
-            SessionBinding::Unbound => {
-                let root = self.general_root.join(format!("workspace-{core}"));
-                Some(root.canonicalize().unwrap_or(root))
-            }
+            .filter(|s| s.status == SessionStatus::Active)
+            .map(|s| s.binding)
+    }
+
+    fn folder(kernel: &Kernel, id: u64) -> Result<PathBuf> {
+        let project = kernel
+            .projects
+            .get(&id)
+            .context("Terminal project is unavailable")?;
+        Ok(Path::new(&project.folder).canonicalize()?)
+    }
+
+    fn assigned(db: &Connection, core: Actor) -> Result<Option<[u8; 16]>> {
+        Ok(db
+            .query_row(
+                "SELECT uuid FROM terminal_workspaces WHERE core=?1",
+                [core],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn bound_directory(&self, id: [u8; 16]) -> Result<PathBuf> {
+        let root = self
+            .general_root
+            .join(format!("workspace-{}", Uuid::from_bytes(id)));
+        ensure!(
+            root.canonicalize()? == root && root.is_dir(),
+            "Terminal workspace directory binding changed"
+        );
+        Ok(root)
+    }
+
+    /// Observe an existing binding without reserving a path or creating files.
+    pub(crate) fn workspace(
+        &self,
+        db: &Connection,
+        kernel: &Kernel,
+        core: Actor,
+    ) -> Option<PathBuf> {
+        match Self::binding(kernel, core)? {
+            SessionBinding::Folder(id) => Self::folder(kernel, id).ok(),
+            SessionBinding::Unbound => self.bound_directory(Self::assigned(db, core).ok()??).ok(),
         }
     }
 
+    fn prepare_workspace(&self, db: &Connection, kernel: &Kernel, core: Actor) -> Result<PathBuf> {
+        match Self::binding(kernel, core).context("Terminal Session is not active")? {
+            SessionBinding::Folder(id) => return Self::folder(kernel, id),
+            SessionBinding::Unbound => (),
+        }
+        if let Some(id) = Self::assigned(db, core)? {
+            return self.bound_directory(id);
+        }
+        ensure!(
+            self.general_root.canonicalize()? == self.general_root,
+            "Terminal workspace parent binding changed"
+        );
+        for _ in 0..8 {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("Terminal workspace randomness unavailable"))?;
+            let id = Builder::from_random_bytes(random).into_uuid();
+            let root = self.general_root.join(format!("workspace-{id}"));
+            match std::fs::create_dir(&root) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+            let root = self.bound_directory(*id.as_bytes())?;
+            if let Err(error) = db.execute(
+                "INSERT INTO terminal_workspaces(core,uuid) VALUES (?1,?2)",
+                params![core, id.as_bytes().as_slice()],
+            ) {
+                let _ = std::fs::remove_dir(&root);
+                return Err(error.into());
+            }
+            return Ok(root);
+        }
+        anyhow::bail!("Could not allocate a fresh terminal workspace")
+    }
+
     pub fn allows(&self, kernel: &Kernel, core: Actor) -> bool {
-        self.workspace(kernel, core).is_some()
+        match Self::binding(kernel, core) {
+            Some(SessionBinding::Folder(id)) => Self::folder(kernel, id).is_ok(),
+            Some(SessionBinding::Unbound) => true,
+            None => false,
+        }
     }
 
     /// AgentPermission ceiling for an extra sandbox scope: an existing
@@ -113,14 +193,12 @@ impl Host {
     /// adding the launching Worker's reviewed scopes.
     pub(crate) fn access(
         &self,
+        db: &Connection,
         kernel: &Kernel,
         core: Actor,
         extra: &[crate::PermissionScope],
     ) -> Result<Access> {
-        let root = self
-            .workspace(kernel, core)
-            .context("Terminal Session is not active")?;
-        std::fs::create_dir_all(&root)?;
+        let root = self.prepare_workspace(db, kernel, core)?;
         let extra = extra
             .iter()
             .map(|scope| {
@@ -133,7 +211,7 @@ impl Host {
             .collect();
         Access::build(
             self.bundle.clone(),
-            root.canonicalize()?,
+            root,
             &self.runtime_reads,
             extra,
             self.private.as_deref(),
@@ -260,13 +338,25 @@ impl Access {
             current == self.workspace,
             "Terminal workspace binding changed"
         );
-        let directory = self
-            .workspace
-            .join(args.workdir.unwrap_or_default())
-            .canonicalize()?;
+        // This chooses only the launch directory. The sandbox validates its
+        // readability against the existing policy; it is not a new grant.
+        let directory = match args.workdir {
+            None => current,
+            Some(path) if path.is_absolute() => path.canonicalize()?,
+            Some(path) => {
+                ensure!(
+                    !matches!(
+                        path.components().next(),
+                        Some(Component::Prefix(_) | Component::RootDir)
+                    ),
+                    "Terminal working directory must be absolute or relative to the Session workspace"
+                );
+                current.join(path).canonicalize()?
+            }
+        };
         ensure!(
-            directory.is_dir() && directory.starts_with(&self.workspace),
-            "Terminal working directory is outside the Session workspace"
+            directory.is_dir(),
+            "Terminal working directory is not a directory"
         );
         let argv = if cfg!(windows) && args.tty {
             CommandPath::pty_args(args.cmd, self.policy.host_reads)
@@ -309,6 +399,16 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
+    pub(crate) fn output_read(&self) -> Option<(&str, u64)> {
+        if self.name != "write_stdin" {
+            return None;
+        }
+        Some((
+            self.arguments["output_id"].as_str()?,
+            self.arguments["output_cursor"].as_u64()?,
+        ))
+    }
+
     pub(crate) fn same_operation(&self, other: &Self) -> bool {
         if self.name != other.name {
             return false;
@@ -321,7 +421,9 @@ impl Invocation {
             }
         } else if self.name == "write_stdin" {
             return self.arguments["session_id"] == other.arguments["session_id"]
-                && self.arguments["chars"] == other.arguments["chars"];
+                && self.arguments["chars"] == other.arguments["chars"]
+                && self.arguments["output_id"] == other.arguments["output_id"]
+                && self.arguments["output_cursor"] == other.arguments["output_cursor"];
         }
         self.arguments == other.arguments
     }
@@ -341,7 +443,7 @@ impl Invocation {
             .iter()
             .find(|tool| tool.name == self.name)
             .context("Unknown terminal tool")?;
-        agent_tool::validate(tool.fields, &self.arguments)?;
+        tool.validate(&self.arguments)?;
         Ok(tool)
     }
 }
@@ -351,6 +453,25 @@ struct Registration {
     description: &'static str,
     fields: &'static [Field],
     handler: fn(&mut Terminal, &Access, Owner, &Call, Value) -> Result<Wait>,
+}
+
+impl Registration {
+    fn validate(&self, args: &Value) -> Result<()> {
+        agent_tool::validate(self.fields, args)?;
+        if self.name == "write_stdin" {
+            let has = |key| args.get(key).is_some();
+            let archive = has("output_id")
+                && has("output_cursor")
+                && !(has("session_id") || has("chars") || has("yield_time_ms"));
+            let live =
+                has("session_id") && has("chars") && !(has("output_id") || has("output_cursor"));
+            ensure!(
+                archive || live,
+                "Use output_id and output_cursor to read, or session_id and chars to interact; do not mix them"
+            );
+        }
+        Ok(())
+    }
 }
 
 const TOOLS: &[Registration] = &[
@@ -370,16 +491,19 @@ const TOOLS: &[Registration] = &[
                 &call.request,
                 serde_json::from_value(args)?,
                 None,
+                true,
             )
         },
     },
     Registration {
         name: "write_stdin",
-        description: "Send up to 8192 bytes to an owned PTY process, or pass empty chars to poll any owned process. A pending or failed write may already have sent bytes; poll, do not resend it. Never starts a process.",
+        description: "Use session_id and chars to send up to 8192 bytes to an owned PTY or poll with empty chars. A pending or failed write may already have sent bytes; poll, do not resend it. For read-only output paging, pass only output_id and output_cursor (0 or the last next_output_cursor). This reads immediately, even after exit, without writing or waiting.",
         fields: &[
-            Field("session_id", true, Shape::Text(41)),
-            Field("chars", true, Shape::Text(8192)),
+            Field("session_id", false, Shape::Text(41)),
+            Field("chars", false, Shape::Text(8192)),
             Field("yield_time_ms", false, Shape::Natural),
+            Field("output_id", false, Shape::Text(36)),
+            Field("output_cursor", false, Shape::Natural),
         ],
         handler: |terminal, _, owner, _, args| {
             terminal.interact(owner, serde_json::from_value(args)?)
@@ -391,13 +515,24 @@ pub(crate) fn catalog() -> Vec<(&'static str, String, Value)> {
     TOOLS
         .iter()
         .map(|tool| {
+            let mut schema = agent_tool::parameters(tool.fields);
+            if tool.name == "bash" {
+                schema["properties"]["workdir"]["description"] = json!(
+                    "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory accessible under the current sandbox policy. This does not change write permissions."
+                );
+            } else if tool.name == "write_stdin" {
+                schema["anyOf"] = json!([
+                    {"required":["output_id", "output_cursor"]},
+                    {"required":["session_id", "chars"]}
+                ]);
+            }
             (
                 tool.name,
                 format!(
                     "{} yield_time_ms controls how long this call waits before returning (default {DEFAULT_WAIT_MS} ms, capped at {MAX_WAIT_MS} ms); it is not a process timeout.",
                     tool.description,
                 ),
-                agent_tool::parameters(tool.fields),
+                schema,
             )
         })
         .collect()
@@ -424,7 +559,7 @@ pub(crate) fn resolve_call(alias: &str, mut arguments: Value) -> Result<Invocati
             }
         }
     }
-    agent_tool::validate(registration.fields, &arguments)?;
+    registration.validate(&arguments)?;
     Ok(Invocation {
         name: registration.name.into(),
         revision: terminal_tool_revision(),
@@ -471,6 +606,24 @@ pub struct TerminalOutput {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TerminalOutputPage {
+    pub output_id: String,
+    pub output: String,
+    pub output_cursor: u64,
+    pub next_output_cursor: u64,
+    pub output_bytes: u64,
+    pub has_more_output: bool,
+    pub state: TerminalStatus,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub output_incomplete: bool,
+    pub missing_output_bytes: u64,
+    pub output_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// A cheap change detector; it carries no command output or caller data.
 #[derive(Default, PartialEq, Eq)]
 pub struct TerminalRevision(Vec<(u64, TerminalStatus, u64)>);
@@ -486,20 +639,18 @@ enum InputStatus {
 struct Log {
     status: TerminalStatus,
     exit: Option<sandbox::Exit>,
-    next: u64,
-    tail: VecDeque<u8>,
+    stream: archive::Stream,
     incomplete: bool,
     error: Option<String>,
     input: Option<InputStatus>,
 }
 
 impl Log {
-    fn new() -> Self {
+    fn new(spool: archive::Spool) -> Self {
         Self {
             status: TerminalStatus::Starting,
             exit: None,
-            next: 0,
-            tail: VecDeque::new(),
+            stream: archive::Stream::new(spool),
             incomplete: false,
             error: None,
             input: None,
@@ -510,23 +661,47 @@ impl Log {
         if self.status.finished() {
             return;
         }
-        self.next += bytes.len() as u64;
-        self.tail.extend(bytes);
-        self.tail.drain(..self.tail.len().saturating_sub(TAIL));
+        self.stream.append(bytes);
     }
 
-    fn output(&self, cursor: u64, limit: usize) -> (String, u64) {
-        let first = self.next - self.tail.len() as u64;
-        let start = first
-            .max(cursor)
-            .max(self.next.saturating_sub(limit as u64));
-        let bytes: Vec<_> = self
-            .tail
-            .iter()
-            .skip((start - first) as usize)
-            .copied()
-            .collect();
-        (String::from_utf8_lossy(&bytes).into_owned(), start - cursor)
+    fn page(&self, id: &str, cursor: u64) -> Result<TerminalOutputPage> {
+        let total = self.stream.len;
+        ensure!(
+            cursor <= total,
+            "Terminal output cursor is beyond the recorded bytes"
+        );
+        let end = total.min(cursor.saturating_add(CHUNK as u64));
+        let mut bytes = self
+            .stream
+            .read(cursor, end)
+            .context("Could not read terminal archive")?;
+        // Keep a pending UTF-8 prefix for the next page (or the next poll).
+        // Invalid bytes are still available exactly in the diagnostic export.
+        if (end < total || !self.status.finished())
+            && let Some(start) = (bytes.len().saturating_sub(3)..bytes.len())
+                .rev()
+                .find(|&i| bytes[i] & 0xc0 != 0x80)
+            && std::str::from_utf8(&bytes[start..]).is_err_and(|e| e.error_len().is_none())
+        {
+            bytes.truncate(start);
+        }
+        let next = cursor + bytes.len() as u64;
+        let (exit_code, signal) = self.exit_fields();
+        Ok(TerminalOutputPage {
+            output_id: id.into(),
+            output: String::from_utf8_lossy(&bytes).into_owned(),
+            output_cursor: cursor,
+            next_output_cursor: next,
+            output_bytes: total,
+            has_more_output: next > cursor && next < total,
+            state: self.status,
+            exit_code,
+            signal,
+            output_incomplete: self.incomplete(),
+            missing_output_bytes: self.stream.missing,
+            output_error: self.stream.error.clone(),
+            error: self.error.clone(),
+        })
     }
 
     fn exit_fields(&self) -> (Option<i32>, Option<i32>) {
@@ -538,25 +713,18 @@ impl Log {
     }
 
     fn incomplete(&self) -> bool {
-        self.incomplete || self.status == TerminalStatus::Draining
+        self.incomplete || self.stream.error.is_some() || self.status == TerminalStatus::Draining
     }
 
-    fn model_result(&self, session_id: &str, cursor: u64, submitted_input: bool) -> Outcome {
-        let (output, omitted) = self.output(cursor, CHUNK);
-        let (code, signal) = self.exit_fields();
-        let mut reply = json!({"state":self.status, "output":output, "omitted_bytes":omitted,
-            "output_incomplete":self.incomplete()});
+    fn model_result(
+        &self,
+        session_id: &str,
+        page: TerminalOutputPage,
+        submitted_input: bool,
+    ) -> Outcome {
+        let mut reply = json!(page);
         if self.status.live() {
             reply["session_id"] = json!(session_id);
-        }
-        if let Some(code) = code {
-            reply["exit_code"] = json!(code);
-        }
-        if let Some(signal) = signal {
-            reply["signal"] = json!(signal);
-        }
-        if let Some(error) = &self.error {
-            reply["error"] = json!(error);
         }
         if let Some(input) = &self.input {
             reply["input"] = json!(input);
@@ -572,7 +740,7 @@ impl Log {
 }
 
 struct Shared {
-    log: Mutex<Log>,
+    log: Arc<Mutex<Log>>,
     stop: AtomicBool,
 }
 impl Shared {
@@ -587,6 +755,7 @@ struct Entry {
     launched_by: Request,
     workspace: PathBuf,
     shared: Arc<Shared>,
+    output_id: String,
     revoked: bool,
     model_cursor: u64,
     interaction: Weak<()>,
@@ -627,6 +796,14 @@ pub(crate) struct Wait {
 pub(crate) struct Terminal {
     handles: BTreeMap<String, Entry>,
     next: u64,
+    spool: Option<archive::Spool>,
+    archives: BTreeMap<String, Archived>,
+}
+
+struct Archived {
+    owner: Owner,
+    serial: u64,
+    log: Arc<Mutex<Log>>,
 }
 
 const DEFAULT_WAIT_MS: u64 = 1000;
@@ -662,6 +839,7 @@ impl Terminal {
             request,
             serde_json::from_value(invocation.arguments.clone())?,
             None,
+            false,
         )
     }
 
@@ -671,11 +849,13 @@ impl Terminal {
         if !log.status.finished() {
             return Ok(None);
         }
-        let (output, omitted) = log.output(0, 1024);
+        let start = log.stream.len.saturating_sub(1024);
+        let bytes = log.stream.read(start, log.stream.len)?;
+        let output = String::from_utf8_lossy(&bytes);
         let (code, signal) = log.exit_fields();
         Ok(Some(
             json!({"state":log.status,"exit_code":code,"signal":signal,
-            "output":output,"omitted_bytes":omitted,"output_incomplete":log.incomplete()}),
+            "output":output,"omitted_bytes":start,"output_incomplete":log.incomplete()}),
         ))
     }
 
@@ -708,6 +888,7 @@ impl Terminal {
                         &call.request,
                         serde_json::from_value(invocation.arguments)?,
                         Some(port),
+                        true,
                     )
                 } else {
                     self.invoke(access, owner, &call, invocation)
@@ -734,6 +915,7 @@ impl Terminal {
         request: &Request,
         args: Exec,
         port: Option<&Path>,
+        interactive: bool,
     ) -> Result<Wait> {
         let until = deadline(args.yield_time_ms);
         let tty = args.tty;
@@ -759,8 +941,25 @@ impl Terminal {
             .checked_add(1)
             .context("Terminal session IDs exhausted")?;
         let id = format!("{}:{}", owner.generation, self.next);
+        let (output_id, spool) = if interactive {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("Terminal archive randomness unavailable"))?;
+            let output_id = Builder::from_random_bytes(random).into_uuid().to_string();
+            ensure!(
+                !self.archives.contains_key(&output_id),
+                "Terminal archive ID collision"
+            );
+            if self.spool.is_none() {
+                self.spool = Some(archive::Spool::new()?);
+            }
+            (output_id, self.spool.as_ref().unwrap().clone())
+        } else {
+            (String::new(), archive::Spool::new()?)
+        };
+        let log = Arc::new(Mutex::new(Log::new(spool)));
         let shared = Arc::new(Shared {
-            log: Mutex::new(Log::new()),
+            log: log.clone(),
             stop: AtomicBool::new(false),
         });
         let (input, receiver) = if tty {
@@ -784,12 +983,23 @@ impl Terminal {
                     log.incomplete = true;
                 }
             })?;
+        if interactive {
+            self.archives.insert(
+                output_id.clone(),
+                Archived {
+                    owner,
+                    serial: self.next,
+                    log,
+                },
+            );
+        }
         let mut entry = Entry {
             owner,
             serial: self.next,
             launched_by: request.clone(),
             workspace: access.workspace.clone(),
             shared,
+            output_id,
             revoked: false,
             model_cursor: 0,
             interaction: Weak::new(),
@@ -841,11 +1051,19 @@ impl Terminal {
             || Instant::now() >= wait.until
             || (log.status == TerminalStatus::Running
                 && wait.poll
-                && log.next > entry.model_cursor
+                && log.stream.len > entry.model_cursor
                 && !matches!(log.input, Some(InputStatus::Pending)))
         {
-            let result = log.model_result(&wait.id, entry.model_cursor, wait.submitted_input);
-            entry.model_cursor = log.next;
+            let page = match log.page(&entry.output_id, entry.model_cursor) {
+                Ok(page) => page,
+                Err(err) => {
+                    let repair = json!({"output_id":entry.output_id,"output_cursor":entry.model_cursor,
+                        "output_incomplete":true,"error":err.to_string(),"state":log.status});
+                    return Ok(Some(Outcome::Failure(repair.to_string().into())));
+                }
+            };
+            entry.model_cursor = page.next_output_cursor;
+            let result = log.model_result(&wait.id, page, wait.submitted_input);
             return Ok(Some(result));
         }
         Ok(None)
@@ -903,7 +1121,7 @@ impl Terminal {
                 .filter(|entry| !entry.revoked)
                 .map(|entry| {
                     let log = entry.shared.log();
-                    (entry.serial, log.status, log.next)
+                    (entry.serial, log.status, log.stream.len)
                 })
                 .collect(),
         )
@@ -916,7 +1134,12 @@ impl Terminal {
             .filter(|e| !e.revoked && e.owner.core == core)
             .map(|e| {
                 let log = e.shared.log();
-                let (output, omitted_bytes) = log.output(0, TAIL);
+                let page = log.page("", 0);
+                let output_incomplete = log.incomplete() || page.is_err();
+                let (output, omitted_bytes) = page.map_or_else(
+                    |_| (String::new(), log.stream.len),
+                    |p| (p.output, log.stream.len - p.next_output_cursor),
+                );
                 let (exit_code, signal) = log.exit_fields();
                 TerminalOutput {
                     generation: e.owner.generation,
@@ -926,13 +1149,112 @@ impl Terminal {
                     omitted_bytes,
                     exit_code,
                     signal,
-                    output_incomplete: log.incomplete(),
-                    error: log.error.clone(),
+                    output_incomplete,
+                    error: log.error.clone().or_else(|| log.stream.error.clone()),
                 }
             })
             .collect::<Vec<_>>();
         snapshots.sort_unstable_by_key(|e| e.serial);
         snapshots
+    }
+
+    pub(crate) fn read_worker(
+        &self,
+        owner: Owner,
+        id: &str,
+        cursor: u64,
+    ) -> Result<TerminalOutputPage> {
+        let archive = self
+            .archives
+            .get(id)
+            .filter(|e| e.owner == owner)
+            .context("Unknown terminal output")?;
+        archive
+            .log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page(id, cursor)
+    }
+
+    pub(crate) fn read_owner(
+        &self,
+        core: Actor,
+        id: &str,
+        cursor: u64,
+    ) -> Result<TerminalOutputPage> {
+        let archive = self
+            .archives
+            .get(id)
+            .filter(|e| e.owner.core == core)
+            .context("Unknown terminal output")?;
+        archive
+            .log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .page(id, cursor)
+    }
+
+    pub(crate) fn export(&self, core: Actor, mut writer: impl Write) -> Result<()> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut streams: Vec<_> = self
+            .archives
+            .iter()
+            .filter(|(_, e)| e.owner.core == core)
+            .collect();
+        streams.sort_unstable_by_key(|(_, e)| e.serial);
+        writer.write_all(b"[")?;
+        for (i, (id, archive)) in streams.into_iter().enumerate() {
+            if i != 0 {
+                writer.write_all(b",")?;
+            }
+            writer.write_all(b"{\"metadata\":")?;
+            let log = archive.log.lock().unwrap_or_else(|e| e.into_inner());
+            let (code, signal) = log.exit_fields();
+            let total = log.stream.len;
+            serde_json::to_writer(
+                &mut writer,
+                &json!({"output_id":id,"serial":archive.serial,
+                "generation":archive.owner.generation,"worker":archive.owner.actor,
+                "status":log.status,"exit_code":code,"signal":signal,"output_bytes":total,
+                "output_incomplete":log.incomplete(),"missing_output_bytes":log.stream.missing,
+                "output_error":log.stream.error,"error":log.error}),
+            )?;
+            drop(log);
+            // A record has a metadata object and an ordered array of raw pages.
+            // Streaming takes a fixed-size buffer, not an entire command output.
+            writer.write_all(b",\"output_base64\":[")?;
+            let mut start = 0;
+            let mut read_error = None;
+            while start < total {
+                let end = total.min(start.saturating_add(CHUNK as u64));
+                let bytes = archive
+                    .log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .stream
+                    .read(start, end);
+                let bytes = match bytes {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        read_error = Some(error.to_string());
+                        break;
+                    }
+                };
+                if start != 0 {
+                    writer.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut writer, &STANDARD.encode(bytes))?;
+                start = end;
+            }
+            writer.write_all(b"],\"export\":")?;
+            serde_json::to_writer(
+                &mut writer,
+                &json!({"exported_bytes":start,"read_error":read_error}),
+            )?;
+            writer.write_all(b"}")?;
+        }
+        writer.write_all(b"]")?;
+        Ok(())
     }
 }
 

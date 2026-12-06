@@ -16,8 +16,8 @@ def decode (name : String) (args : AgentTool.Value) (id : String) : Option Threa
     if name == alias && 0 ≤ n && validMessageId n.toNat && validId id then some n.toNat else none
   | _ => none
 
-def admit (t : Ticket) (generation used : Nat) (owned background duplicate : Bool) : Bool :=
-  generation == t.generation && owned && !background && !duplicate && used < limit &&
+def admit (t : Ticket) (generation _used : Nat) (owned background duplicate : Bool) : Bool :=
+  generation == t.generation && owned && !background && !duplicate &&
     AgentMcp.WorkerNative.child t.request
 
 structure Row where
@@ -31,7 +31,7 @@ def scope (d : Thread.Directory) (s : Thread.State) (r : Request) (w : Actor) (m
   Thread.resolves d s r.core (.worker w) (.message m)
 
 def candidates (inputs : List Body) : List Thread.Link :=
-  (inputs.flatMap Body.threadRefs).take limit
+  inputs.flatMap Body.threadRefs
 
 def knownLinks (inputs : List Body) (eligible : Thread.Link → Bool) : List Thread.Link :=
   (candidates inputs).filter eligible
@@ -51,7 +51,7 @@ theorem knownAndEligible {inputs pred link} (found : link ∈ knownLinks inputs 
 
 theorem knownFromInput {inputs link} (h : link ∈ candidates inputs) :
     ∃ body ∈ inputs, link ∈ body.threadRefs := by
-  exact List.mem_flatMap.mp (List.mem_of_mem_take h)
+  exact List.mem_flatMap.mp h
 
 theorem offeredIsKnown {d s t inputs available link} (h : link ∈ offer d s t inputs available) :
     available = true ∧ workerLink d s t.request t.turn.actor link = true ∧
@@ -90,7 +90,7 @@ def receipt (d : Thread.Directory) (s : Thread.State) (r : Request) (w : Actor) 
 
 structure Contract : Prop where
   onlyCurrentWorker : ∀ t g n owned bg duplicate, admit t g n owned bg duplicate = true →
-    g = t.generation ∧ owned = true ∧ bg = false ∧ duplicate = false ∧ n < limit ∧
+    g = t.generation ∧ owned = true ∧ bg = false ∧ duplicate = false ∧
       AgentMcp.WorkerNative.child t.request = true
   validInput : ∀ name args id m, decode name args id = some m →
     name = alias ∧ validMessageId m = true ∧ validId id = true

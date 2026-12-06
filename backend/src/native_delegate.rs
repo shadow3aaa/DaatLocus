@@ -11,11 +11,8 @@ use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "delegate";
 const LEGACY_PARALLEL_ALIAS: &str = "delegate_parallel";
-pub(crate) const MAX_GOAL: usize = 16384;
 const MAX_TITLE: usize = 96;
 const MAX_TITLE_CHARS: usize = 32;
-pub(crate) const MAX_GOALS: usize = 8;
-pub(crate) const MAX_PER_REQUEST: usize = 8;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_worker_delegations(
  core INTEGER NOT NULL, parent TEXT NOT NULL, source_epoch INTEGER NOT NULL, worker INTEGER NOT NULL,
  child TEXT NOT NULL, goal TEXT NOT NULL, correlation TEXT NOT NULL,
@@ -40,33 +37,27 @@ fn valid_title(title: &str) -> bool {
         && !title.trim_matches(' ').is_empty()
 }
 
-pub(crate) fn schema(max: usize) -> Value {
-    let text = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL,"description":"Full task instructions."});
+pub(crate) fn schema() -> Value {
+    let text = json!({"type":"string","minLength":1,"description":"Full task instructions."});
     let title = json!({"type":"string","maxLength":MAX_TITLE_CHARS,"description":"Optional one-line display title in the user's language, at most 96 UTF-8 bytes."});
     let brief = json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{"goal":text,"title":title}});
     let item = json!({"anyOf":[text,brief]});
     json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{
-        "goal":crate::agent_tool::array_first(max, item, [brief,text]),
+        "goal":crate::agent_tool::array_first(None, item, [brief,text]),
         "title":{ "type":"string", "maxLength":MAX_TITLE_CHARS,
                    "description":"Optional display title for a single goal. For multiple goals, title each item separately if needed." }
     }})
 }
 
-pub(crate) fn valid_goals(goals: &[String], max: usize) -> bool {
-    (1..=max).contains(&goals.len())
-        && goals
-            .iter()
-            .all(|goal| (1..=MAX_GOAL).contains(&goal.len()))
+pub(crate) fn valid_goals(goals: &[String]) -> bool {
+    !goals.is_empty() && goals.iter().all(|goal| !goal.is_empty())
 }
 
-pub(crate) fn parse(args: &Value, max: usize) -> Result<(Vec<String>, Vec<Option<String>>)> {
+pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> {
     use crate::agent_tool::{goal_items, native_object};
     let fields = native_object(args, &["goal", "goals", "title"])?;
     let items = goal_items(fields)?;
-    ensure!(
-        (1..=max).contains(&items.len()),
-        "Expected one to {max} goals"
-    );
+    ensure!(!items.is_empty(), "Expected at least one goal");
     let read_title = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
@@ -91,13 +82,8 @@ pub(crate) fn parse(args: &Value, max: usize) -> Result<(Vec<String>, Vec<Option
             )
         };
         let goal = goal
-            .filter(|s| (1..=MAX_GOAL).contains(&s.len()))
-            .with_context(|| {
-                format!(
-                    "Goal {} needs nonempty text of at most {MAX_GOAL} UTF-8 bytes",
-                    index + 1
-                )
-            })?;
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("Goal {} needs nonempty text", index + 1))?;
         goals.push(goal.to_owned());
         titles.push(title.or_else(|| {
             (items.len() == 1)
@@ -187,10 +173,9 @@ pub(crate) fn available(
     let correlation = selection
         .map(|s| serde_json::to_string(&s.correlation))
         .transpose()?;
-    let (used, duplicate): (usize, bool) = db.query_row(
-        "SELECT count(*),
-        COALESCE(MAX(source_epoch=?3 OR (worker=?4 AND correlation=?5)),0)
-        FROM native_worker_delegations WHERE (core,parent)=(?1,?2)",
+    let duplicate: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_worker_delegations WHERE (core,parent)=(?1,?2)
+        AND (source_epoch=?3 OR (worker=?4 AND correlation=?5)))",
         params![
             parent.core,
             parent_key,
@@ -198,9 +183,9 @@ pub(crate) fn available(
             source.actor,
             correlation
         ],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    Ok(used < MAX_PER_REQUEST && !duplicate)
+    Ok(!duplicate)
 }
 
 pub(crate) fn bind(
@@ -264,7 +249,7 @@ pub(crate) fn receipts(
                 };
                 ensure!(
                     goals.len() == ids.len()
-                        && valid_goals(&goals, MAX_GOALS)
+                        && valid_goals(&goals)
                         && (!legacy || goals.len() >= 2),
                     "Invalid durable delegation batch"
                 );
@@ -350,7 +335,7 @@ pub(crate) fn child_binding(
             _ => continue,
         };
         ensure!(
-            valid_goals(&goals, MAX_GOALS) && children.len() == goals.len(),
+            valid_goals(&goals) && children.len() == goals.len(),
             "Invalid durable delegation"
         );
         for (id, goal) in children.iter().zip(&goals) {

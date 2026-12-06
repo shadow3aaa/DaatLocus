@@ -68,11 +68,11 @@ def beginList (s : Connection) : Option (Connection × Send) :=
 
 def ingestPage (s : Connection) (epoch rpc : Nat) (items : List ServerTool) (next : Option String) : Option Connection :=
   let all := s.staged ++ items
-  if epoch == s.epoch && s.discovery == some rpc && all.length ≤ 512 &&
+  if epoch == s.epoch && s.discovery == some rpc &&
     all.all (fun t => !t.name.isEmpty) && AgentTool.unique (all.map ServerTool.name) then
     match next with
     | some token =>
-      if token.isEmpty || s.seenCursors.contains token || s.seenCursors.length ≥ 64 then none
+      if token.isEmpty || s.seenCursors.contains token then none
       else some { s with
         discovery := none, staged := all, cursor := some token, seenCursors := token :: s.seenCursors }
     | none => some { s with
@@ -207,9 +207,10 @@ def settle (generation captured epoch replyEpoch rpc replyRpc : Nat) (row : Row)
 def maxEpoch : Nat := Thread.maxId
 def nextEpoch (durable : Nat) : Option Nat := if durable < maxEpoch then some (durable + 1) else none
 
-def rpcTimeoutMs : Nat := 30000
-def maxFrameBytes : Nat := 262144
-def maxCallBytes : Nat := 16384
+def discoveryTimeoutMs : Nat := 30000
+
+/-- Elapsed time alone never settles an issued tool call. -/
+def remainsUsable (live cancelling : Bool) : Bool := live && !cancelling
 
 /-- A deliberately closed first profile: both schemas must decode, argument
     and structured success values are checked locally. Unusable definitions
@@ -342,9 +343,6 @@ def replacement (binding : Binding) (purpose : Purpose) (status : Nat) : Option 
   let epoch ← StdioHost.nextEpoch binding.epoch
   pure ({binding with epoch, session := none}, .initialize)
 
-def maxBodyBytes : Nat := 1048576
-def maxSends : Nat := 24
-
 structure PeerPort where
   received : Binding → Purpose → Encoding → Frame → Prop
   emittedFor : Binding → Purpose → Encoding → Frame → Prop
@@ -428,9 +426,7 @@ def child : Request → Bool
   | .root .. => false
   | .child .. => true
 
-def maxPerRequest : Nat := 8
-
-/-- The command directory contains the bounded server catalog. Presentation
+/-- The command directory contains the server catalog. Presentation
     pages do not truncate the set that a Worker can discover. -/
 def offers (peer : Connection) : List ServerTool :=
   if peer.phase == .ready then peer.catalog else []
@@ -456,13 +452,12 @@ def scope (peer : Connection) (ticket : Ticket) (tool : ServerTool) (reply : Rep
     server := peer.server, epoch := peer.epoch, revision := peer.catalogRevision
     name := tool.name, arguments := reply.arguments }
 
-/-- `owned` checks the foreground live turn, lineage and Session; `count` is
-    the number of calls already bound to this request; `bytes` is the
-    encoded argument size. Only a Worker may call, never the main agent. -/
+/-- `owned` checks the foreground live turn, lineage and Session.
+    Only a Worker may call, never the main agent. -/
 def admit (peer : Connection) (ticket : Ticket) (generation : Nat) (owned : Bool)
-    (count bytes : Nat) (reply : Reply) : Option Scope :=
-  if owned && ticket.generation == generation && child ticket.request && decide (count < maxPerRequest) &&
-      decide (bytes ≤ maxCallBytes) && reply.epoch == peer.epoch && reply.revision == peer.catalogRevision then
+    (_count _bytes : Nat) (reply : Reply) : Option Scope :=
+  if owned && ticket.generation == generation && child ticket.request &&
+      reply.epoch == peer.epoch && reply.revision == peer.catalogRevision then
     match findTool (offers peer) reply.name with
     | some tool => if AgentTool.validates 32 tool.input reply.arguments then some (scope peer ticket tool reply) else none
     | none => none
@@ -481,8 +476,6 @@ def commitCall (peer : Connection) (ticket : Ticket) (generation : Nat) (owned :
     | some send => .issued ⟨id, send, .issued⟩ ticket.request send
     | none => .unchanged
   else .unchanged
-
-def maxReceiptBytes : Nat := 8192
 
 inductive Resume where | awaitReceipt | outcomeUnknown | returnReceipt | invalid
 
@@ -555,8 +548,8 @@ structure ProviderAssumptions (p : ProviderPort) : Prop where
 structure Contract : Prop where
   exact : ∀ p t g own n bytes id reply ok next request send,
     commitCall p t g own n bytes id reply ok = .issued next request send →
-    ok = true ∧ own = true ∧ t.generation = g ∧ child t.request = true ∧ n < maxPerRequest ∧
-    bytes ≤ maxCallBytes ∧ next.status = .issued ∧ next.scope = send ∧ request = t.request ∧
+    ok = true ∧ own = true ∧ t.generation = g ∧ child t.request = true ∧
+     next.status = .issued ∧ next.scope = send ∧ request = t.request ∧
     send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
     current p send = true ∧ send.arguments = reply.arguments ∧ send.name = reply.name ∧
     send.epoch = reply.epoch ∧ send.revision = reply.revision
@@ -582,8 +575,8 @@ theorem verified : Contract := by
         unfold admit at admitted
         split at admitted
         · rename_i guard
-          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at guard
-          obtain ⟨⟨⟨⟨⟨⟨own', gen⟩, isChild⟩, few⟩, small⟩, epoch⟩, revision⟩ := guard
+          simp only [Bool.and_eq_true, beq_iff_eq] at guard
+          obtain ⟨⟨⟨⟨own', gen⟩, isChild⟩, epoch⟩, revision⟩ := guard
           split at admitted
           · rename_i tool found
             split at admitted
@@ -596,7 +589,7 @@ theorem verified : Contract := by
                 · simp [offers, phase] at inOffers
               have mem : tool ∈ p.catalog := by
                 simpa [offers, ready] using inOffers
-              refine ⟨okTrue, own', gen, isChild, few, small, rfl, rfl, rfl, rfl, rfl, ?_,
+              refine ⟨okTrue, own', gen, isChild, rfl, rfl, rfl, rfl, rfl, ?_,
                 rfl, named, epoch.symm, revision.symm⟩
               simp only [current, scope, ready, Bool.and_eq_true, beq_iff_eq, and_self, true_and,
                  List.any_eq_true]

@@ -213,6 +213,8 @@ pub struct ModelDetails {
     pub name: Option<String>,
     pub capabilities: Option<Vec<ModelCapability>>,
     pub context_window: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<usize>,
     pub api: ModelApi,
     // Separate from the old `api` field: earlier versions serialized Chat
     // Completions for OpenCode without offering any choice.
@@ -514,10 +516,12 @@ impl AppConfig {
             "invalid model name"
         );
         ensure!(
-            update
-                .details
-                .context_window
-                .is_some_and(|window| window > 0)
+            (update.details.context_window.is_some() || update.details.max_input_tokens.is_some())
+                && update
+                    .details
+                    .context_window
+                    .is_none_or(|window| window > 0)
+                && update.details.max_input_tokens.is_none_or(|n| n > 0)
                 && update.max_completion_tokens.is_none_or(|n| n > 0),
             "invalid token limit"
         );

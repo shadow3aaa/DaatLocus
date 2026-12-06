@@ -26,10 +26,7 @@ structure Row where
   call : Option Call
   deriving DecidableEq
 
-def maxThinkingBytes : Nat := 262144
-def maxArgumentBytes : Nat := 65536
 def maxRejectionBytes : Nat := 1024
-def maxRows : Nat := 64
 
 /-- Stable order within one Bash launch, allocated when each stage starts.
     Settlement does not move stages or infer their order from command text. -/
@@ -75,45 +72,34 @@ def ofRequest (l : Ledger) (r : Request) : List Row := l.rows.filter (·.request
 
 namespace Diagnostic
 
-def taskLimit : Nat := 128
-def terminalLimit : Nat := 128
-def taskBytes : Nat := 24 * 1024 * 1024
-def terminalBytes : Nat := 8 * 1024 * 1024
-
 def allowed (memory foreground sessionExists : Bool) : Bool := memory && foreground && sessionExists
 
 /-- Selection is over the indexed session range, newest keys first. A
     diagnostic is a read-only projection, not a store backup. It reads no
     Provider configuration, credentials, attachment contents, or raw ledgers. -/
 def taskWindow (core : Actor) (newest : List Request) : List Request :=
-  (newest.filter (·.core = core)).take taskLimit
+  newest.filter (·.core = core)
 
 def terminalWindow (core : Actor) (newest : List (Actor × Nat)) : List (Actor × Nat) :=
-  (newest.filter (·.1 = core)).take terminalLimit
-
-def reserve (remaining encoded : Nat) : Option Nat :=
-  if encoded ≤ remaining then some (remaining - encoded) else none
+  newest.filter (·.1 = core)
 
 theorem onlyLocalMemory {memory foreground sessionExists} (h : allowed memory foreground sessionExists = true) :
     memory = true ∧ foreground = true ∧ sessionExists = true := by
   simpa [allowed, and_assoc] using h
 
-theorem boundedReservation {remaining encoded next} (h : reserve remaining encoded = some next) :
-    encoded + next = remaining := by
-  unfold reserve at h
-  split at h
-  · rename_i bound
-    cases h
-    exact Nat.add_sub_of_le bound
-  · contradiction
-
 theorem taskScoped {core newest r} (h : r ∈ taskWindow core newest) : r.core = core := by
-  have selected := (List.mem_filter.mp (List.mem_of_mem_take h)).2
+  have selected := (List.mem_filter.mp h).2
   simpa using selected
 
 theorem terminalScoped {core newest entry} (h : entry ∈ terminalWindow core newest) : entry.1 = core := by
-  have selected := (List.mem_filter.mp (List.mem_of_mem_take h)).2
+  have selected := (List.mem_filter.mp h).2
   simpa using selected
+
+theorem taskComplete {core newest r} (h : r ∈ newest) (same : r.core = core) :
+    r ∈ taskWindow core newest := List.mem_filter.mpr ⟨h, by simp [same]⟩
+
+theorem terminalComplete {core newest entry} (h : entry ∈ newest) (same : entry.1 = core) :
+    entry ∈ terminalWindow core newest := List.mem_filter.mpr ⟨h, by simp [same]⟩
 
 end Diagnostic
 
@@ -124,12 +110,9 @@ def tracesAttempt (background : Bool) : Bool := !background
 /-- `current` is the same fence as the turn that produced the reply (live
     owner, current generation); a stale reply records nothing. -/
 def admits (l : Ledger) (row : Row) (current : Bool) : Bool :=
-  current && decide (row.thinking.utf8ByteSize ≤ maxThinkingBytes) &&
-    decide (row.startedMs ≤ row.endedMs) &&
-    row.call.all (fun c => decide (c.arguments.utf8ByteSize ≤ maxArgumentBytes) &&
-      c.rejection.all (fun reason => decide (reason.utf8ByteSize ≤ maxRejectionBytes))) &&
-    decide (row.seq = (ofRequest l row.request).length) &&
-    decide ((ofRequest l row.request).length < maxRows)
+  current && decide (row.startedMs ≤ row.endedMs) &&
+    row.call.all (fun c => c.rejection.all (fun reason => decide (reason.utf8ByteSize ≤ maxRejectionBytes))) &&
+    decide (row.seq = (ofRequest l row.request).length)
 
 def record (l : Ledger) (row : Row) (current committed : Bool) : Ledger :=
   if committed && admits l row current then { rows := l.rows ++ [row] } else l
@@ -149,6 +132,12 @@ theorem rejectLatestKeepsOrder (row : Row) (r : Request) (worker : Actor) (alias
   unfold rejectLatest
   split <;> rfl
 
+/-- A batch produces several trace rows. Look up the last row for the exact
+    call, not the last row of the entire assistant reply. -/
+def latestCall (l : Ledger) (r : Request) (actor : Actor) (alias id : String) : Option Row :=
+  l.rows.reverse.find? (fun row => row.request == r && row.worker == actor &&
+    row.call.any (fun call => call.alias == alias && call.callId == id))
+
 /-- The kernel beside the trace: recording never changes it. -/
 structure Host (Kernel : Type) where
   kernel : Kernel
@@ -161,19 +150,23 @@ structure Contract : Prop where
   processStageNotError : ∀ code recordedError, stageError (some code) recordedError = false
   diagnosticScope : ∀ core newest r, r ∈ Diagnostic.taskWindow core newest → r.core = core
   diagnosticTerminalScope : ∀ core newest entry, entry ∈ Diagnostic.terminalWindow core newest → entry.1 = core
+  diagnosticComplete : ∀ core newest r, r ∈ newest → r.core = core → r ∈ Diagnostic.taskWindow core newest
+  diagnosticTerminalComplete : ∀ core newest entry, entry ∈ newest → entry.1 = core → entry ∈ Diagnostic.terminalWindow core newest
   kernelUntouched : ∀ {K} (h : Host K) row current ok, (recordIn h row current ok).kernel = h.kernel
   appendOnly : ∀ l row current ok, ∃ suffix, (record l row current ok).rows = l.rows ++ suffix
   rejectedInert : ∀ l row current ok, admits l row current = false → record l row current ok = l
   staleInert : ∀ l row ok, record l row false ok = l
-  bounded : ∀ l row current ok, (∀ x ∈ l.rows, x.thinking.utf8ByteSize ≤ maxThinkingBytes) →
-    ∀ x ∈ (record l row current ok).rows, x.thinking.utf8ByteSize ≤ maxThinkingBytes
+  rejectedTextBound : ∀ l row current ok, record l row current ok ≠ l →
+    row.call.all (fun c => c.rejection.all (fun reason => decide (reason.utf8ByteSize ≤ maxRejectionBytes))) = true
   sequential : ∀ l row current, record l row current true ≠ l →
-    row.seq = (ofRequest l row.request).length ∧ (ofRequest l row.request).length < maxRows
+    row.seq = (ofRequest l row.request).length
 
 theorem verified : Contract where
   processStageNotError := shellExitIsNotError
   diagnosticScope _ _ _ := Diagnostic.taskScoped
   diagnosticTerminalScope _ _ _ := Diagnostic.terminalScoped
+  diagnosticComplete _ _ _ := Diagnostic.taskComplete
+  diagnosticTerminalComplete _ _ _ := Diagnostic.terminalComplete
   kernelUntouched _ _ _ _ := rfl
   appendOnly l row current ok := by
     unfold record
@@ -184,22 +177,19 @@ theorem verified : Contract where
     simp [record, h]
   staleInert l row ok := by
     simp [record, admits]
-  bounded l row current ok inv x mem := by
-    unfold record at mem
-    split at mem
+  rejectedTextBound l row current ok changed := by
+    unfold record at changed
+    split at changed
     · rename_i yes
-      simp only [List.mem_append, List.mem_singleton] at mem
-      rcases mem with old | rfl
-      · exact inv x old
-      · simp only [admits, Bool.and_eq_true, decide_eq_true_eq] at yes
-        exact yes.2.1.1.1.1.2
-    · exact inv x mem
+      simp only [admits, Bool.and_eq_true] at yes
+      exact yes.2.1.2
+    · exact absurd rfl changed
   sequential l row current changed := by
     unfold record at changed
     split at changed
     · rename_i yes
       simp only [admits, Bool.and_eq_true, decide_eq_true_eq] at yes
-      exact ⟨yes.2.1.2, yes.2.2⟩
+      exact yes.2.2
     · exact absurd rfl changed
 
 end DL.AgentTrace

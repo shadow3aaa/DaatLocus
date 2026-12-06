@@ -34,11 +34,13 @@ async fn save(core: Actor, backend: Option<Weak<Mutex<Backend>>>) -> anyhow::Res
         let backend = backend
             .and_then(|b| b.upgrade())
             .context("Backend unavailable")?;
-        let data = backend
+        let file = std::fs::File::create(path)?;
+        let mut writer = std::io::BufWriter::new(file);
+        let backend = backend
             .lock()
-            .map_err(|_| anyhow::anyhow!("Backend unavailable"))?
-            .session_diagnostics(core)?;
-        std::fs::write(path, data)?;
+            .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
+        backend.write_session_diagnostics(core, &mut writer)?;
+        std::io::Write::flush(&mut writer)?;
         Ok(true)
     })
     .await

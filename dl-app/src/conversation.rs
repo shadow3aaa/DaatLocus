@@ -79,6 +79,8 @@ enum RowKey {
     Request(u64),
     Comment(u64, u32),
     GithubWrite(u64),
+    GithubWriteControls,
+    GithubWriteNavigation,
     Status(u64),
     End,
 }
@@ -280,10 +282,22 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         with_backend(|backend| Ok(crate::agent_activity::activity(backend, core)))
             .unwrap_or_default()
     });
+    let github = remember(|| {
+        let mut pager = crate::agent_activity::GithubPager::default();
+        let _ = with_backend(|backend| {
+            pager.refresh(backend, core);
+            Ok(())
+        });
+        pager
+    });
     let activity_changed = Callback::new(move || {
-        if let Ok(next) = with_backend(|backend| Ok(crate::agent_activity::activity(backend, core)))
-        {
+        let mut pager = github.get();
+        if let Ok(next) = with_backend(|backend| {
+            pager.refresh(backend, core);
+            Ok(crate::agent_activity::activity(backend, core))
+        }) {
             activity.set(next);
+            github.set(pager);
         }
     });
     let updates = remember(conversation_updates);
@@ -321,6 +335,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     }
                     history.set(next);
                     activity.set(crate::agent_activity::activity(&mut backend, core));
+                    github.with_mut(|pager| pager.refresh(&backend, core));
                 }
                 if previous.is_none_or(|old| {
                     old.preview != revision.preview || old.messages != revision.messages
@@ -565,13 +580,18 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     },
                 );
             }
-            let writes = Arc::new(current.github_writes);
+            list.item_with_key(RowKey::GithubWriteControls, move || {
+                conversation_content(move || {
+                    crate::agent_activity::github_page_controls(core, github)
+                });
+            });
+            let writes = github.with(|p| p.page.clone());
             let keys = writes.clone();
             list.items_with_key(
-                writes.len(),
-                move |i| RowKey::GithubWrite(keys[i].id),
+                writes.drafts.len(),
+                move |i| RowKey::GithubWrite(keys.drafts[i].id),
                 move |i| {
-                    let draft = writes[i].clone();
+                    let draft = writes.drafts[i].clone();
                     conversation_content(move || {
                         crate::agent_activity::github_write_row(
                             core,
@@ -581,6 +601,11 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     });
                 },
             );
+            list.item_with_key(RowKey::GithubWriteNavigation, move || {
+                conversation_content(move || {
+                    crate::agent_activity::github_page_navigation(core, github)
+                });
+            });
             list.item_with_key(RowKey::End, move || {
                 bottom_sentinel(scroll, viewport, footer_height, follow);
             });
@@ -609,7 +634,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     conversation_content(move || composer(core, accepted));
                 });
             crate::workers_panel::workers_sheet(core, workers, detail);
-            crate::timeline::tool_sheet(detail);
+            crate::timeline::tool_sheet(core, detail);
         });
 }
 

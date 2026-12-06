@@ -15,8 +15,7 @@ use url::Url;
 mod checkout;
 
 pub(crate) const ALIAS: &str = "github_write_draft";
-const MAX_CALLS: u64 = 4;
-const MAX_PENDING: u64 = 16;
+const PAGE_SIZE: usize = 32;
 const MAX_TEXT: usize = 4096;
 const MAX_TITLE: usize = 256;
 const MAX_BRANCH: usize = 240;
@@ -30,6 +29,7 @@ CREATE TABLE IF NOT EXISTS github_write_drafts(
  UNIQUE(core,request,worker,correlation));
 CREATE INDEX IF NOT EXISTS github_write_recent ON github_write_drafts(core,id);
 CREATE INDEX IF NOT EXISTS github_write_pending ON github_write_drafts(core,status,route_epoch);
+CREATE INDEX IF NOT EXISTS github_write_review_page ON github_write_drafts(core,(status='pending'),id);
 UPDATE github_write_drafts SET status='unknown' WHERE status='issued';
 UPDATE github_write_drafts SET status='not_sent' WHERE status='pending'
  AND json_extract(scope,'$.operation.operation') IN ('push_branch','clone_gist','upload_asset','download');";
@@ -283,6 +283,19 @@ pub struct GithubWriteDraft {
     pub result: Option<GithubWriteReceipt>,
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum GithubWriteView {
+    #[default]
+    Pending,
+    History,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct GithubWritePage {
+    pub drafts: Vec<GithubWriteDraft>,
+    pub next_before: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubWriteReceipt {
     pub number: Option<u64>,
@@ -373,23 +386,6 @@ fn on_device(s: &Store, core: Actor) -> bool {
     live(s, core) && matches!(s.execution_controller(), ExecutionController::Local(_))
 }
 
-fn used(db: &Connection, r: &Request, actor: Actor) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT count(*) FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3",
-        params![r.core, serde_json::to_string(r)?, actor],
-        |row| row.get(0),
-    )?)
-}
-
-fn pending(db: &Connection, core: Actor, route: &Route) -> Result<u64> {
-    pending_epoch(db, core, &route.write_epoch)
-}
-
-fn pending_epoch(db: &Connection, core: Actor, epoch: &str) -> Result<u64> {
-    Ok(db.query_row("SELECT count(*) FROM github_write_drafts WHERE core=?1 AND status='pending' AND route_epoch=?2",
-        params![core, epoch], |row| row.get(0))?)
-}
-
 impl Github {
     // The desktop has one target. No implicit target selection with several bindings.
     fn write_route(&self, core: Actor) -> Option<&Route> {
@@ -407,24 +403,20 @@ impl Github {
             return Ok(None);
         }
         if let Some(account) = &self.account {
-            return Ok((used(s.mcp_db(), r, t.actor)? < MAX_CALLS
-                && pending_epoch(s.mcp_db(), r.core, &account.epoch)? < MAX_PENDING)
-                .then(|| Offer {
-                    repository: 0,
-                    epoch: account.epoch.clone(),
-                    clone_root: s.github_workspace(r.core),
-                }));
+            return Ok(Some(Offer {
+                repository: 0,
+                epoch: account.epoch.clone(),
+                clone_root: s.github_workspace(r.core),
+            }));
         }
         let Some(route) = self.write_route(r.core) else {
             return Ok(None);
         };
-        Ok((used(s.mcp_db(), r, t.actor)? < MAX_CALLS
-            && pending(s.mcp_db(), r.core, route)? < MAX_PENDING)
-            .then(|| Offer {
-                repository: route.binding.repository,
-                epoch: route.write_epoch.clone(),
-                clone_root: None,
-            }))
+        Ok(Some(Offer {
+            repository: route.binding.repository,
+            epoch: route.write_epoch.clone(),
+            clone_root: None,
+        }))
     }
 
     pub(crate) fn stage_write(
@@ -504,28 +496,40 @@ impl Github {
             .optional()?)
     }
 
-    pub(crate) fn write_drafts(&self, s: &Store, core: Actor) -> Result<Vec<GithubWriteDraft>> {
+    pub(crate) fn write_drafts(
+        &self,
+        s: &Store,
+        core: Actor,
+        view: GithubWriteView,
+        before: Option<u64>,
+    ) -> Result<GithubWritePage> {
         if !s.foreground || !s.active_session(core) {
-            return Ok(Vec::new());
+            return Ok(GithubWritePage::default());
         }
         let db = s.mcp_db();
-        let mut q = db.prepare_cached(
-            "SELECT id,request,scope,route_epoch,status,result FROM github_write_drafts
-            WHERE core=?1 AND json_extract(scope,'$.operation.operation') NOT IN ('push_branch','clone_gist','upload_asset','download')
-            ORDER BY (status='pending' AND route_epoch=?2) DESC, id DESC LIMIT 32",
-        )?;
-        let mut out = Vec::new();
-        let epoch = self
-            .account
-            .as_ref()
-            .map(|account| account.epoch.as_str())
-            .or_else(|| {
-                self.write_route(core)
-                    .map(|route| route.write_epoch.as_str())
-            })
-            .unwrap_or_default();
-        for row in q.query_map(params![core, epoch], Row::read)? {
-            let row = row?;
+        let sql = "SELECT id,request,scope,route_epoch,status,result FROM github_write_drafts
+            WHERE core=?1 AND (status='pending')=?2 AND id <= ?3
+            AND json_extract(scope,'$.operation.operation') NOT IN ('push_branch','clone_gist','upload_asset','download')
+            ORDER BY id DESC LIMIT ?4";
+        let before = match before {
+            Some(0) => return Ok(GithubWritePage::default()),
+            Some(id) => i64::try_from(id - 1)?,
+            None => i64::MAX,
+        };
+        let mut q = db.prepare_cached(sql)?;
+        let mut out = GithubWritePage::default();
+        let mut rows = q.query(params![
+            core,
+            view == GithubWriteView::Pending,
+            before,
+            PAGE_SIZE + 1
+        ])?;
+        while let Some(row) = rows.next()? {
+            if out.drafts.len() == PAGE_SIZE {
+                out.next_before = out.drafts.last().map(|d| d.id);
+                break;
+            }
+            let row = Row::read(row)?;
             let scope: Scope = serde_json::from_str(&row.encoded)?;
             let status = match row.status.as_str() {
                 "pending" if row.route(self, s, core, &scope)?.is_some() => {
@@ -538,7 +542,7 @@ impl Github {
                 "not_sent" => GithubWriteStatus::NotSent,
                 _ => GithubWriteStatus::Unknown,
             };
-            out.push(GithubWriteDraft {
+            out.drafts.push(GithubWriteDraft {
                 id: row.id,
                 repository: scope.repository,
                 slug: scope.slug,
@@ -552,7 +556,6 @@ impl Github {
                     .transpose()?,
             });
         }
-        out.sort_by_key(|draft| draft.id);
         Ok(out)
     }
 
@@ -664,8 +667,8 @@ fn settle(db: &Connection, id: u64, result: Completion) -> Result<()> {
 }
 
 pub(crate) fn receipts(db: &Connection, r: &Request, actor: Actor) -> Result<Vec<WorkerReceipt>> {
-    let mut q = db.prepare_cached("SELECT id,scope,correlation,status,result FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY id LIMIT ?4")?;
-    let mut rows = q.query(params![r.core, serde_json::to_string(r)?, actor, MAX_CALLS])?;
+    let mut q = db.prepare_cached("SELECT id,scope,correlation,status,result FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY id")?;
+    let mut rows = q.query(params![r.core, serde_json::to_string(r)?, actor])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         // Replay retired tools without decoding their old operation into an executable draft.

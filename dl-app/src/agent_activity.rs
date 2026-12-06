@@ -3,7 +3,7 @@
 use crate::{host::with_backend, res::I18N};
 use dl_backend::{
     Actor, Backend, GithubIssueState, GithubMergeMethod, GithubWriteDraft, GithubWriteOperation,
-    GithubWriteStatus, PermissionApplication, PermissionResource,
+    GithubWritePage, GithubWriteStatus, GithubWriteView, PermissionApplication, PermissionResource,
     agent_routing::{ActionKey, ActionStage, Channel, ConversationNotice, Decision, Notice},
 };
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
-use tessera_ui::{Callback, Dp, Modifier, accesskit::Role, remember, tessera, use_context};
+use tessera_ui::{Callback, Dp, Modifier, State, accesskit::Role, remember, tessera, use_context};
 
 const NOTICE_LIMIT: u32 = 32;
 
@@ -38,7 +38,6 @@ pub(crate) struct Activity {
     pub notices: Vec<Arc<ConversationNotice>>,
     pub requests: Vec<PermissionApplication>,
     pub comment: Option<CommentDraft>,
-    pub github_writes: Vec<GithubWriteDraft>,
 }
 
 /// One bounded read of everything the conversation shows besides messages.
@@ -94,8 +93,131 @@ pub(crate) fn activity(backend: &mut Backend, core: Actor) -> Activity {
         notices,
         requests,
         comment,
-        github_writes: backend.github_write_drafts(core).unwrap_or_default(),
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct GithubPager {
+    view: GithubWriteView,
+    cursors: Vec<u64>,
+    pub page: Arc<GithubWritePage>,
+    error: bool,
+}
+
+impl GithubPager {
+    pub fn refresh(&mut self, backend: &Backend, core: Actor) {
+        match backend.github_write_draft_page(core, self.view, self.cursors.last().copied()) {
+            Ok(page) => {
+                self.page = Arc::new(page);
+                self.error = false;
+            }
+            Err(_) => {
+                self.page = Arc::default();
+                self.error = true;
+            }
+        }
+    }
+}
+
+#[tessera]
+pub(crate) fn github_page_controls(core: Actor, pager: State<GithubPager>) {
+    let current = pager.get();
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let change = move |update: fn(&mut GithubPager)| {
+        let mut next = pager.get();
+        update(&mut next);
+        if with_backend(|b| {
+            next.refresh(b, core);
+            Ok(())
+        })
+        .is_err()
+        {
+            next.page = Arc::default();
+            next.error = true;
+        }
+        pager.set(next);
+    };
+    column().children(move || {
+        row()
+            .cross_axis_alignment(CrossAxisAlignment::Center)
+            .children(move || {
+                for (view, key) in [
+                    (GithubWriteView::Pending, "github-writes-pending"),
+                    (GithubWriteView::History, "github-writes-history"),
+                ] {
+                    button()
+                        .variant(if view == current.view {
+                            ButtonVariant::Tonal
+                        } else {
+                            ButtonVariant::Text
+                        })
+                        .on_click(move || {
+                            change(match view {
+                                GithubWriteView::Pending => |p| {
+                                    p.view = GithubWriteView::Pending;
+                                    p.cursors.clear();
+                                },
+                                GithubWriteView::History => |p| {
+                                    p.view = GithubWriteView::History;
+                                    p.cursors.clear();
+                                },
+                            })
+                        })
+                        .child(move || text(I18N.text(key)));
+                }
+            });
+        if current.error
+            || (current.page.drafts.is_empty() && current.view == GithubWriteView::History)
+        {
+            text(I18N.text(if current.error {
+                "github-writes-unavailable"
+            } else {
+                "github-writes-empty"
+            }))
+            .style(theme.typography.body_medium)
+            .color(theme.color_scheme.on_surface_variant);
+        }
+    });
+}
+
+#[tessera]
+pub(crate) fn github_page_navigation(core: Actor, pager: State<GithubPager>) {
+    let (has_prev, next_before) = pager.with(|p| (!p.cursors.is_empty(), p.page.next_before));
+    if !has_prev && next_before.is_none() {
+        return;
+    }
+    let change = move |forward: bool| {
+        let mut next = pager.get();
+        if forward {
+            let Some(before) = next.page.next_before else {
+                return;
+            };
+            next.cursors.push(before);
+        } else {
+            next.cursors.pop();
+        }
+        if with_backend(|b| {
+            next.refresh(b, core);
+            Ok(())
+        })
+        .is_err()
+        {
+            return;
+        }
+        pager.set(next);
+    };
+    row().children(move || {
+        button()
+            .variant(ButtonVariant::Text)
+            .enabled(has_prev)
+            .on_click(move || change(false))
+            .child(|| text(I18N.text("page-previous")));
+        button()
+            .variant(ButtonVariant::Text)
+            .enabled(next_before.is_some())
+            .on_click(move || change(true))
+            .child(|| text(I18N.text("page-next")));
+    });
 }
 
 fn github_write_label(op: &GithubWriteOperation) -> String {

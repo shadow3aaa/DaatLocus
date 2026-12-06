@@ -2,7 +2,7 @@
 //! with its own summary, MCP tools rendered generically, and the raw JSON of
 //! any call in a bottom sheet.
 use crate::res::I18N;
-use dl_backend::{TraceCall, TraceStep};
+use dl_backend::{Actor, TerminalOutputPage, TerminalStatus, TraceCall, TraceStep};
 use serde_json::Value;
 use std::sync::Arc;
 use tessera_components::modifier::ModifierExt as _;
@@ -12,6 +12,7 @@ use tessera_components::{
     column::column,
     md3::{
         bottom_sheet::{BottomSheetController, bottom_sheet},
+        button::{ButtonVariant, button},
         icon::icon,
         material_icons::{filled, outlined},
         modifier::ModifierExt as _,
@@ -24,7 +25,10 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
-use tessera_ui::{Callback, Dp, Modifier, State, accesskit::Role, remember, tessera, use_context};
+use tessera_ui::{
+    Callback, Dp, Modifier, State, accesskit::Role, remember, remember_with_key, tessera,
+    use_context,
+};
 
 /// The call shown in the detail sheet.
 #[derive(Clone, PartialEq)]
@@ -32,6 +36,7 @@ pub(crate) struct ToolDetail {
     title: String,
     arguments: String,
     result: Option<String>,
+    output_id: Option<String>,
 }
 
 /// Steps worth showing: reasoning, or a call.
@@ -91,9 +96,10 @@ fn pipeline_rows(mut parent: TraceCall) -> Vec<TraceCall> {
     // The shell's aggregate stdout/stderr belongs in details, not in a second
     // wrapping row, and must not change the last stage's own status.
     if let Some(last) = rows.last_mut()
-        && let (Some(stage), Some(shell)) = (last.result.as_mut(), parent.result)
+        && let Some(shell) = parent.result
     {
-        *stage = serde_json::json!({"stage": stage, "bash": shell});
+        let stage = last.result.take();
+        last.result = Some(serde_json::json!({"stage": stage, "bash": shell}));
     }
     rows
 }
@@ -632,6 +638,16 @@ fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Optio
         title: title.clone(),
         arguments: pretty(&call.arguments),
         result: call.result.as_ref().map(pretty),
+        output_id: call.result.as_ref().and_then(|value| {
+            let observation = if let Some(bash) = value.get("bash") {
+                bash
+            } else if matches!(call.alias.as_str(), "bash" | "write_stdin") {
+                value
+            } else {
+                return None;
+            };
+            observation["output_id"].as_str().map(str::to_owned)
+        }),
     };
     let show = Callback::new(move || detail.set(Some(sheet.clone())));
     row()
@@ -732,7 +748,7 @@ pub(crate) fn live_thinking(thinking: String) {
 
 /// Raw JSON of a call, opened from a tool row.
 #[tessera]
-pub(crate) fn tool_sheet(detail: State<Option<ToolDetail>>) {
+pub(crate) fn tool_sheet(core: Actor, detail: State<Option<ToolDetail>>) {
     let controller = remember(|| BottomSheetController::new(false));
     let current = detail.get();
     let open = controller.with(BottomSheetController::is_open);
@@ -788,9 +804,96 @@ pub(crate) fn tool_sheet(detail: State<Option<ToolDetail>>) {
                             });
                         }
                     }
+                    if let Some(id) = &detail.output_id {
+                        terminal_pages(core, id.clone());
+                    }
                     spacer().modifier(Modifier::new().height(Dp(24.0)));
                 });
         });
+}
+
+#[derive(Clone, Default)]
+struct OutputViewer {
+    page: Option<Arc<TerminalOutputPage>>,
+    previous: Vec<u64>,
+    failed: bool,
+}
+
+#[tessera]
+fn terminal_pages(core: Actor, id: String) {
+    let state = remember_with_key((core, id.clone()), OutputViewer::default);
+    let current = state.get();
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let read = move |cursor, previous| match crate::host::with_backend(|backend| {
+        backend.read_terminal_output(core, &id, cursor)
+    }) {
+        Ok(page) => state.set(OutputViewer {
+            page: Some(Arc::new(page)),
+            previous,
+            failed: false,
+        }),
+        Err(_) => state.with_mut(|s| s.failed = true),
+    };
+    if let Some(page) = current.page {
+        spacer().modifier(Modifier::new().height(Dp(12.0)));
+        text(I18N.text("terminal-output"))
+            .style(theme.typography.title_medium)
+            .color(theme.color_scheme.on_surface);
+        if page.output_incomplete {
+            text(I18N.text("terminal-output-incomplete"))
+                .style(theme.typography.body_medium)
+                .color(theme.color_scheme.on_surface_variant);
+        }
+        let style = theme.typography.body_medium;
+        text(page.output.clone())
+            .style(style)
+            .color(theme.color_scheme.on_surface);
+        let previous = current.previous;
+        row().children(move || {
+            let prev_read = read.clone();
+            let mut earlier = previous.clone();
+            let back = earlier.pop();
+            button()
+                .variant(ButtonVariant::Text)
+                .enabled(back.is_some())
+                .on_click(move || {
+                    if let Some(cursor) = back {
+                        prev_read(cursor, earlier.clone());
+                    }
+                })
+                .child(|| text(I18N.text("page-previous")));
+            let mut later = previous.clone();
+            let start = page.output_cursor;
+            let next = page.next_output_cursor;
+            later.push(start);
+            let forward = read.clone();
+            button()
+                .variant(ButtonVariant::Text)
+                .enabled(page.has_more_output)
+                .on_click(move || forward(next, later.clone()))
+                .child(|| text(I18N.text("page-next")));
+            if !matches!(page.state, TerminalStatus::Exited | TerminalStatus::Failed)
+                || current.failed
+            {
+                let refresh = read.clone();
+                let cursors = previous.clone();
+                button()
+                    .variant(ButtonVariant::Text)
+                    .on_click(move || refresh(start, cursors.clone()))
+                    .child(|| text(I18N.text("terminal-output-refresh")));
+            }
+        });
+    } else {
+        button()
+            .variant(ButtonVariant::Tonal)
+            .on_click(move || read(0, Vec::new()))
+            .child(|| text(I18N.text("terminal-output-open")));
+    }
+    if current.failed {
+        text(I18N.text("terminal-output-unavailable"))
+            .style(theme.typography.body_medium)
+            .color(theme.color_scheme.on_surface_variant);
+    }
 }
 
 /// Pretty JSON as a highlighted code block with a copy button.

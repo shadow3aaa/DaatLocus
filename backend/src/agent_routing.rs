@@ -339,6 +339,7 @@ impl IdleAnswer {
 enum Capture {
     Manual,
     Conversation,
+    Continuation,
     Idle,
 }
 
@@ -943,6 +944,10 @@ impl Router<'_> {
         self.capture(Capture::Conversation)
     }
 
+    pub(crate) fn continue_core(&mut self) -> Result<Option<Batch>> {
+        self.capture(Capture::Continuation)
+    }
+
     pub(crate) fn begin_idle(&mut self) -> Result<Option<(IdleTicket, Batch)>> {
         Ok(self.capture(Capture::Idle)?.map(|batch| {
             (
@@ -964,8 +969,12 @@ impl Router<'_> {
         if active.is_some() || epoch == i64::MAX as u64 {
             return Ok(None);
         }
-        let events = batch_events(&tx, core, None)?;
-        if events.is_empty() && mode != Capture::Conversation {
+        let events = if mode == Capture::Continuation {
+            Vec::new()
+        } else {
+            batch_events(&tx, core, None)?
+        };
+        if events.is_empty() && !matches!(mode, Capture::Conversation | Capture::Continuation) {
             return Ok(None);
         }
         let epoch = next_epoch(epoch)?;
@@ -981,7 +990,7 @@ impl Router<'_> {
         }
         match mode {
             Capture::Manual => {}
-            Capture::Conversation => {
+            Capture::Conversation | Capture::Continuation => {
                 tx.execute(
                     "INSERT INTO agent_core_captures(core,epoch) VALUES (?1,?2)",
                     params![core, epoch],

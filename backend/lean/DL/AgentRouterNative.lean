@@ -3,7 +3,7 @@ import DL.AgentNativeParallel
 
 namespace DL.AgentRouterNative
 
-open AgentRouting (Router Batch interrupt batchLimit)
+open AgentRouting (Router Batch interrupt)
 open AgentPump (Ticket Plan Pending CommitPlan ApplyPlan ownsCore current stage)
 open AgentNativeNote (Correlation validId)
 open AgentNativeDelegate (Brief)
@@ -33,8 +33,8 @@ inductive Commit (dir : Thread.Directory) (h : Runtime.State) (s : Router) (queu
     Commit dir h s queue generation t decision true out pending
       (some ⟨⟨t.request,t.epoch,.fanOut decision.goals⟩,decision.correlation⟩)
 
-/-- Linked children are read from the committed dispatch in goal order; only
-    the newest native dispatch for the request is presented as a native pair.
+/-- Each settled native dispatch is presented as a native pair, with linked
+    children read from the committed dispatch in goal order.
     No native-linked outcome is also included as ordinary child context. -/
 def ordinaryChildren (native children : List Request) : List Request :=
   children.filter (!native.contains ·)
@@ -51,6 +51,13 @@ structure Report where
 def receipt (row : Report) (request : Request) (phase : Request → Option Phase) :=
   if row.request == request then (AgentNativeParallel.join phase row.children).map (row.correlation, ·)
   else none
+
+def receipts (rows : List Report) (request : Request) (phase : Request → Option Phase) :=
+  rows.filterMap fun row => receipt row request phase
+
+theorem includesSettled {rows r phase row result} (known : row ∈ rows)
+    (settled : receipt row r phase = some result) : result ∈ receipts rows r phase := by
+  exact List.mem_filterMap.mpr ⟨row, known, settled⟩
 
 structure Contract : Prop where
   closedPlan : ∀ name args id tasks, decode name args id = some tasks →
@@ -72,6 +79,8 @@ structure Contract : Prop where
     ApplyPlan dev dir g c h queue true out pending → ∀ e ∈ out, e ∉ h → ∀ call, e ≠ .issue call
   scopedReceipt : ∀ row r phase correlation results, receipt row r phase = some (correlation,results) →
     r = row.request ∧ correlation = row.correlation ∧ AgentNativeParallel.join phase row.children = some results
+  allSettled : ∀ rows r phase row result, row ∈ rows → receipt row r phase = some result →
+    result ∈ receipts rows r phase
 
 theorem verified : Contract := by
   constructor
@@ -111,5 +120,6 @@ theorem verified : Contract := by
       simp [joined] at h
       obtain ⟨rfl,rfl⟩ := h
       exact ⟨(beq_iff_eq.mp same).symm,rfl,rfl⟩
+  · intros; apply includesSettled <;> assumption
 
 end DL.AgentRouterNative

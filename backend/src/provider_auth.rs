@@ -448,6 +448,14 @@ pub struct ResolvedAuth {
     pub token: Option<String>,
     pub base_url: Option<String>,
     pub headers: Vec<(String, String)>,
+    pub(crate) continuation_identity: Option<[u8; 32]>,
+}
+
+fn continuation_identity(bytes: &[u8]) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let mut identity = [0; 32];
+    identity.copy_from_slice(digest.as_ref());
+    identity
 }
 
 fn json_agent() -> Result<Agent> {
@@ -859,6 +867,7 @@ fn exchange_copilot_session(github_token: &str) -> Result<ResolvedAuth> {
     Ok(ResolvedAuth {
         token: Some(token),
         base_url: Some(base_url),
+        continuation_identity: Some(continuation_identity(github_token.as_bytes())),
         headers: vec![
             ("User-Agent".into(), COPILOT_USER_AGENT.into()),
             ("Editor-Version".into(), COPILOT_EDITOR_VERSION.into()),
@@ -893,6 +902,7 @@ fn resolve_auth(
             token: (!api_key.trim().is_empty()).then(|| api_key.clone()),
             base_url: None,
             headers: vec![],
+            continuation_identity: None,
         }),
         Provider::GithubCopilot {
             github_token,
@@ -906,6 +916,7 @@ fn resolve_auth(
             ..
         } => Ok(ResolvedAuth {
             token: Some(api_key.clone()),
+            continuation_identity: None,
             base_url: Some(
                 base_url
                     .clone()
@@ -920,6 +931,7 @@ fn resolve_auth(
             token: None,
             base_url: Some(provider.base_url()),
             headers: vec![],
+            continuation_identity: None,
         }),
         Provider::GithubCopilot { .. } | Provider::Codex { .. } | Provider::OpenCodeGo { .. } => {
             oauth
@@ -988,10 +1000,25 @@ fn resolve_oauth(
                 .unwrap_or_default(),
         )
     };
+    let identity = stored
+        .credential
+        .subject
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|subject| {
+            serde_json::to_vec(&(
+                subject,
+                &stored.credential.account_id,
+                &stored.credential.server,
+            ))
+            .map(|bytes| continuation_identity(&bytes))
+        })
+        .transpose()?;
     Ok(ResolvedAuth {
         token: Some(stored.credential.access_token),
         base_url: Some(base_url),
         headers,
+        continuation_identity: identity,
     })
 }
 

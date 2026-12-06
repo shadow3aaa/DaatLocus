@@ -6,8 +6,7 @@ open AgentNativeNote (Ticket Correlation validId)
 open AgentTool.NativeInput (object items target)
 
 def alias : String := "delegate"
-def maxGoalBytes : Nat := 16384
-def maxPerRequest : Nat := 8
+def validGoal (goal : String) : Bool := !goal.isEmpty
 
 structure Brief where
   title : Option String
@@ -94,8 +93,8 @@ def titlePairs (children : List Request) (titles : List (Option String)) : List 
 def titleRows (children : List Request) (titles : List (Option String)) (committed : Bool) : List (Request × String) :=
   if committed && children.length == titles.length then titlePairs children titles else []
 
-def eligible (t : Ticket) (generation used : Nat) (owned background duplicate : Bool) : Bool :=
-  generation == t.generation && owned && !background && !duplicate && used < maxPerRequest &&
+def eligible (t : Ticket) (generation : Nat) (owned background duplicate : Bool) : Bool :=
+  generation == t.generation && owned && !background && !duplicate &&
     AgentMcp.WorkerNative.child t.request
 
 def facts (t : Ticket) (worker : Actor) (key : Nat) (body : Body) (goal : String) : List DL.Event :=
@@ -139,18 +138,18 @@ structure Contract : Prop where
   exactTitles : ∀ children titles, children.length = titles.length →
     titleRows children titles true = titlePairs children titles
   noPartialTitles : ∀ children titles, children.length ≠ titles.length → titleRows children titles true = []
-  currentOnly : ∀ t generation used owned bg dup, eligible t generation used owned bg dup = true →
-    generation = t.generation ∧ owned = true ∧ bg = false ∧ dup = false ∧ used < maxPerRequest ∧
+  currentOnly : ∀ t generation owned bg dup, eligible t generation owned bg dup = true →
+    generation = t.generation ∧ owned = true ∧ bg = false ∧ dup = false ∧
     AgentMcp.WorkerNative.child t.request = true
   atomic : ∀ dev h t goal correlation allowed ok after row,
     Commit dev h t goal correlation allowed ok after (some row) → allowed = true ∧ ok = true ∧
       ∃ worker key job, row = ⟨t.request,t.turn,.child t.request key,goal,correlation⟩ ∧
         Runtime.job h t.request = some job ∧ AgentIdleDispatch.Guarded dev h (facts t worker key job.input goal) after
   onlyCoordination : ∀ t worker key body goal call, .issue call ∉ facts t worker key body goal
-  persistedPreventsReplay : ∀ t r correlation g n owns bg,
+  persistedPreventsReplay : ∀ t r correlation g owns bg,
     r.parent = t.request → r.source.epoch = t.turn.epoch ∨
       (r.source.actor = t.turn.actor ∧ r.correlation = correlation) →
-      eligible t g n owns bg (duplicate r t correlation) = false
+      eligible t g owns bg (duplicate r t correlation) = false
   sameSession : ∀ dev h t goal correlation allowed ok after row,
     Commit dev h t goal correlation allowed ok after (some row) → row.child.core = t.request.core
   ownResult : ∀ row r w child phase correlation result, receipt row r w child phase = some (correlation,result) →
@@ -166,13 +165,13 @@ theorem verified : Contract := by
     simp [titleRows, count]
   · intro children titles count
     simp [titleRows, count]
-  · intro t generation used owned bg dup h
+  · intro t generation owned bg dup h
     simpa [eligible, Bool.and_eq_true, beq_iff_eq, and_assoc] using h
   · intro dev h t goal correlation allowed ok after row step
     cases step with
     | dispatched a b job guarded => exact ⟨a,b,_,_,_,rfl,job,guarded⟩
   · intros; simp [facts]
-  · intro t r correlation g n owns bg parent seen
+  · intro t r correlation g owns bg parent seen
     rcases seen with epoch | ⟨worker, id⟩ <;> simp [eligible, duplicate, *]
   · intro dev h t goal correlation allowed ok after row step
     cases step

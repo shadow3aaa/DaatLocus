@@ -92,14 +92,13 @@ def commit (s : State) (histories : Histories) (source fresh : Actor)
   if ok then (.newSession fresh (sessionBinding s source) :: s, install histories fresh copied)
   else (s, histories)
 
-/-- Only fill unused prior-turn slots with inherited data, newest first. The
-    adapter can read that suffix by indexed descending key with a limit. -/
-def inheritedContext (history : List TurnCopy) (localCount : Nat) :=
-  history.reverse.take (12 - localCount)
+/-- Include all inherited context, newest first. Compression is a Provider
+    projection and does not edit the inherited history. -/
+def inheritedContext (history : List TurnCopy) := history.reverse
 
 def priorContext (s : State) (histories : Histories) (r : Request) (descending : List Request) :=
   let roots := Editing.priorRoots s r descending
-  (roots, inheritedContext (histories r.core) roots.length)
+  (roots, inheritedContext (histories r.core))
 
 theorem throughAppend {before after : List TurnCopy} {t last : TurnCopy} {p : Point}
     (earlier : ∀ x ∈ before, x.key < p.key) (atPoint : t.key = p.key)
@@ -133,8 +132,8 @@ structure Contract (d : Device) : Prop where
       (∀ core, core ≠ f → histories core = h core) ∧
       (∀ r, job next r = job s r ∧ phase next r = phase s r) ∧
       (∀ w, active next w = active s w ∧ served next w = served s w)
-  contextBound : ∀ s h r descending, let context := priorContext s h r descending
-    context.1.length + context.2.length ≤ 12
+  contextIncludesInherited : ∀ s h r descending,
+    (priorContext s h r descending).2 = (h r.core).reverse
 
 theorem verified (d : Device) : Contract d := by
   constructor
@@ -159,10 +158,7 @@ theorem verified (d : Device) : Contract d := by
       by simp [session,sessionExists,createdCore,sessionTitle,sessionBinding,sessionStatus,ne],
       fun core ne => by simp [install,ne],
       fun r => ⟨rfl,by rfl⟩,fun w => ⟨rfl,by simp [served]⟩⟩
-  · intro s h r descending
-    have le := Editing.priorRootsBound s r descending
-    simp only [priorContext,inheritedContext,List.length_take,List.length_reverse]
-    omega
+  · intros; rfl
 
 -- The seed conversation has the same two selectable messages in the native app.
 example (text : Welcome.Text) : through (localTurns (Welcome.history text) Welcome.core [0]) (.owner 0 0) =

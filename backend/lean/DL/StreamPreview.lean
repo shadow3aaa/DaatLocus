@@ -26,8 +26,6 @@ structure Preview where
   /-- Reasoning received so far, shown apart from the answer. -/
   thinking : String := ""
 
-def maxBytes : Nat := 65536
-
 /-- Host memory beside the durable log; requests run concurrently, each with
     at most its latest attempt's preview. -/
 structure Host (Log : Type) where
@@ -41,11 +39,11 @@ def begin (h : Host Log) (k : Key) : Host Log :=
   { h with previews := h.previews.filter (fun p => p.key.request ≠ k.request) ++ [⟨k, "", ""⟩] }
 
 def grow (k : Key) (chunk : String) (p : Preview) : Preview :=
-  if p.key = k ∧ (p.text ++ chunk).utf8ByteSize ≤ maxBytes then { p with text := p.text ++ chunk }
+  if p.key = k then { p with text := p.text ++ chunk }
   else p
 
 def growThinking (k : Key) (chunk : String) (p : Preview) : Preview :=
-  if p.key = k ∧ (p.thinking ++ chunk).utf8ByteSize ≤ maxBytes then
+  if p.key = k then
     { p with thinking := p.thinking ++ chunk }
   else p
 
@@ -53,9 +51,7 @@ def growThinking (k : Key) (chunk : String) (p : Preview) : Preview :=
 def appendThinking (h : Host Log) (k : Key) (chunk : String) : Host Log :=
   { h with previews := h.previews.map (growThinking k chunk) }
 
-/-- Append the assistant text delta unchanged. A chunk for another attempt
-    changes nothing. A chunk above the bound stops the host preview; the final
-    answer is unaffected. -/
+/-- Append every delta for the exact current attempt unchanged. -/
 def append (h : Host Log) (k : Key) (chunk : String) : Host Log :=
   { h with previews := h.previews.map (grow k chunk) }
 
@@ -73,13 +69,10 @@ structure Contract : Prop where
   beginKeepsLog : ∀ {Log} (h : Host Log) k, (begin h k).log = h.log
   appendKeepsLog : ∀ {Log} (h : Host Log) k c, (append h k c).log = h.log
   thinkingKeepsLog : ∀ {Log} (h : Host Log) k c, (appendThinking h k c).log = h.log
-  thinkingBounded : ∀ {Log} (h : Host Log) k c,
-    (∀ p ∈ h.previews, p.thinking.utf8ByteSize ≤ maxBytes) →
-    ∀ q ∈ (appendThinking h k c).previews, q.thinking.utf8ByteSize ≤ maxBytes
+  thinkingComplete : ∀ k c p, p.key = k → (growThinking k c p).thinking = p.thinking ++ c
   finishKeepsLog : ∀ {Log} (h : Host Log) k, (finish h k).log = h.log
   staleIgnored : ∀ {Log} (h : Host Log) k c, (∀ p ∈ h.previews, p.key ≠ k) → append h k c = h
-  bounded : ∀ {Log} (h : Host Log) k c, (∀ p ∈ h.previews, p.text.utf8ByteSize ≤ maxBytes) →
-    ∀ q ∈ (append h k c).previews, q.text.utf8ByteSize ≤ maxBytes
+  textComplete : ∀ k c p, p.key = k → (grow k c p).text = p.text ++ c
   cleared : ∀ {Log} (h : Host Log) k, ∀ p ∈ (finish h k).previews, p.key ≠ k
   replaced : ∀ {Log} (h : Host Log) k, ∀ p ∈ (begin h k).previews, p.key.request = k.request → p = ⟨k, "", ""⟩
 
@@ -90,13 +83,7 @@ theorem verified : Contract where
   beginKeepsLog _ _ := rfl
   appendKeepsLog _ _ _ := rfl
   thinkingKeepsLog _ _ _ := rfl
-  thinkingBounded h k c inv q mem := by
-    simp only [appendThinking, List.mem_map] at mem
-    obtain ⟨p, mem, rfl⟩ := mem
-    unfold growThinking
-    split
-    · rename_i ok; exact ok.2
-    · exact inv p mem
+  thinkingComplete _ _ _ same := by simp [growThinking, same]
   finishKeepsLog _ _ := rfl
   staleIgnored h k c other := by
     cases h with
@@ -106,13 +93,7 @@ theorem verified : Contract where
       apply List.map_congr_left
       intro p mem
       simp [grow, other p mem]
-  bounded h k c inv q mem := by
-    simp only [append, List.mem_map] at mem
-    obtain ⟨p, mem, rfl⟩ := mem
-    unfold grow
-    split
-    · rename_i ok; exact ok.2
-    · exact inv p mem
+  textComplete _ _ _ same := by simp [grow, same]
   cleared h k p mem := by
     simp only [finish, List.mem_filter, decide_eq_true_eq] at mem
     exact mem.2

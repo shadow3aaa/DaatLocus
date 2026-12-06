@@ -46,8 +46,8 @@ structure Slot where
 
 def key (t : Ticket) : ActionKey := ⟨t.core,t.epoch,0⟩
 
-def available (s : Router) (used : Nat) : Bool :=
-  (AgentReadOutbox.head ⟨s.outbox, fun _ => none⟩ s.core).isNone && used < limit
+def available (s : Router) (_used : Nat) : Bool :=
+  (AgentReadOutbox.head ⟨s.outbox, fun _ => none⟩ s.core).isNone
 
 def admits (s : Router) (g : Nat) (t : Ticket) (selection : Selection) (used : Nat) (duplicate : Bool) : Bool :=
   current s g t && t.request.core == t.core && available s used && valid selection && !duplicate

@@ -8,8 +8,6 @@ use serde_json::{Value, json};
 pub(crate) const ALIAS: &str = "dl_schedule_message";
 /// DL.AgentNativeTimer.msPerMinute
 const MS_PER_MINUTE: u64 = 60_000;
-/// DL.AgentNativeTimer.maxPerRequest
-pub(crate) const MAX_PER_REQUEST: usize = 4;
 /// DL.AgentNativeTimer.maxSchedulesPerSession
 pub(crate) const MAX_SCHEDULES: usize = 32;
 /// DL.AgentTimer.maxContentBytes
@@ -126,15 +124,10 @@ pub(crate) fn stage(
 pub(crate) fn receipts(db: &Connection, r: &Request, worker: Actor) -> Result<Vec<WorkerReceipt>> {
     let mut query = db.prepare_cached(
         "SELECT schedule,arguments,correlation FROM native_timer_calls
-        WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY seq LIMIT ?4",
+        WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY seq",
     )?;
     let rows = query.query_map(
-        params![
-            r.core as i64,
-            serde_json::to_string(r)?,
-            worker as i64,
-            MAX_PER_REQUEST
-        ],
+        params![r.core as i64, serde_json::to_string(r)?, worker as i64],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,

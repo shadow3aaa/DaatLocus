@@ -18,9 +18,6 @@ use std::{
 
 const VERSION: &str = "2025-06-18";
 const DEADLINE: Duration = Duration::from_secs(30);
-const MAX_CALL: usize = 16 * 1024;
-pub(crate) const MAX_WORKER: usize = 8;
-const MAX_RECEIPT: usize = 8192;
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS mcp_stdio_epoch(id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mcp_stdio_calls(
@@ -152,9 +149,9 @@ pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Res
         "SELECT c.id,c.status,c.arguments,c.receipt,b.correlation,a.alias
         FROM mcp_stdio_worker_bindings b JOIN mcp_stdio_calls c ON c.id=b.id AND c.core=b.core
         LEFT JOIN mcp_stdio_worker_aliases a ON a.id=c.id
-        WHERE b.core=?1 AND b.request=?2 AND c.worker=?3 ORDER BY b.id LIMIT ?4",
+        WHERE b.core=?1 AND b.request=?2 AND c.worker=?3 ORDER BY b.id",
     )?;
-    let mut records = query.query(params![request.core as i64, key, worker as i64, MAX_WORKER])?;
+    let mut records = query.query(params![request.core as i64, key, worker as i64])?;
     let mut history = Vec::new();
     while let Some(row) = records.next()? {
         match row.get::<_, u8>(1)? {
@@ -162,16 +159,9 @@ pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Res
             4 => return Ok(WorkerHistory::Unknown),
             5 => {
                 let raw: String = row.get(3)?;
-                let (result, error) = if raw.len() <= MAX_RECEIPT {
-                    let decoded: McpReceipt = serde_json::from_str(&raw)?;
-                    let error = !matches!(decoded, McpReceipt::Success(_));
-                    (serde_json::to_value(decoded)?, error)
-                } else {
-                    (
-                        json!({"omitted":"MCP receipt exceeds the model context budget"}),
-                        true,
-                    )
-                };
+                let decoded: McpReceipt = serde_json::from_str(&raw)?;
+                let error = !matches!(decoded, McpReceipt::Success(_));
+                let result = serde_json::to_value(decoded)?;
                 // Rows issued before positional aliases replay their row alias.
                 let alias = match row.get::<_, Option<String>>(5)? {
                     Some(alias) => alias,
@@ -224,7 +214,6 @@ struct Pending {
     id: u64,
     worker: Actor,
     request: Option<Request>,
-    deadline: Instant,
     output: Value,
     receipt: Option<McpReceipt>,
     issued: wire::Issued,
@@ -346,8 +335,8 @@ impl Peer {
                 .filter(|n| !n.is_empty() && n.len() <= 256)
                 .context("Invalid MCP tool name")?;
             ensure!(
-                self.names.len() < 512 && self.names.insert(name.to_owned()),
-                "Duplicate or excessive MCP tool names"
+                self.names.insert(name.to_owned()),
+                "Duplicate MCP tool name"
             );
             let (input, output) = (&item["inputSchema"], &item["outputSchema"]);
             if input["type"] == "object"
@@ -373,8 +362,8 @@ impl Peer {
                 .filter(|c| !c.is_empty() && c.len() <= 4096)
                 .context("Invalid MCP list cursor")?;
             ensure!(
-                self.cursors.len() < 64 && self.cursors.insert(cursor.into()),
-                "Repeated or excessive MCP list cursors"
+                self.cursors.insert(cursor.into()),
+                "Repeated MCP list cursor"
             );
             self.list(Some(cursor.into()))?;
         } else {
@@ -473,10 +462,6 @@ impl Stdio {
         ensure!(
             s.foreground && s.kernel.online() && s.active_session(core),
             "MCP Session is unavailable"
-        );
-        ensure!(
-            self.peers.len() < 16 || self.peers.contains_key(&core),
-            "Too many MCP peers"
         );
         self.disconnect(s, core)?;
         let tx = s.mcp_db().unchecked_transaction()?;
@@ -606,7 +591,7 @@ impl Stdio {
         let Some(p) = self
             .peers
             .get_mut(&core)
-            .filter(|p| p.generation == generation && p.pending.len() < 16)
+            .filter(|p| p.generation == generation)
         else {
             return Ok(false);
         };
@@ -617,20 +602,12 @@ impl Stdio {
             return Ok(false);
         };
         let encoded = serde_json::to_string(&arguments)?;
-        if encoded.len() > MAX_CALL || !schema::valid(&tool.input_schema, &arguments, 32) {
+        if !schema::valid(&tool.input_schema, &arguments, 32) {
             return Ok(false);
         }
         let request = serde_json::to_string(r)?;
         let rpc = p.rpc()?;
         let tx = s.mcp_db().unchecked_transaction()?;
-        let count: usize = tx.query_row(
-            "SELECT count(*) FROM mcp_stdio_worker_bindings WHERE core=?1 AND request=?2",
-            params![core as i64, request],
-            |row| row.get(0),
-        )?;
-        if count >= MAX_WORKER {
-            return Ok(false);
-        }
         tx.execute(
             "INSERT INTO mcp_stdio_calls(core,worker,epoch,revision,name,arguments,reason,status,generation,rpc)
             VALUES (?1,?2,?3,?4,?5,?6,'',3,?7,?8)",
@@ -658,7 +635,6 @@ impl Stdio {
                 id,
                 worker: t.actor,
                 request: Some(r.clone()),
-                deadline: Instant::now() + DEADLINE,
                 output: tool.output_schema,
                 receipt: None,
                 issued,
@@ -689,13 +665,11 @@ impl Stdio {
         else {
             return;
         };
-        let now = Instant::now();
         for (&rpc, pending) in &mut peer.pending {
             if pending.request.as_ref() == Some(request)
                 && pending.worker == job.actor
                 && !pending.cancelling
                 && pending.receipt.is_none()
-                && now < pending.deadline
             {
                 pending.cancelling = true;
                 peer.wire.request_cancel(&pending.issued, rpc);
@@ -753,9 +727,7 @@ impl Stdio {
             }
             let mut settled = Vec::new();
             for (&rpc, pending) in &p.pending {
-                let usable = !pending.cancelling
-                    && Self::live(s, core, pending.worker)
-                    && Instant::now() < pending.deadline;
+                let usable = !pending.cancelling && Self::live(s, core, pending.worker);
                 if let Some(r) = pending.receipt.as_ref().filter(|_| usable) {
                     db.execute("UPDATE mcp_stdio_calls SET status=5,receipt=?6 WHERE core=?1 AND id=?2 AND epoch=?3 AND generation=?4 AND rpc=?5 AND status=3",
                         params![core as i64,pending.id,p.epoch,p.generation,rpc,serde_json::to_string(r)?])?;

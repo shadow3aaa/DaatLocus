@@ -1,4 +1,4 @@
-//! DL.AgentMcp.StreamableHttp: one bounded exchange per POST, no POST replay.
+//! DL.AgentMcp.StreamableHttp: one exchange per POST, no POST replay.
 use super::{
     DEADLINE, McpHttpOptions, VERSION,
     wire::{Incoming, reply_id, server_method},
@@ -9,15 +9,13 @@ use std::{
     io::{BufRead, BufReader, Read},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc,
     },
     thread,
 };
 use ureq::http::{HeaderMap, HeaderValue};
 
-const MAX_BODY: usize = 1024 * 1024;
-const MAX_SENDS: usize = 24;
 const OPEN: u8 = 0;
 const FAILED: u8 = 1;
 const EXPIRED: u8 = 2;
@@ -73,7 +71,7 @@ impl Route {
             .proxy(None)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_global(Some(DEADLINE))
+            .timeout_connect(Some(DEADLINE))
             .build()
             .into();
         Ok(Self {
@@ -94,8 +92,7 @@ struct Exchange {
     route: Route,
     session: Mutex<Option<HeaderValue>>,
     status: AtomicU8,
-    in_flight: AtomicUsize,
-    outgoing: mpsc::SyncSender<Incoming>,
+    outgoing: mpsc::Sender<Incoming>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -150,14 +147,13 @@ impl ToolPost {
 
 impl Http {
     pub fn new(epoch: u64, route: Route) -> Self {
-        let (outgoing, incoming) = mpsc::sync_channel(64);
+        let (outgoing, incoming) = mpsc::channel();
         Self {
             state: Arc::new(Exchange {
                 epoch,
                 route,
                 session: Mutex::new(None),
                 status: AtomicU8::new(OPEN),
-                in_flight: AtomicUsize::new(0),
                 outgoing,
             }),
             incoming,
@@ -177,17 +173,8 @@ impl Http {
     fn enqueue(&self, packet: Value, dispatch: Option<Arc<AtomicU8>>) -> Result<()> {
         let purpose = Purpose::of(&packet)?;
         let body = serde_json::to_vec(&packet)?;
-        ensure!(
-            body.len() < MAX_BODY && !self.closed(),
-            "MCP HTTP transport is closed or POST exceeds its limit"
-        );
+        ensure!(!self.closed(), "MCP HTTP transport is closed");
         let state = Arc::clone(&self.state);
-        state
-            .in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_SENDS).then_some(n + 1)
-            })
-            .map_err(|_| anyhow::anyhow!("MCP HTTP transport is busy"))?;
         let started = thread::Builder::new()
             .name("dl-mcp-http".into())
             .spawn(move || {
@@ -204,11 +191,7 @@ impl Http {
                 if failed && !cancelled && purpose != Purpose::Cancellation {
                     state.fail(FAILED);
                 }
-                state.in_flight.fetch_sub(1, Ordering::AcqRel);
             });
-        if started.is_err() {
-            self.state.in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
         started
             .map(|_| ())
             .context("Could not start MCP HTTP exchange")
@@ -266,8 +249,8 @@ impl Exchange {
             "MCP HTTP transport is closed"
         );
         self.outgoing
-            .try_send(incoming)
-            .map_err(|_| anyhow::anyhow!("MCP HTTP inbox unavailable or full"))
+            .send(incoming)
+            .map_err(|_| anyhow::anyhow!("MCP HTTP inbox unavailable"))
     }
 
     fn post(&self, purpose: Purpose, body: Vec<u8>, dispatch: Option<&AtomicU8>) -> Result<()> {
@@ -344,11 +327,7 @@ impl Exchange {
             sse || mime.eq_ignore_ascii_case("application/json"),
             "Unsupported MCP response content type"
         );
-        let mut reader = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY as u64)
-            .reader();
+        let mut reader = response.body_mut().as_reader();
         let reply = if sse {
             read_events(BufReader::new(&mut reader), expected, |value| {
                 ensure!(

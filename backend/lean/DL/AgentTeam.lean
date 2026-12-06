@@ -33,8 +33,8 @@ def readArguments (args : AgentTool.Value) (deviceOffered : Bool) : Option (List
 
 theorem singletonGoal (goal : String) : goalItems (.text goal) = goalItems (.array [.text goal]) := rfl
 
-def admit (worker pureBackground alreadyCreated : Bool) (goals : List String) : Bool :=
-  worker && !pureBackground && !alreadyCreated && validGoals goals
+def admit (worker pureBackground conflict : Bool) (goals : List String) : Bool :=
+  worker && !pureBackground && !conflict && validGoals goals
 
 def members (goals : List String) : List Member :=
   goals.zipIdx 1 |>.map fun (goal, id) => ⟨id, goal, .running⟩
@@ -81,12 +81,15 @@ def joined : List Member → Option (List (Nat × Outcome))
 def receipt (b : Batch) (request : Request) (worker : Actor) : Option (List (Nat × Outcome)) :=
   if request == b.scope.request && worker == b.scope.source.actor then joined b.entries else none
 
+def receipts (batches : List Batch) (request : Request) (worker : Actor) :=
+  batches.filterMap (receipt · request worker)
+
 def recover (b : Batch) : Batch := b
 
 structure Contract : Prop where
-  workerOnly : ∀ w bg created goals, admit w bg created goals = true →
-    w = true ∧ bg = false ∧ created = false ∧ validGoals goals = true
-  boundedMembers : ∀ w bg created goals, admit w bg created goals = true → (members goals).length ≤ maxMembers
+  workerOnly : ∀ w bg conflict goals, admit w bg conflict goals = true →
+    w = true ∧ bg = false ∧ conflict = false ∧ validGoals goals = true
+  boundedMembers : ∀ w bg conflict goals, admit w bg conflict goals = true → (members goals).length ≤ maxMembers
   atomic : ∀ dev h s goals ok out b, Install dev h s goals true ok out (some b) →
     ok = true ∧ b = create s goals ∧ AgentIdleDispatch.Guarded dev h (startFacts s) out
   noAuthorityEffects : ∀ s c, .issue c ∉ startFacts s
@@ -99,11 +102,12 @@ structure Contract : Prop where
   parentOnly : ∀ b r w rows, receipt b r w = some rows → r = b.scope.request ∧ w = b.scope.source.actor
   runningBlocksJoin : ∀ b r w m, m ∈ b.entries → m.phase = .running → receipt b r w = none
   recoveryStable : ∀ b, (recover b).entries = b.entries
+  allSettled : ∀ batches b r w rows, b ∈ batches → receipt b r w = some rows → rows ∈ receipts batches r w
 
 theorem verified (routing : AgentRouting.Contract) : Contract := by
   constructor
   · intros; simp_all [admit, Bool.and_eq_true, and_assoc]
-  · intro w bg created goals h
+  · intro w bg conflict goals h
     simp [admit, validGoals, Bool.and_eq_true, and_assoc] at h
     simpa [members] using h.2.2.2.2.1
   · intro dev h s goals ok out b hInstall
@@ -136,5 +140,7 @@ theorem verified (routing : AgentRouting.Contract) : Contract := by
     intro b r w m member running
     simp [receipt, blocked b.entries m member running]
   · intros; rfl
+  · intro batches b r w rows included settled
+    exact List.mem_filterMap.mpr ⟨b, included, settled⟩
 
 end DL.AgentTeam

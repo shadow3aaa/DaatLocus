@@ -180,9 +180,15 @@ impl Boundary<'_> {
             // DL.Terminal.authorized: an assigned Worker in an active Session.
             crate::terminal::RESOURCE => Ok(self.k.workers.get(&job.actor)
                 == Some(&call.request.core)
-                && self
-                    .terminal
-                    .is_some_and(|host| host.allows(self.k, call.request.core))),
+                && self.terminal.is_some_and(|host| {
+                    if serde_json::from_str::<crate::terminal::Invocation>(&call.action)
+                        .is_ok_and(|invocation| invocation.output_read().is_some())
+                    {
+                        crate::terminal::Host::active(self.k, call.request.core)
+                    } else {
+                        host.allows(self.k, call.request.core)
+                    }
+                })),
             _ => Ok(false),
         }
     }
@@ -351,14 +357,17 @@ impl Store {
             CREATE TABLE IF NOT EXISTS snapshot_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS snapshot_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
         tx.execute_batch(frontend_settings::SCHEMA)?;
+        tx.execute_batch(crate::terminal::SCHEMA)?;
         tx.execute_batch(crate::threads::SCHEMA)?;
         tx.execute_batch(crate::native_channel::SCHEMA)?;
         tx.execute_batch(crate::permission::SCHEMA)?;
         crate::permission::ensure_auto_policy(&tx)?;
-        tx.execute_batch(crate::native_permission::SCHEMA)?;
+        crate::native_permission::init(&tx)?;
         tx.execute_batch(crate::permission::RETIRE_LEGACY_REVIEWS)?;
         tx.execute_batch(crate::mcp::SCHEMA)?;
         tx.execute_batch(crate::trace::SCHEMA)?;
+        tx.execute_batch(crate::assistant_history::SCHEMA)?;
+        tx.execute_batch(crate::context_compaction::SCHEMA)?;
         tx.execute_batch(crate::bash_tools::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::RETIRE_REMOVED_NOTICES)?;
@@ -368,13 +377,13 @@ impl Store {
         tx.execute_batch(crate::github::SCHEMA)?;
         tx.execute_batch(crate::github::automation::SCHEMA)?;
         tx.execute_batch(crate::github::read::SCHEMA)?;
-        tx.execute_batch(crate::github::login::SCHEMA)?;
+        crate::github::login::init(&tx)?;
         tx.execute_batch(crate::github::comment::SCHEMA)?;
         tx.execute_batch(crate::github::write::SCHEMA)?;
         tx.execute_batch(crate::device_daemon::SCHEMA)?;
         tx.execute_batch(crate::watchdog::SCHEMA)?;
-        tx.execute_batch(crate::team::SCHEMA)?;
-        tx.execute_batch(crate::native_note::SCHEMA)?;
+        crate::team::init(&tx)?;
+        crate::native_note::init(&tx)?;
         tx.execute_batch(crate::native_timer::SCHEMA)?;
         tx.execute_batch(crate::native_read::SCHEMA)?;
         tx.execute_batch(crate::native_delegate::SCHEMA)?;
@@ -518,7 +527,13 @@ impl Store {
         if !self.can_request_permission(g, r, turn, &scope, &selection.input.reason)
             || !crate::team::live(&self.kernel, r, turn.actor)
             || self.idle_task_source(r)?.is_some()
-            || crate::native_permission::exists(&self.db, r, turn.actor)?
+            || crate::native_permission::conflicts(
+                &self.db,
+                r,
+                turn.actor,
+                &scope,
+                &selection.correlation,
+            )?
         {
             return Ok(false);
         }
@@ -709,7 +724,9 @@ impl Store {
     }
 
     pub(crate) fn github_workspace(&self, core: Actor) -> Option<PathBuf> {
-        self.terminal.as_ref()?.workspace(&self.kernel, core)
+        self.terminal
+            .as_ref()?
+            .workspace(&self.db, &self.kernel, core)
     }
 
     pub(crate) fn bash_port_dir(&self) -> Option<&Path> {
@@ -966,6 +983,18 @@ impl Store {
         self.agent_router(r.core).begin_core()
     }
 
+    pub(crate) fn continue_router_core(
+        &mut self,
+        generation: u64,
+        r: &Request,
+        turn: Turn,
+    ) -> Result<Option<Batch>> {
+        if !self.owns_router_core(generation, r, turn) {
+            return Ok(None);
+        }
+        self.agent_router(r.core).continue_core()
+    }
+
     pub(crate) fn commit_router_core(
         &mut self,
         generation: u64,
@@ -1013,8 +1042,7 @@ impl Store {
     }
 
     pub(crate) fn channel_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
-        Ok(self.channel_turn(g, r, turn)?
-            && crate::native_channel::available(&self.db, r, turn.actor)?)
+        self.channel_turn(g, r, turn)
     }
 
     fn channel_turn(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
@@ -1386,8 +1414,7 @@ impl Store {
             && self.kernel.online()
             && self.kernel.owns(r, turn)
             && crate::team::live(&self.kernel, r, turn.actor)
-            && self.idle_task_source(r)?.is_none()
-            && crate::native_read::available(&self.db, r, turn.actor)?)
+            && self.idle_task_source(r)?.is_none())
     }
 
     pub(crate) fn thread_read_offer(
@@ -1457,7 +1484,7 @@ impl Store {
         source: Turn,
         selection: &crate::native_delegate::Selection,
     ) -> Result<bool> {
-        if !crate::native_delegate::valid_goals(&selection.goals, crate::native_delegate::MAX_GOALS)
+        if !crate::native_delegate::valid_goals(&selection.goals)
             || !self.delegate_offer(g, r, source, Some(selection))?
         {
             return Ok(false);
@@ -1500,8 +1527,7 @@ impl Store {
             && self.kernel.online()
             && self.kernel.owns(request, source)
             && crate::team::live(&self.kernel, request, source.actor)
-            && self.idle_task_source(request)?.is_none()
-            && !crate::team::exists(&self.db, request)?)
+            && self.idle_task_source(request)?.is_none())
     }
 
     pub(crate) fn create_team(
@@ -1511,7 +1537,10 @@ impl Store {
         source: Turn,
         selection: &crate::team::Selection,
     ) -> Result<bool> {
-        if generation != self.generation || !self.may_create_team(request, source)? {
+        if generation != self.generation
+            || !self.may_create_team(request, source)?
+            || crate::team::conflicts(&self.db, request, source, &selection.correlation)?
+        {
             return Ok(false);
         }
         if let Some((_, grant)) = &selection.device
@@ -2414,20 +2443,15 @@ impl Store {
         )
     }
 
-    /// `Fork.inheritedContext`: do not read or decode turns beyond the unused context slots.
-    pub(crate) fn inherited_context(
-        &self,
-        core: Actor,
-        limit: usize,
-    ) -> Result<Vec<InheritedTurn>> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        self.read_inherited(
-            "SELECT body FROM inherited_turns WHERE core=?1 ORDER BY turn_key DESC LIMIT ?2",
-            core,
-            limit as u64,
-        )
+    /// `Fork.inheritedContext`: the Provider projection compresses the prefix,
+    /// without changing the underlying transcript.
+    pub(crate) fn inherited_context(&self, core: Actor) -> Result<Vec<InheritedTurn>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT body FROM inherited_turns WHERE core=?1 ORDER BY turn_key DESC",
+        )?;
+        stmt.query_map([core], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
     }
 
     fn read_inherited(&self, query: &str, core: Actor, bound: u64) -> Result<Vec<InheritedTurn>> {
@@ -2788,7 +2812,7 @@ impl Store {
         self.kernel = k;
         Ok(())
     }
-    pub(crate) fn registered_note(&self, r: &Request) -> Option<&Call> {
+    pub(crate) fn registered_notes<'a>(&'a self, r: &'a Request) -> impl Iterator<Item = &'a Call> {
         let first = Call {
             request: r.clone(),
             serial: 0,
@@ -2798,8 +2822,8 @@ impl Store {
         self.kernel
             .registered
             .range(first..)
-            .take_while(|c| &c.request == r)
-            .find(|c| c.resource == 0)
+            .take_while(move |c| &c.request == r)
+            .filter(|c| c.resource == 0)
     }
 
     pub(crate) fn note_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
@@ -2809,7 +2833,7 @@ impl Store {
             || !self.kernel.owns(r, turn)
             || !crate::team::live(&self.kernel, r, turn.actor)
             || self.idle_task_source(r)?.is_some()
-            || self.registered_note(r).is_some()
+            || r.children.is_empty()
         {
             return Ok(false);
         }
@@ -2826,7 +2850,6 @@ impl Store {
             && self.kernel.owns(r, turn)
             && self.idle_task_source(r)?.is_none()
             && r.children.is_empty()
-            && crate::native_timer::used(&self.db, r)? < crate::native_timer::MAX_PER_REQUEST
             && crate::native_timer::existing(&self.db, r.core)?
                 < crate::native_timer::MAX_SCHEDULES)
     }
@@ -2859,12 +2882,21 @@ impl Store {
         turn: Turn,
         selection: &crate::native_note::Selection,
     ) -> Result<bool> {
-        if !self.note_offer(g, r, turn)? {
+        if !self.note_offer(g, r, turn)?
+            || crate::native_note::duplicate(&self.db, r, turn.actor, &selection.correlation)?
+        {
             return Ok(false);
         }
+        let serial = match self.registered_notes(r).last() {
+            Some(last) => last
+                .serial
+                .checked_add(1)
+                .context("Note serial exhausted")?,
+            None => 0,
+        };
         let c = Call {
             request: r.clone(),
-            serial: 0,
+            serial,
             resource: 0,
             action: selection.text.clone(),
         };

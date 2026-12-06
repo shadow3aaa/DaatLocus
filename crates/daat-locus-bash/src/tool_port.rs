@@ -1,20 +1,16 @@
-//! Bounded launch-private transport. The backend opens the two files before
+//! Launch-private transport. The backend opens the two files before
 //! launch and grants write access to only the request file of that launch.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub const ENV: &str = "DL_TOOL_PORT";
 pub const REQUEST: &str = "requests";
 pub const RESPONSE: &str = "responses";
-pub const MAX_ARGUMENT: usize = 16 * 1024;
-pub const MAX_FRAME: usize = 96 * 1024;
-pub const MAX_STAGES: usize = 128;
-pub const MAX_STREAM: usize = MAX_FRAME * (MAX_STAGES + 1);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,13 +148,8 @@ pub fn command_name(s: &str) -> bool {
 
 pub fn append(file: &mut File, value: &impl Serialize) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
-    if bytes.len() >= MAX_FRAME {
-        return Err(io::Error::other("Tool command frame is too large"));
-    }
     bytes.push(b'\n');
-    if file.metadata()?.len() + bytes.len() as u64 > MAX_STREAM as u64
-        || file.write(&bytes)? != bytes.len()
-    {
+    if file.write(&bytes)? != bytes.len() {
         return Err(io::Error::other("Tool command stream is unavailable"));
     }
     Ok(())
@@ -179,13 +170,7 @@ impl Reader {
 
     pub fn next<T: serde::de::DeserializeOwned>(&mut self) -> io::Result<Option<T>> {
         let mut bytes = Vec::new();
-        self.file
-            .by_ref()
-            .take(MAX_FRAME as u64)
-            .read_until(b'\n', &mut bytes)?;
-        if self.offset + bytes.len() as u64 > MAX_STREAM as u64 || bytes.len() >= MAX_FRAME {
-            return Err(io::Error::other("Tool command stream limit exceeded"));
-        }
+        self.file.read_until(b'\n', &mut bytes)?;
         if bytes.last() != Some(&b'\n') {
             if !bytes.is_empty() {
                 self.file.seek(SeekFrom::Start(self.offset))?;
@@ -231,8 +216,7 @@ impl Stage {
         let argv = words
             .iter()
             .skip(1)
-            .take(24)
-            .map(|word| word.to_string_lossy().chars().take(320).collect())
+            .map(|word| word.to_string_lossy().into_owned())
             .collect();
         send(
             &root,
@@ -268,12 +252,7 @@ pub(crate) fn invoke(name: &str, args: &[std::ffi::OsString]) -> i32 {
             .collect::<io::Result<_>>()?;
         let input = if name != "tools" && argv.last().is_some_and(|word| word == "-") {
             let mut text = String::new();
-            io::stdin()
-                .take((MAX_ARGUMENT + 1) as u64)
-                .read_to_string(&mut text)?;
-            if text.len() > MAX_ARGUMENT {
-                return Err(io::Error::other("Tool arguments are too large"));
-            }
+            io::stdin().read_to_string(&mut text)?;
             Some(text)
         } else {
             None
@@ -289,14 +268,13 @@ pub(crate) fn invoke(name: &str, args: &[std::ffi::OsString]) -> i32 {
                 input,
             },
         )?;
-        let until = Instant::now() + Duration::from_secs(45);
         loop {
             while let Some(reply) = replies.next::<Reply>()? {
                 if reply.id == id {
                     return Ok(reply);
                 }
             }
-            if Instant::now() >= until || !root.join(RESPONSE).is_file() {
+            if !root.join(RESPONSE).is_file() {
                 return Err(io::Error::other("Tool outcome is unknown; do not resend"));
             }
             std::thread::sleep(Duration::from_millis(20));

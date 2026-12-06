@@ -6,7 +6,6 @@ open AgentTool (Owner)
 
 def revision : Nat := 1
 def alias : String := "github_read"
-def maxCalls : Nat := 8
 def maxOffers : Nat := 32
 def pageSize : Nat := 20
 def maxOutputBytes : Nat := 16384
@@ -138,8 +137,8 @@ def loginRequiredMessage : String :=
   "Ask the user to sign in to GitHub in Settings → User → Connections, then ask them to retry. No GitHub operation was performed."
 
 /-- A local, settled error receipt only. It never issues a read or a write. -/
-def loginReceipt (tool : LoginTool) (needed current alreadyReported : Bool) : Option LoginTool :=
-  if needed && current && !alreadyReported then some tool else none
+def loginReceipt (tool : LoginTool) (needed current duplicate : Bool) : Option LoginTool :=
+  if needed && current && !duplicate then some tool else none
 
 def maxRefBytes : Nat := 255
 def directoryLimit : Nat := 1000
@@ -294,9 +293,9 @@ theorem repositoryReadsNotNumbered {s} (h : readable s = true) (kind : needsNumb
   grind
 
 def workerAdmits (owner : Owner) (request : Request) (worker : Actor)
-    (live current background duplicate : Bool) (used : Nat) : Bool :=
+    (live current background duplicate : Bool) (_used : Nat) : Bool :=
   request.core == owner.session && worker == owner.worker && AgentMcp.WorkerNative.child request &&
-    live && current && !background && !duplicate && used < maxCalls
+    live && current && !background && !duplicate
 
 /-- A Session binding permits repository reads without a separate grant. -/
 def admits (connected : Bool) (wanted : Scope) (request : Request) (worker : Actor)
@@ -307,7 +306,7 @@ def Search.admits (query : Search.Query) (epoch : String) (account : Option Stri
     (owner : Owner) (request : Request) (worker : Actor) (live current background duplicate : Bool) (used : Nat) : Bool :=
   account == some epoch && Search.valid query && workerAdmits owner request worker live current background duplicate used
 
-/-- Search and repository reads share the ledger and budget, not their argument identity. -/
+/-- Search and repository reads share the ledger, not their argument identity. -/
 inductive ReadScope where
   | repository (scope : Scope)
   | search (owner : Owner) (epoch : String) (query : Search.Query)
@@ -364,7 +363,7 @@ structure Contract : Prop where
   exactRead : ∀ c wanted r w live current bg dup n, admits c wanted r w live current bg dup n = true →
     c = true ∧ readable wanted = true ∧
     r.core = wanted.owner.session ∧ w = wanted.owner.worker ∧
-    AgentMcp.WorkerNative.child r = true ∧ live = true ∧ current = true ∧ bg = false ∧ dup = false ∧ n < maxCalls
+    AgentMcp.WorkerNative.child r = true ∧ live = true ∧ current = true ∧ bg = false ∧ dup = false
   atomicIssue : ∀ t allowed ok row, issue t allowed ok = some row →
     allowed = true ∧ ok = true ∧ row = ⟨t, none⟩
   staleInert : ∀ row t current ok a,

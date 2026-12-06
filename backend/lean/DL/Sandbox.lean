@@ -282,6 +282,14 @@ private theorem compiled {host p cmd plan} (h : compile host p cmd = .ok plan) :
     subst plan
     simp [scopes, cmdOK]
 
+/-- Invocation operands are checked against the policy, never used to derive it. -/
+theorem samePolicy {host p first second a b}
+    (ha : compile host p first = .ok a) (hb : compile host p second = .ok b) :
+    a.grants = b.grants ∧ a.exclusions = b.exclusions ∧ a.hostReads = b.hostReads :=
+  ⟨(compiled ha).2.1.trans (compiled hb).2.1.symm,
+   (compiled ha).2.2.1.trans (compiled hb).2.2.1.symm,
+   (compiled ha).2.2.2.1.trans (compiled hb).2.2.2.1.symm⟩
+
 theorem policyFeatures : PolicyFeatures := by
   constructor
   · rintro port host p cmd handle ⟨plan, h, _⟩

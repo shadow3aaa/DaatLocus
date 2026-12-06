@@ -3,7 +3,7 @@ use super::{McpStdioOptions, http};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -13,8 +13,6 @@ use std::{
     thread,
     time::Duration,
 };
-
-const MAX_FRAME: usize = 256 * 1024;
 
 pub(super) fn server_method(value: &Value) -> Option<&str> {
     if value.get("result").is_some() || value.get("error").is_some() {
@@ -103,15 +101,15 @@ impl Transport {
 }
 
 pub(super) struct Pipe {
-    send: mpsc::SyncSender<Vec<u8>>,
+    send: mpsc::Sender<Vec<u8>>,
     read: mpsc::Receiver<(u64, Value)>,
     stop: Arc<AtomicBool>,
 }
 
 impl Pipe {
     pub fn spawn(epoch: u64, options: McpStdioOptions) -> Result<Self> {
-        let (send, input) = mpsc::sync_channel::<Vec<u8>>(32);
-        let (output, read) = mpsc::sync_channel::<(u64, Value)>(64);
+        let (send, input) = mpsc::channel::<Vec<u8>>();
+        let (output, read) = mpsc::channel::<(u64, Value)>();
         let stop = Arc::new(AtomicBool::new(false));
         let child_stop = stop.clone();
         thread::Builder::new()
@@ -126,14 +124,11 @@ impl Pipe {
 
     pub fn send(&self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
-        ensure!(
-            bytes.len() < MAX_FRAME && !self.closed(),
-            "MCP pipe is closed or frame exceeds its limit"
-        );
+        ensure!(!self.closed(), "MCP pipe is closed");
         bytes.push(b'\n');
         self.send
-            .try_send(bytes)
-            .map_err(|_| anyhow::anyhow!("MCP pipe unavailable or full"))
+            .send(bytes)
+            .map_err(|_| anyhow::anyhow!("MCP pipe unavailable"))
     }
 
     pub fn poll(&self) -> Option<(u64, Value)> {
@@ -155,7 +150,7 @@ fn supervise(
     epoch: u64,
     options: McpStdioOptions,
     input: mpsc::Receiver<Vec<u8>>,
-    output: mpsc::SyncSender<(u64, Value)>,
+    output: mpsc::Sender<(u64, Value)>,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
     if stop.load(Ordering::Acquire) {
@@ -203,20 +198,14 @@ fn supervise(
                 let mut reader = BufReader::new(stdout);
                 while !reader_stop.load(Ordering::Acquire) {
                     let mut line = Vec::new();
-                    if reader
-                        .by_ref()
-                        .take(MAX_FRAME as u64)
-                        .read_until(b'\n', &mut line)
-                        .is_err()
-                        || line.last() != Some(&b'\n')
-                    {
+                    if reader.read_until(b'\n', &mut line).is_err() || line.last() != Some(&b'\n') {
                         break;
                     }
                     let Ok(crate::agent_tool::StrictValue(value)) = serde_json::from_slice(&line)
                     else {
                         break;
                     };
-                    if output.try_send((epoch, value)).is_err() {
+                    if output.send((epoch, value)).is_err() {
                         break;
                     }
                 }

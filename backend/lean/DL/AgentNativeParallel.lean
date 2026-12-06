@@ -3,13 +3,12 @@ import DL.AgentNativeDelegate
 namespace DL.AgentNativeParallel
 
 open AgentNativeNote (Ticket Correlation validId)
-open AgentNativeDelegate (maxGoalBytes Brief)
+open AgentNativeDelegate (validGoal Brief)
 
 def minGoals : Nat := 1
-def maxGoals : Nat := 8
 
 def valid (goals : List String) : Bool :=
-  minGoals ≤ goals.length && goals.length ≤ maxGoals && goals.all (Thread.fits maxGoalBytes)
+  minGoals ≤ goals.length && goals.all validGoal
 
 def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List Brief) :=
   AgentNativeDelegate.decode name AgentNativeDelegate.alias valid args id

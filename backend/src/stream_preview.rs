@@ -4,9 +4,6 @@
 use crate::Request;
 use std::sync::{Arc, Mutex};
 
-/// DL.StreamPreview.maxBytes
-pub(crate) const MAX_BYTES: usize = 65536;
-
 /// DL.StreamPreview.Key
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -46,7 +43,7 @@ impl Previews {
     pub(crate) fn append(&mut self, key: &Key, chunk: &str) -> bool {
         let mut kept = false;
         for p in &mut self.rows {
-            if p.key == *key && p.text.len() + chunk.len() <= MAX_BYTES {
+            if p.key == *key {
                 p.text.push_str(chunk);
                 kept = true;
             }
@@ -61,7 +58,7 @@ impl Previews {
     pub(crate) fn append_thinking(&mut self, key: &Key, chunk: &str) -> bool {
         let mut kept = false;
         for p in &mut self.rows {
-            if p.key == *key && p.thinking.len() + chunk.len() <= MAX_BYTES {
+            if p.key == *key {
                 p.thinking.push_str(chunk);
                 kept = true;
             }
@@ -98,44 +95,24 @@ impl Previews {
 pub(crate) struct Sink {
     shared: Shared,
     key: Key,
-    /// Stop appending that stream after the first rejected chunk.
-    text_full: Mutex<bool>,
-    thinking_full: Mutex<bool>,
 }
 
 impl Sink {
     pub(crate) fn new(shared: Shared, key: Key) -> Self {
-        Self {
-            shared,
-            key,
-            text_full: Mutex::new(false),
-            thinking_full: Mutex::new(false),
-        }
+        Self { shared, key }
     }
 
     /// Feed reasoning text as it arrives.
     pub(crate) fn push_thinking(&self, delta: &str) {
-        let Ok(mut full) = self.thinking_full.lock() else {
-            return;
-        };
-        if !*full
-            && let Ok(mut previews) = self.shared.lock()
-            && !previews.append_thinking(&self.key, delta)
-        {
-            *full = true;
+        if let Ok(mut previews) = self.shared.lock() {
+            previews.append_thinking(&self.key, delta);
         }
     }
 
     /// Feed assistant message text as it arrives.
     pub(crate) fn push(&self, delta: &str) {
-        let Ok(mut full) = self.text_full.lock() else {
-            return;
-        };
-        if !*full
-            && let Ok(mut previews) = self.shared.lock()
-            && !previews.append(&self.key, delta)
-        {
-            *full = true;
+        if let Ok(mut previews) = self.shared.lock() {
+            previews.append(&self.key, delta);
         }
     }
 }

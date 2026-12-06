@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "read_link";
-const LIMIT: u32 = 8;
 const MAX_DEPTH: usize = 32;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agent_core_native_reads(
  core INTEGER NOT NULL, batch INTEGER NOT NULL, ordinal INTEGER NOT NULL, request_key INTEGER NOT NULL, correlation TEXT NOT NULL,
@@ -106,9 +105,9 @@ pub(crate) fn available(
 ) -> Result<bool> {
     let call = call.map(serde_json::to_string).transpose()?;
     let ready = db.query_row(
-        "SELECT count(*) < ?4 AND COALESCE(max(correlation=?3),0)=0
-        FROM agent_core_native_reads WHERE (core,request_key)=(?1,?2)",
-        params![r.core as i64, r.key, call, LIMIT],
+        "SELECT NOT EXISTS(SELECT 1 FROM agent_core_native_reads
+        WHERE (core,request_key,correlation)=(?1,?2,?3))",
+        params![r.core as i64, r.key, call],
         |row| row.get::<_, bool>(0),
     )?;
     Ok(ready && crate::agent_routing::head_action(db, r.core)?.is_none())
@@ -167,8 +166,8 @@ pub(crate) fn trace_receipts(db: &Connection, r: &Request) -> Result<Vec<WorkerR
 fn receipts(db: &Connection, r: &Request) -> Result<(bool, Vec<WorkerReceipt>)> {
     let mut q = db.prepare_cached("SELECT n.correlation,a.stage,a.body,s.body FROM agent_core_native_reads n
         JOIN agent_actions a USING (core,batch,ordinal) LEFT JOIN agent_local_results s USING (core,batch,ordinal)
-        WHERE (n.core,n.request_key)=(?1,?2) ORDER BY n.batch,n.ordinal LIMIT ?3")?;
-    let mut rows = q.query(params![r.core as i64, r.key, LIMIT])?;
+        WHERE (n.core,n.request_key)=(?1,?2) ORDER BY n.batch,n.ordinal")?;
+    let mut rows = q.query(params![r.core as i64, r.key])?;
     let mut history = Vec::new();
     let mut pending = false;
     while let Some(row) = rows.next()? {

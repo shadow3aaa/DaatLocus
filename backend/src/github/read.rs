@@ -28,7 +28,6 @@ CREATE TABLE IF NOT EXISTS github_worker_reads(
    AND CASE WHEN json_valid(scope) THEN json_type(scope,'$.attestation') IS NOT NULL ELSE 0 END;
  DROP TABLE IF EXISTS github_worker_read_grants;";
 const REVISION: u64 = 1;
-const MAX_CALLS: u64 = 8;
 pub(super) const MAX_OUTPUT: usize = 16384;
 const PAGE_SIZE: usize = 20;
 const MAX_PATH: usize = 1024;
@@ -259,10 +258,7 @@ impl Github {
             return Ok(None);
         };
         Ok(
-            if current(s, r, turn, s.generation)
-                && s.idle_task_source(r)?.is_none()
-                && read_count(s.mcp_db(), r, turn.actor)? < MAX_CALLS
-            {
+            if current(s, r, turn, s.generation) && s.idle_task_source(r)?.is_none() {
                 Some(account.epoch.clone())
             } else {
                 None
@@ -277,13 +273,10 @@ impl Github {
 
     pub(crate) fn read_offers(
         &self,
-        s: &Store,
+        _s: &Store,
         r: &Request,
-        worker: Actor,
+        _worker: Actor,
     ) -> Result<Vec<ReadTarget>> {
-        if read_count(s.mcp_db(), r, worker)? >= MAX_CALLS {
-            return Ok(Vec::new());
-        }
         let mut targets = Vec::new();
         for ((core, _), route) in &self.routes {
             if *core == r.core {
@@ -440,9 +433,6 @@ fn start_read(
     let correlation = serde_json::to_string(correlation)?;
     let tx = db.unchecked_transaction()?;
     let seq = read_count(&tx, r, turn.actor)?;
-    if seq >= MAX_CALLS {
-        return Ok(None);
-    }
     let source = serde_json::to_string(&turn)?;
     if tx.execute("INSERT INTO github_worker_reads VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULL) ON CONFLICT DO NOTHING",
             params![r.core,request,turn.actor,seq,generation,source,scope,correlation])? != 1 { return Ok(None); }
@@ -549,12 +539,11 @@ fn history_matching(
     worker: Actor,
     correlation: Option<&str>,
 ) -> Result<Option<Vec<WorkerReceipt>>> {
-    let mut q = db.prepare_cached("SELECT scope,correlation,result FROM github_worker_reads WHERE (core,request,worker)=(?1,?2,?3) AND (?5 IS NULL OR correlation=?5) ORDER BY seq LIMIT ?4")?;
+    let mut q = db.prepare_cached("SELECT scope,correlation,result FROM github_worker_reads WHERE (core,request,worker)=(?1,?2,?3) AND (?4 IS NULL OR correlation=?4) ORDER BY seq")?;
     let mut rows = q.query(params![
         r.core,
         serde_json::to_string(r)?,
         worker,
-        MAX_CALLS,
         correlation
     ])?;
     let mut history = Vec::new();

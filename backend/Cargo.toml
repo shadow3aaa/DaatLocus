@@ -28,4 +28,5 @@ toml = "0.8"
 rusqlite = { version = "0.37", features = ["bundled"] }
 ureq = { version = "3", features = ["json", "win-system-proxy"] }
 url = "2"
+uuid = "1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }

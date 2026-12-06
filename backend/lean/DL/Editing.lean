@@ -36,7 +36,7 @@ theorem hiddenSpec (s : State) (r : Request) : hidden s r = true ↔ superseded 
 theorem supersededExcluded {s r q descending} (old : superseded s q) :
     q ∉ priorRoots s r descending := by
   intro included
-  have root := (List.mem_filter.mp (List.mem_of_mem_take included)).1
+  have root := (List.mem_filter.mp included).1
   have visible := (List.mem_filter.mp root).2
   simp [(hiddenSpec s q).2 old] at visible
 
@@ -201,7 +201,8 @@ theorem noLateActions {d s t r p} (found : phase s r = some p) (dead : ¬ p.live
     fun c h ⟨_,g,_⟩ => blocked (h ▸ g.1)⟩
 
 theorem priorRootsBound (s : State) (r : Request) (descending : List Request) :
-    (priorRoots s r descending).length ≤ 12 := by simp [priorRoots,Adapter.priorTurns,Nat.min_le_left]
+    (priorRoots s r descending).length ≤ (activeRequests s r.core descending).length := by
+  exact List.length_filter_le _ _
 
 theorem replacementKeepsPrefix {s r n text b} (found : bodyAt s r n = some b) :
     replacement s r n text = some ((inputs s r).take n ++ [reviseBody b text]) := by
@@ -246,7 +247,8 @@ structure Contract (d : Device) : Prop where
     (∀ c, c.request = r → ¬ Enabled (model d) t (.issue c))
   keepsPrefix : ∀ {s r n text b}, bodyAt s r n = some b →
     replacement s r n text = some ((inputs s r).take n ++ [reviseBody b text])
-  contextLimit : ∀ s r descending, (priorRoots s r descending).length ≤ 12
+  contextLimit : ∀ s r descending,
+    (priorRoots s r descending).length ≤ (activeRequests s r.core descending).length
   historyExcludes : ∀ {s r q descending}, superseded s q → q ∉ priorRoots s r descending
   checkpoint : ∀ prefixState suffix, editFacts prefixState = [] →
     editFacts (suffix ++ prefixState) = editFacts suffix

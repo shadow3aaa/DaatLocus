@@ -36,11 +36,14 @@ pub(crate) fn goal_items(object: &Map<String, Value>) -> Result<&[Value]> {
 
 /// Some providers emit stringified batches when the text branch comes first.
 pub(crate) fn array_first(
-    max: usize,
+    max: Option<usize>,
     item: Value,
     single: impl IntoIterator<Item = Value>,
 ) -> Value {
-    let array = json!({"type":"array","minItems":1,"maxItems":max,"items":item});
+    let mut array = json!({"type":"array","minItems":1,"items":item});
+    if let Some(max) = max {
+        array["maxItems"] = json!(max);
+    }
     json!({"anyOf":std::iter::once(array).chain(single).collect::<Vec<_>>()})
 }
 
@@ -142,7 +145,7 @@ impl NativeCall {
 
 pub(crate) fn offer(wire: ProviderWire, offered: &Offers) -> Value {
     let mut definitions = if offered.router_dispatch {
-        let mut definitions = vec![(crate::native_router::ALIAS.into(), "Delegate one to 32 concrete subtasks whose results are needed for the current request. Pass a goal or an ordered array of goals. Do not dispatch placeholder or test tasks. If no work needs delegating, reply directly. This schedules internal work only; it cannot execute external tools.".into(), crate::native_router::schema())];
+        let mut definitions = vec![(crate::native_router::ALIAS.into(), "Delegate concrete subtasks whose results are needed for the current request. Pass a goal or an ordered array of goals. Do not dispatch placeholder or test tasks. If no work needs delegating, reply directly. This schedules internal work only; it cannot execute external tools.".into(), crate::native_router::schema())];
         if !offered.router_read.is_empty() {
             definitions.push((crate::native_router_read::ALIAS.into(), "Read one reference from this request's readable_links. Copy it exactly. Nested links are not expanded.".into(), crate::native_router_read::schema()));
         }
@@ -184,7 +187,7 @@ fn worker_definitions(offered: &Offers) -> Vec<(String, String, Value)> {
         definitions.push((crate::native_read::ALIAS.into(), "Read one known ID from this task's readable_thread_messages. Links are references, not expanded. A long message can have null text.".into(), crate::native_read::schema(&offered.thread_read)));
     }
     if offered.delegate {
-        definitions.push((crate::native_delegate::ALIAS.into(), "Delegate one focused goal or up to eight independent goals to new Workers. Use a single goal or an array; short titles are optional. You resume with the outcomes in goal order. Do not delegate to test tools or to send a message.".into(), crate::native_delegate::schema(crate::native_delegate::MAX_GOALS)));
+        definitions.push((crate::native_delegate::ALIAS.into(), "Delegate one focused goal or several independent goals to new Workers. Use a single goal or an array; short titles are optional. You resume with the outcomes in goal order. Do not delegate to test tools or to send a message.".into(), crate::native_delegate::schema()));
     }
     if offered.device.is_some() {
         definitions.push((device::TOOL_NAME.into(), "Run the single host-approved read-only device profile for this Worker task. Use an empty object, and only call if the current task needs this profile.".into(), parameters(&[])));
@@ -228,31 +231,54 @@ pub(crate) fn native_call(
     response: &Value,
     offered: &Offers,
 ) -> Result<Option<NativeCall>> {
+    Ok(native_calls(wire, response, offered, false)?.pop())
+}
+
+pub(crate) fn native_calls(
+    wire: ProviderWire,
+    response: &Value,
+    offered: &Offers,
+    batch: bool,
+) -> Result<Vec<NativeCall>> {
     let (calls, encoded) = wire_calls(wire, response)?;
     if calls.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     ensure!(
-        offered.any() && calls.len() == 1,
-        "A single offered native tool call is required"
+        offered.any() && (batch || calls.len() == 1),
+        "The reply contains native calls not allowed on this route"
     );
-    let (alias, args, call_id) = calls[0];
-    let alias = alias.as_str().context("Invalid native tool alias")?;
-    let args = if encoded {
-        serde_json::from_str::<StrictValue>(
-            args.as_str().context("Invalid native tool arguments")?,
-        )?
-        .0
-    } else {
-        args.clone()
-    };
-    ensure!(args.is_object(), "Tool arguments must be a JSON object");
-    parse_call(alias, args, call_id, offered)
+    let mut ids = std::collections::BTreeSet::new();
+    calls
+        .into_iter()
+        .map(|(alias, args, call_id)| {
+            let alias = alias.as_str().context("Invalid native tool alias")?;
+            let args = if encoded {
+                serde_json::from_str::<StrictValue>(
+                    args.as_str().context("Invalid native tool arguments")?,
+                )?
+                .0
+            } else {
+                args.clone()
+            };
+            ensure!(args.is_object(), "Tool arguments must be a JSON object");
+            let call = parse_call(alias, args, call_id, offered)?
+                .context("Missing native tool selection")?;
+            ensure!(
+                ids.insert(call.call_id().to_owned()),
+                "Duplicate Provider call ID in the same reply"
+            );
+            Ok(call)
+        })
+        .collect()
 }
 
 type WireCall<'a> = (&'a Value, &'a Value, &'a Value);
 
-fn wire_calls(wire: ProviderWire, response: &Value) -> Result<(Vec<WireCall<'_>>, bool)> {
+pub(crate) fn wire_calls(
+    wire: ProviderWire,
+    response: &Value,
+) -> Result<(Vec<WireCall<'_>>, bool)> {
     let mut calls = Vec::new();
     let mut encoded = true;
     match wire {
@@ -428,8 +454,7 @@ fn parse_call(
     }
     if alias == crate::native_delegate::ALIAS {
         ensure!(offered.delegate, "Worker delegation was not offered");
-        let (goals, titles) =
-            crate::native_delegate::parse(&args, crate::native_delegate::MAX_GOALS)?;
+        let (goals, titles) = crate::native_delegate::parse(&args)?;
         return Ok(Some(NativeCall::Delegate(
             goals,
             titles,
@@ -533,6 +558,7 @@ pub(crate) struct RejectedCall {
     binding: McpProviderBinding,
     pub call_id: String,
     alias: String,
+    assistant: Option<crate::assistant_history::Turn>,
 }
 
 impl RejectedCall {
@@ -544,7 +570,16 @@ impl RejectedCall {
             binding,
             call_id: id.into(),
             alias: alias.into(),
+            assistant: None,
         })
+    }
+
+    pub(crate) fn with_assistant(
+        mut self,
+        assistant: Option<crate::assistant_history::Turn>,
+    ) -> Self {
+        self.assistant = assistant;
+        self
     }
 
     pub(crate) fn can_report(
@@ -559,17 +594,28 @@ impl RejectedCall {
     }
 }
 
-pub(crate) fn append_rejection(messages: &mut Vec<Value>, call: &RejectedCall, failure: &Value) {
-    // Keep the original name and correlation, never resubmit the rejected arguments.
-    append_native_pair(
-        messages,
-        call.binding.wire,
-        &call.call_id,
-        &call.alias,
-        &json!({}),
-        failure,
-        true,
-    );
+pub(crate) fn append_rejection(
+    messages: &mut Vec<Value>,
+    call: &RejectedCall,
+    scope: &[u8; 32],
+    failure: &Value,
+) -> bool {
+    if let Some(assistant) = &call.assistant {
+        if !assistant.permits(&call.binding, scope, &call.call_id, &call.alias) {
+            return false;
+        }
+        assistant.append_scrubbed(messages);
+    } else {
+        append_call(
+            messages,
+            call.binding.wire,
+            &call.call_id,
+            &call.alias,
+            &json!({}),
+        );
+    }
+    append_result(messages, call.binding.wire, &call.call_id, failure, true);
+    true
 }
 
 /// Durable receipts are untrusted data, even inside native result blocks.
@@ -577,7 +623,10 @@ pub(crate) fn append_rejection(messages: &mut Vec<Value>, call: &RejectedCall, f
 pub(crate) fn append_native_history(
     messages: &mut Vec<Value>,
     binding: &McpProviderBinding,
+    scope: &[u8; 32],
     history: &[crate::mcp::WorkerReceipt],
+    journal: &[crate::assistant_history::Turn],
+    refusals: &std::collections::BTreeMap<String, String>,
 ) -> Result<()> {
     ensure!(
         history
@@ -585,48 +634,108 @@ pub(crate) fn append_native_history(
             .all(|row| row.correlation.binding.permits_history(binding)),
         "Native tool history cannot continue on an unverified Provider route"
     );
-    let mut ids = std::collections::BTreeSet::new();
+    let mut receipts = std::collections::BTreeMap::new();
     for row in history {
-        if !ids.insert(&row.correlation.call_id) {
-            continue;
+        receipts
+            .entry(row.correlation.call_id.as_str())
+            .or_insert(row);
+    }
+    let mut ordered = Vec::new();
+    for assistant in journal {
+        let calls = assistant.calls();
+        let batch = calls.len() > 1;
+        let mut observations = Vec::new();
+        for (id, alias) in calls {
+            let row = receipts.remove(id);
+            ensure!(
+                row.is_none_or(|row| row.alias == alias),
+                "Provider assistant reply does not match its tool receipt"
+            );
+            if let Some(row) = row {
+                observations.push((id, row.result.clone(), row.error, false));
+            } else if batch {
+                let refusal = refusals.get(id);
+                let result = match refusal {
+                    Some(detail) => json!({"executed":false,"error":detail}),
+                    None => {
+                        json!({"code":"outcome_unknown","message":"No verified receipt is available. Do not resend this call."})
+                    }
+                };
+                observations.push((id, result, true, refusal.is_some()));
+            }
         }
-        append_native_pair(
-            messages,
-            binding.wire,
-            &row.correlation.call_id,
-            &row.alias,
-            &row.arguments,
-            &row.result,
-            row.error,
-        );
+        if !observations.is_empty() {
+            ensure!(
+                assistant.permits(binding, scope, &assistant.call_id, &assistant.alias),
+                "Original Provider tool history cannot continue with changed credentials or route"
+            );
+            ordered.push((assistant, observations));
+        }
+    }
+    // Old receipts predate the local journal. Retain compatibility without
+    // fabricating reasoning or using displayed trace data as the wire reply.
+    for row in history {
+        if let Some(row) = receipts.remove(row.correlation.call_id.as_str()) {
+            append_call(
+                messages,
+                binding.wire,
+                &row.correlation.call_id,
+                &row.alias,
+                &row.arguments,
+            );
+            append_result(
+                messages,
+                binding.wire,
+                &row.correlation.call_id,
+                &row.result,
+                row.error,
+            );
+        }
+    }
+    for (assistant, observations) in ordered {
+        if observations.iter().any(|o| o.3) {
+            let scrubbed = observations
+                .iter()
+                .filter(|o| o.3)
+                .map(|o| o.0)
+                .collect::<std::collections::BTreeSet<_>>();
+            assistant.append_refusals(messages, |id| scrubbed.contains(id));
+        } else {
+            assistant.append(messages);
+        }
+        if binding.wire == ProviderWire::Messages {
+            let blocks = observations.into_iter().map(|(id, value, error, _)| json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})).collect::<Vec<_>>();
+            messages.push(json!({"role":"user","content":blocks}));
+        } else {
+            for (id, value, error, _) in observations {
+                append_result(messages, binding.wire, id, &value, error);
+            }
+        }
     }
     Ok(())
 }
 
-fn append_native_pair(
+fn append_call(messages: &mut Vec<Value>, wire: ProviderWire, id: &str, name: &str, args: &Value) {
+    messages.push(match wire {
+        ProviderWire::ChatCompletions => json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+        ProviderWire::Messages => json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":args}]}),
+        ProviderWire::Responses | ProviderWire::CodexEvents => json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
+    });
+}
+
+fn append_result(
     messages: &mut Vec<Value>,
     wire: ProviderWire,
     id: &str,
-    name: &str,
-    args: &Value,
     result: &Value,
     error: bool,
 ) {
     let output = result.to_string();
-    match wire {
-            ProviderWire::ChatCompletions => messages.extend([
-                json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
-                json!({"role":"tool","tool_call_id":id,"content":output}),
-            ]),
-            ProviderWire::Messages => messages.extend([
-                json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":args}]}),
-                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":error}]}),
-            ]),
-            ProviderWire::Responses | ProviderWire::CodexEvents => messages.extend([
-                json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
-                json!({"type":"function_call_output","call_id":id,"output":output}),
-            ]),
-        }
+    messages.push(match wire {
+        ProviderWire::ChatCompletions => json!({"role":"tool","tool_call_id":id,"content":output}),
+        ProviderWire::Messages => json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":error}]}),
+        ProviderWire::Responses | ProviderWire::CodexEvents => json!({"type":"function_call_output","call_id":id,"output":output}),
+    });
 }
 
 pub(crate) enum Shape {

@@ -138,6 +138,97 @@ theorem rejectionPairBound {candidate route used id}
     by_cases hroute : route = true <;> by_cases seen : original ∈ used <;>
       simp_all [rejectionContext]
 
+/-- Provider-native replay is not the trace and does not grant execution.
+    The adapter captures ordered wire items before dispatch. A separate
+    receipt ledger authorizes pairing, including an explicit unknown result.
+    The route key binds the wire, model, endpoint and current credential scope. -/
+structure AssistantSelection (Wire : Type) where
+  request : Request
+  actor : Actor
+  route : String
+  id : String
+  alias : String
+  original : List Wire
+
+def assistantReplay (row : AssistantSelection Wire) (request : Request) (actor : Actor)
+    (route id alias : String) (receipt : Bool) : Option (List Wire) :=
+  if receipt && row.request == request && row.actor == actor && row.route == route &&
+    row.id == id && row.alias == alias then some row.original else none
+
+theorem assistantReplayBound {Wire} {row : AssistantSelection Wire} {r actor route id alias receipt original}
+    (h : assistantReplay row r actor route id alias receipt = some original) :
+    receipt = true ∧ row.request = r ∧ row.actor = actor ∧ row.route = route ∧
+      row.id = id ∧ row.alias = alias ∧ original = row.original := by
+  simp [assistantReplay, Bool.and_eq_true, beq_iff_eq, and_assoc] at h
+  obtain ⟨received, requestEq, actorEq, routeEq, idEq, aliasEq, same⟩ := h
+  exact ⟨received, requestEq, actorEq, routeEq, idEq, aliasEq, same.symm⟩
+
+/-- Preserve ledger insertion order across tool families. An unpaired row
+    (e.g. a crash before dispatch) does not enter the Provider transcript. -/
+def orderedReplay (journal : List (AssistantSelection Wire))
+    (pair : AssistantSelection Wire → Option (List Wire)) := journal.filterMap pair
+
+theorem orderedReplayAppend (rows extra : List (AssistantSelection Wire)) pair :
+    orderedReplay (rows ++ extra) pair = orderedReplay rows pair ++ orderedReplay extra pair := by
+  simp [orderedReplay]
+
+/-- Only a completed selection on the still-owned task (and, for the Router,
+    its exact capture) can add to the local replay journal. -/
+def captureAssistant (complete owned current : Bool) : Bool := complete && owned && current
+
+namespace Batch
+
+/-- Interactive replies may select any ordered list of offered native calls.
+    Validation of every selection precedes execution. -/
+def admitted (interactive : Bool) (ids previous : List String) (valid : Bool) : Bool :=
+  valid && (interactive || ids.length ≤ 1) && decide ids.Nodup &&
+    ids.all (fun id => !previous.contains id)
+
+/-- Resume the next unattempted item only in the same generation and with an
+    owned, running turn. The queue is volatile; never rebuild it from
+    durable assistant text. The journal projects missing results as unknown. -/
+def next (current : Bool) (pending : List α) : Option (α × List α) :=
+  if current then match pending with
+    | call :: rest => some (call, rest)
+    | [] => none
+  else none
+
+/-- Effectful dispatch reuses its ordinary ownership and per-tool checks.
+    A pending batch is additionally fenced when its model configuration changes. -/
+def batchCurrent (generation actor lineage model : Bool) : Bool := generation && actor && lineage && model
+
+/-- A Provider which emits a batch must accept one original assistant message
+    followed by the complete, ordered result group on its own wire. -/
+structure ProviderBatchPort where
+  selected : List String → Prop
+  returned : List String → Prop
+  accepted : List String → Prop
+
+structure ProviderBatchAssumptions (port : ProviderBatchPort) : Prop where
+  acceptsCompleteGroup : ∀ ids, port.selected ids → port.returned ids → port.accepted ids
+
+inductive Observation (Receipt : Type) where
+  | result (value : Receipt) | refused (detail : String) | unknown
+
+def observe (receipt : Option α) (refusal : Option String) : Observation α :=
+  match receipt, refusal with
+  | some value, _ => .result value
+  | none, some detail => .refused detail
+  | none, none => .unknown
+
+theorem admittedDistinct {interactive ids previous valid}
+    (h : admitted interactive ids previous valid = true) : ids.Nodup := by
+  simp only [admitted, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact h.1.2
+
+theorem staleCannotRun (items : List α) : next false items = none := rfl
+
+theorem nextInOrder (call : α) (rest : List α) : next true (call :: rest) = some (call, rest) := rfl
+
+theorem missingIsUnknown : observe (none : Option α) none = .unknown := rfl
+
+end Batch
+
 inductive ProviderFailure where
   | http (status : Nat) | transientTransport | permanent
   deriving DecidableEq
@@ -209,6 +300,17 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   discovery : ∀ kind name, platform.providerConfigured kind name → ∃ models, platform.modelDiscovery kind name models
   credential : ∀ kind name, platform.providerConfigured kind name → platform.credentialValid kind name
   platformAssumption : platform = platform
+  assistantScoped : ∀ (row : AssistantSelection String) r actor route id alias receipt original,
+    assistantReplay row r actor route id alias receipt = some original →
+    receipt = true ∧ row.request = r ∧ row.actor = actor ∧ row.route = route ∧
+      row.id = id ∧ row.alias = alias ∧ original = row.original
+  assistantOrdered : ∀ (rows extra : List (AssistantSelection String)) pair,
+    orderedReplay (rows ++ extra) pair = orderedReplay rows pair ++ orderedReplay extra pair
+  assistantCaptureCurrent : ∀ complete owned current, captureAssistant complete owned current = true →
+    complete = true ∧ owned = true ∧ current = true
+  admittedBatchDistinct : ∀ interactive ids previous valid, Batch.admitted interactive ids previous valid = true → ids.Nodup
+  orderedBatch : ∀ (call : String) rest, Batch.next true (call :: rest) = some (call, rest)
+  staleBatch : ∀ (items : List String), Batch.next false items = none
 
 theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   fun _ _ _ _ => finalTextUnchanged, bareEofIsNotCompletion,
@@ -225,6 +327,12 @@ theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   by intros; unfold previewAttachment; split <;> simp_all,
   platform.discoveryAvailable,
   platform.credentialAvailable,
-  rfl⟩
+  rfl,
+  fun _ _ _ _ _ _ _ _ => assistantReplayBound,
+  orderedReplayAppend,
+  by intros; simp_all [captureAssistant, Bool.and_eq_true],
+  fun _ _ _ _ => Batch.admittedDistinct,
+  Batch.nextInOrder,
+  Batch.staleCannotRun⟩
 
 end DL.Native

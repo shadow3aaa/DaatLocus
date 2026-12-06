@@ -170,7 +170,7 @@ impl Fixture {
             .terminal
             .as_ref()
             .unwrap()
-            .access(&self.store.kernel, CORE, &[])
+            .access(self.store.mcp_db(), &self.store.kernel, CORE, &[])
             .unwrap();
         let issued = self
             .store
@@ -243,6 +243,44 @@ fn runtime_reads() -> Vec<PathBuf> {
 }
 
 #[test]
+#[ignore = "requires native sandbox with PTY and a built DL_TEST_BASH_IMAGE"]
+fn read_only_workdir_preserves_native_permissions() {
+    // DL.Terminal.HostWorkdirAssumption.readOnlyStartup: native sandbox and
+    // PTY launch must preserve the initial cwd, including for nested shells.
+    // Wrong relative I/O, a write outside, or losing writes inside refutes it.
+    let mut fixture = Fixture::new();
+    let outside = fixture.work.parent().unwrap().join("read only cwd");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("input.txt"), "external-cwd\n").unwrap();
+    let command = r#"
+        IFS= read -r line < input.txt || exit 50
+        printf 'parent:%s\n' "$line"
+        "$BASH" -c 'IFS= read -r line < input.txt && printf "nested:%s\n" "$line"' || exit 51
+        if (printf changed > input.txt); then exit 52; fi
+        printf 'workspace writable\n' > ../project/from-external-cwd.txt || exit 53
+    "#;
+    for workdir in [&outside, Path::new("../read only cwd")] {
+        for tty in [false, true] {
+            let grant_check = fixture.work.join("from-external-cwd.txt");
+            fixture.call("bash", json!({"cmd":command,"workdir":workdir,"tty":tty}));
+            let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
+            assert_eq!(out.exit_code, Some(0), "tty={tty}: {out:?}");
+            assert!(out.output.contains("parent:external-cwd"), "{out:?}");
+            assert!(out.output.contains("nested:external-cwd"), "{out:?}");
+            assert_eq!(
+                fs::read_to_string(outside.join("input.txt")).unwrap(),
+                "external-cwd\n"
+            );
+            assert_eq!(
+                fs::read_to_string(&grant_check).unwrap(),
+                "workspace writable\n"
+            );
+            fs::remove_file(grant_check).unwrap();
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires native sandbox with PTY, a built DL_TEST_BASH_IMAGE and Git on the host PATH"]
 fn host_path_resolves_external_commands_in_both_transports() {
     // DL.Terminal.HostCommandAssumption.hostCommandRuns: a real host executable
@@ -306,5 +344,40 @@ fn confined_pty_relays_native_input_and_bundle_output() {
     assert_eq!(
         fs::read_to_string(fixture.work.join("nested cwd/created.txt")).unwrap(),
         "written"
+    );
+}
+
+#[test]
+#[ignore = "requires the platform sandbox and a built DL_TEST_BASH_IMAGE"]
+fn native_pipe_drain_relays_a_large_burst_without_claiming_false_eof() {
+    // DL.Terminal.PlatformAssumptions.drainTruthful: observe the real native
+    // stdout pipe, sandboxed applet and supervisor's observed exit/drain.
+    // A successful complete drain whose exported bytes differ is a refutation.
+    let mut fixture = Fixture::new();
+    let data = format!(
+        "{}{}\n",
+        "x".repeat(CHUNK - 1),
+        "终端 output\n".repeat(8192)
+    );
+    fs::write(fixture.work.join("long-output"), data.as_bytes()).unwrap();
+    let launch = fixture.call("bash", json!({"cmd":"command cat long-output"}));
+    let id = launch["output_id"].as_str().unwrap();
+    fixture.output_when(|out| out.status == TerminalStatus::Exited);
+    let mut observed = String::new();
+    let mut cursor = 0;
+    loop {
+        let page = fixture.terminal.read_owner(CORE, id, cursor).unwrap();
+        assert_eq!(page.exit_code, Some(0));
+        assert!(!page.output_incomplete, "native drain did not finish");
+        observed.push_str(&page.output);
+        cursor = page.next_output_cursor;
+        if !page.has_more_output {
+            break;
+        }
+    }
+    assert_eq!(observed.len(), data.len());
+    assert!(
+        observed == data,
+        "native relay did not capture the exact burst"
     );
 }

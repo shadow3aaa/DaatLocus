@@ -478,7 +478,6 @@ theorem verified : Contract := by
 namespace Channel
 
 def maxChannels : Nat := 32
-def maxCalls : Nat := 32
 def maxNameBytes : Nat := 96
 def maxPostBytes : Nat := 4096
 def pageSize : Nat := 8
@@ -600,8 +599,8 @@ theorem retireSubscriptions (s : State) (core actor : Actor) (ids : List Id) (oc
     rw [ih, leaveSubscriptions]
     by_cases here : id = head <;> by_cases later : id ∈ tail <;> simp [put, here, later]
 
-def offered (foreground online owned interactive : Bool) (used : Nat) : Bool :=
-  foreground && online && owned && interactive && used < maxCalls
+def offered (foreground online owned interactive : Bool) : Bool :=
+  foreground && online && owned && interactive
 
 def commit (current offered reserved : Bool) : Bool := current && offered && reserved
 

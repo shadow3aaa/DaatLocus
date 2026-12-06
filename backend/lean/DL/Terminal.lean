@@ -82,9 +82,45 @@ inductive Binding where
   | general
   deriving DecidableEq
 
-def workspace (generalRoot : String) (core : Nat) : Binding → String
-  | .folder path => path
-  | .general => generalRoot ++ "/workspace-" ++ toString core
+/-- Opaque UUIDv4 allocated by the host. It is never derived from a Core ID. -/
+abbrev WorkspaceId := Fin (2 ^ 128)
+abbrev WorkspaceBindings := Nat → Option WorkspaceId
+
+def workspace (generalRoot : String) (uuidName : WorkspaceId → String)
+    (assigned : Option WorkspaceId) : Binding → Option String
+  | .folder path => some path
+  | .general => assigned.map (fun id => generalRoot ++ "/workspace-" ++ uuidName id)
+
+/-- Allocated on first use, with an atomic exclusive directory creation before
+    storing the identifier in the local database. A collision is never adopted.
+    Database failure does not make an unbound directory a valid workspace.
+    On reopen use the stored identifier; a fresh database (including each new
+    in-memory backend) begins with no bindings. Portable exports omit them.
+    An existing binding must still resolve to its own canonical directory. -/
+def assignWorkspace (rows : WorkspaceBindings) (core : Nat) (candidate : WorkspaceId)
+    (created committed : Bool) : WorkspaceBindings :=
+  if created && committed && (rows core).isNone then
+    fun key => if key = core then some candidate else rows key
+  else rows
+
+theorem assignedWorkspaceStable (rows : WorkspaceBindings) (core : Nat) (old candidate : WorkspaceId)
+    (created committed : Bool) (bound : rows core = some old) :
+    assignWorkspace rows core candidate created committed = rows := by
+  simp [assignWorkspace, bound]
+
+inductive Workdir where
+  | absolute (path : String)
+  | relative (path : String)
+  | ambiguous -- e.g. a Windows drive-relative or root-relative path
+
+def selectWorkdir (root : String) (join : String → String → String) : Option Workdir → Option String
+  | none => some root
+  | some (.absolute path) => some path
+  | some (.relative path) => some (join root path)
+  | some .ambiguous => none
+
+def workdirDescription : String :=
+  "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory accessible under the current sandbox policy. This does not change write permissions."
 
 def withinLiveLineage (cancelled : List Bool) : Bool := !cancelled.any id
 
@@ -103,8 +139,8 @@ inductive Recovery where | consultModel | unknown
 def recover (registered receipt : Bool) : Recovery :=
   if registered && !receipt then .unknown else .consultModel
 
-/-- Cursors are independent of consumption and are never changed by reading.
-    Report the discarded prefix separately; a future cursor is invalid. -/
+/-- Read the next contiguous byte window, never a suffix that skips the cursor.
+    For new host archives the oldest offset is zero. -/
 def readWindow (oldest endIndex cursor limit : Nat) : Option (Nat × Nat × Nat) :=
   if cursor > endIndex then none else
     let start := max oldest cursor
@@ -117,10 +153,52 @@ structure Output where
 def observe (output : Output) (cursor limit : Nat) :=
   (readWindow output.oldest output.endIndex cursor limit, output)
 
-/-- Model results retain the latest bounded suffix of unread output even at exit. -/
-def modelWindow (output : Output) (cursor limit : Nat) : Nat × Nat × Nat :=
-  let start := max (max output.oldest cursor) (output.endIndex - limit)
-  (start, output.endIndex, start - cursor)
+def pageBytes : Nat := 16 * 1024
+
+def archiveRead (requester owner : Owner) (interactive : Bool) : Bool :=
+  interactive && requester == owner
+
+def ownerRead (core : Nat) (owner : Owner) (foreground active : Bool) : Bool :=
+  foreground && active && core == owner.core
+
+/-- The archive branch requires the output ID and cursor and forbids all
+    live-session interaction fields. -/
+def explicitRead (id : Bool) (cursor : Option Nat) (hasInteraction : Bool) : Bool :=
+  id && cursor.isSome && !hasInteraction
+
+theorem archiveReadScoped {requester owner interactive}
+    (h : archiveRead requester owner interactive = true) : requester = owner :=
+  beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+
+theorem ownerReadScoped {core owner foreground active}
+    (h : ownerRead core owner foreground active = true) : core = owner.core :=
+  beq_iff_eq.mp (Bool.and_eq_true_iff.mp h).2
+
+theorem explicitReadNeverWrites (id : Bool) (cursor : Option Nat) : explicitRead id cursor true = false := by
+  simp [explicitRead]
+
+theorem archivePageNoSkip {last cursor} (h : cursor ≤ last) :
+    readWindow 0 last cursor pageBytes = some (cursor, min last (cursor + pageBytes), 0) := by
+  simp [readWindow, Nat.not_lt.mpr h]
+
+/-- Text display may leave an incomplete UTF-8 prefix for the next page.
+    Advance only through the bytes actually converted, not through lookahead. -/
+def nextTextCursor (start stop pendingUtf8 : Nat) : Nat := start + (stop - start - pendingUtf8)
+
+theorem textCursorBound {start stop pending} (h : start ≤ stop) :
+    start ≤ nextTextCursor start stop pending ∧ nextTextCursor start stop pending ≤ stop := by
+  unfold nextTextCursor
+  omega
+
+/-- The file transport reports the number of bytes accepted. On failure retain
+    only the verified contiguous prefix, and count later observed bytes as lost. -/
+def captured (stored missing accepted observed : Nat) : Nat × Nat :=
+  if missing = 0 then (stored + min accepted observed, observed - accepted)
+  else (stored, missing + observed)
+
+theorem gapNeverExtendsPrefix {stored missing accepted observed}
+    (gap : missing ≠ 0) : (captured stored missing accepted observed).1 = stored := by
+  simp [captured, gap]
 
 def launchArgs (command : String) : List String := ["--dl-command-bundle", command]
 
@@ -146,25 +224,33 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    bundle and runtime paths cannot be written; other ordinary files are
    readable and executable subject to OS permissions. Native network
    restrictions are unchanged.
-   The staged bundle is a read-only dependency; cwd is canonical and under
-   that workspace. Existing application data may not overlap the workspace
-   or runtime grants. For host-read launches the shell prepends its own bundle
+    The staged bundle is a read-only dependency. Revalidate the canonical
+    workspace binding, resolve the selected workdir to an existing canonical
+    directory without shell expansion, then admit it under the same sandbox
+    policy. The launch directory never contributes a grant. Existing application
+    data may not overlap the workspace or runtime grants. For host-read launches
+    the shell prepends its own bundle
    to the forwarded PATH in native search order. Scoped device launches still
    use only the bundle initially. Source is a single operand, never an option.
    No plain or alternate executable launch is tried.
 
    Each successful Issue is allowed one dispatch, outside the single writer.
-   Output is a bounded byte tail, with stdout/stderr in observed order; result
-   text is lossy UTF-8. A yield deadline is not exit. A supervisor exit gets
+    Output is written as bytes in observed stdout/stderr order, in a private
+    temporary host archive scoped to the backend lifetime, with a separate
+    opaque ID not usable for input. No terminal/child inherits the file handle
+    or receives a writable grant for it. Text pages replace invalid UTF-8 but
+    do not split valid UTF-8; exports stream the exact stored bytes. An I/O gap
+    is explicit. A yield deadline is not exit. A supervisor exit gets
    a bounded drain interval, with incompleteness recorded, and never asserts
    that all descendants exited. Cancellation requests stop, not success.
    The reserved basename/argv entry carries only an opaque command operand;
    it sets the initial PATH before the requested source runs. A
    spawned process with a lost receipt is not evidence of failure to start.
 
-   Limits: 16 terminal calls per actor request, 16 owned handles globally,
-   64 KiB per output tail and 16 KiB of output per model result. Ended handles
-   may be evicted for capacity; old IDs are never rebound. Suspend, changes
+     No cumulative call quota. Limits: 16 owned process handles globally and
+    16 KiB per output page, not a total log size. Ended handles may be evicted
+    without revoking archive reads. Device receipts stay bounded and do
+    not expose an interactive archive ID. Old IDs are never rebound. Suspend, changes
    to the admitted conversation and cancellation of any job in the launch's
    ancestry fence the handle and request stop. Missing owner jobs fail closed.
    Ordinary pipe launches have closed stdin; PTY launches require native
@@ -174,13 +260,14 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    A busy interaction is refused. A per-process writer accepts at most one
    outstanding submission, which can remain pending after the call yields;
    a failed write can be partial and must not be retried by the executor.
-   Model observations consume their own cursor, with truncation, independently
-   of the live owner's output snapshots. On exit only the observed exit status
-   is returned, not a continuation ID, including when it is still draining.
+    Implicit model observations advance only through bytes returned. Explicit
+    reads at a byte cursor do not advance the live cursor, and bypass process
+    lease and workspace admission because they never touch the process. On
+    exit or during drain, output IDs remain available but input IDs do not.
    Report incomplete output at a deadline during drain. The wait deadline
    never stops a process. Retain capacity for native I/O not yet retired.
-   The host may inspect a bounded output snapshot for a currently authorized
-   conversation independently of model calls, including after a process exits.
+    The host may inspect a bounded output page for an active conversation
+    independently of model calls, including after a process exits.
    A Windows PTY is attached by the confined broker with non-inherited pipe
    handles. Its separate diagnostics pipe carries startup and child-exit
    observations that the PTY output cannot supply. Exit of the broker without
@@ -217,6 +304,20 @@ structure FeatureSpec (port : Sandbox.NativePort) : Prop where
   processObservationNotError : ∀ phase inputFailed, phase ≠ .failed →
     resultFailed phase false inputFailed = false
   inputSubmissionError : ∀ phase, resultFailed phase true true = true
+  workdirKeepsPolicy : ∀ host p (cmd : Sandbox.Invocation) directory a b,
+    Sandbox.compile host p cmd = .ok a →
+    Sandbox.compile host p { cmd with directory := directory } = .ok b →
+    a.grants = b.grants ∧ a.exclusions = b.exclusions ∧ a.hostReads = b.hostReads
+  workspaceRequiresBinding : ∀ root uuidName, workspace root uuidName none .general = none
+  workspaceNeverAdopts : ∀ rows core candidate committed,
+    assignWorkspace rows core candidate false committed = rows
+  workspaceBindingStable : ∀ rows core old candidate created committed, rows core = some old →
+    assignWorkspace rows core candidate created committed = rows
+  archiveScoped : ∀ requester owner interactive, archiveRead requester owner interactive = true → requester = owner
+  ownerArchiveScoped : ∀ core owner foreground active, ownerRead core owner foreground active = true → core = owner.core
+  sequentialArchivePage : ∀ last cursor, cursor ≤ last →
+    readWindow 0 last cursor pageBytes = some (cursor, min last (cursor + pageBytes), 0)
+  cursorReadOnly : ∀ id cursor, explicitRead id cursor true = false
 
 /-- A real transport must start the embedded binary under the selected
     platform sandbox, with a usable runtime and the bundle visible to nested
@@ -253,6 +354,15 @@ structure PlatformAssumptions (io : NativeIo) : Prop where
   exitTruthful : ∀ handle tty exit, io.attached handle tty →
     io.reportedExit handle exit → io.shellExit handle exit
 
+/-- The anonymous/unshareable archive is held by the host only. It is not
+    reachable by a sandboxed child through a pathname or inherited descriptor. -/
+structure ArchivePort where
+  childCanOpen : Nat → Prop
+  hostPrivate : Nat → Prop
+
+structure ArchiveAssumptions (port : ArchivePort) : Prop where
+  noChildAccess : ∀ archive, port.hostPrivate archive → ¬ port.childCanOpen archive
+
 /-- Host-read launches resolve and execute a host PATH entry through both
     native transports, including a nested shell and external pipeline. This
     crosses environment forwarding, Rubash lookup and native process launch;
@@ -261,12 +371,23 @@ structure HostCommandAssumption where
   observed : Bool → Prop
   hostCommandRuns : ∀ tty, observed tty
 
+/-- Selecting a readable directory outside the writable workspace works at
+    native launch, even on systems that restrict subsequent `chdir`. Relative
+    I/O resolves there, including in an inheriting nested shell, without
+    gaining writes there or losing the original workspace write grant. -/
+structure HostWorkdirAssumption where
+  observed : Bool → Prop
+  readOnlyStartup : ∀ tty, observed tty
+
 theorem verified (port : Sandbox.NativePort) (sandbox : Sandbox.FeatureSpec port)
     (commands : CommandRuntime.FeatureSpec) : FeatureSpec port := by
   refine ⟨sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
     fun s o => sandbox.stopNotExit .cancel o (by decide) s, ?_, fun _ => rfl, rfl,
     ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_,
-    exitIsObservation, failedSubmissionIsError⟩
+    exitIsObservation, failedSubmissionIsError, fun _ _ _ _ _ _ => Sandbox.samePolicy,
+    fun _ _ => rfl, fun _ _ _ _ => rfl, assignedWorkspaceStable,
+    fun _ _ _ => archiveReadScoped, fun _ _ _ _ => ownerReadScoped,
+    fun _ _ => archivePageNoSkip, explicitReadNeverWrites⟩
   · intro host
     exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
   · intro who h yes

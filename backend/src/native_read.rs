@@ -8,7 +8,6 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "read_thread_message";
-const LIMIT: usize = 8;
 const MAX_TEXT_BYTES: usize = 8192;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_thread_reads(
  core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,
@@ -61,7 +60,6 @@ pub(crate) fn known_links(
     for link in std::iter::once(&job.body)
         .chain(&job.inbox)
         .flat_map(|body| &body.thread_refs)
-        .take(LIMIT)
     {
         let valid = match who {
             ThreadPrincipal::Worker(_) => matches!(link, ThreadLink::Message(id) if valid(id.0)),
@@ -76,15 +74,6 @@ pub(crate) fn known_links(
         }
     }
     Ok(out)
-}
-
-pub(crate) fn available(db: &Connection, r: &Request, w: Actor) -> Result<bool> {
-    let count: usize = db.query_row(
-        "SELECT count(*) FROM native_thread_reads WHERE (core,request,worker)=(?1,?2,?3)",
-        params![r.core, serde_json::to_string(r)?, w],
-        |row| row.get(0),
-    )?;
-    Ok(count < LIMIT)
 }
 
 /// The caller holds the current Worker turn and the SQLite writer transaction.
@@ -104,7 +93,7 @@ pub(crate) fn stage(
     let count = db.execute(
         "INSERT INTO native_thread_reads
         SELECT ?1,?2,?3,count(*)+1,?4,?5,?6 FROM native_thread_reads
-        WHERE (core,request,worker)=(?1,?2,?3) HAVING count(*) < ?7
+        WHERE (core,request,worker)=(?1,?2,?3)
         ON CONFLICT(core,request,worker,correlation) DO NOTHING",
         params![
             r.core,
@@ -112,8 +101,7 @@ pub(crate) fn stage(
             w,
             serde_json::to_string(&selection.correlation)?,
             selection.message.0,
-            true,
-            LIMIT
+            true
         ],
     )?;
     Ok(count == 1)
@@ -131,9 +119,9 @@ pub(crate) fn receipts(
     };
     let mut select = db.prepare_cached(
         "SELECT correlation,message,readable FROM native_thread_reads
-        WHERE (core,request,worker)=(?1,?2,?3) ORDER BY ordinal LIMIT ?4",
+        WHERE (core,request,worker)=(?1,?2,?3) ORDER BY ordinal",
     )?;
-    let mut rows = select.query(params![r.core, serde_json::to_string(r)?, w, LIMIT])?;
+    let mut rows = select.query(params![r.core, serde_json::to_string(r)?, w])?;
     let mut receipts = Vec::new();
     while let Some(row) = rows.next()? {
         let message = ThreadMessageId(row.get(1)?);

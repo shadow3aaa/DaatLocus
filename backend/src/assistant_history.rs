@@ -1,0 +1,234 @@
+//! Local Provider continuation journal. It is neither a timeline nor a tool ledger.
+use crate::{Actor, Request, agent_tool::McpProviderBinding, provider_auth::ProviderWire};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_assistant_turns(
+    seq INTEGER PRIMARY KEY, core INTEGER NOT NULL, request TEXT NOT NULL, actor INTEGER NOT NULL,
+    call_id TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(core,request,actor,call_id));
+    CREATE INDEX IF NOT EXISTS native_assistant_order ON native_assistant_turns(core,request,actor,seq);
+    CREATE TABLE IF NOT EXISTS native_batch_refusals(
+        core INTEGER NOT NULL, request TEXT NOT NULL, actor INTEGER NOT NULL, call_id TEXT NOT NULL,
+        detail TEXT NOT NULL, PRIMARY KEY(core,request,actor,call_id)) WITHOUT ROWID;";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Turn {
+    binding: McpProviderBinding,
+    scope: [u8; 32],
+    pub(crate) call_id: String,
+    pub(crate) alias: String,
+    items: Vec<Value>,
+}
+
+impl Turn {
+    pub(crate) fn capture(
+        binding: McpProviderBinding,
+        scope: [u8; 32],
+        call_id: String,
+        alias: String,
+        response: &Value,
+    ) -> Option<Self> {
+        let items = match binding.wire {
+            ProviderWire::ChatCompletions => {
+                let source = &response["choices"][0]["message"];
+                let calls = source["tool_calls"].as_array()?.iter().map(|call| json!({
+                    "id":call["id"],"type":"function","function":{
+                        "name":call["function"]["name"],"arguments":call["function"]["arguments"]
+                    }
+                })).collect::<Vec<_>>();
+                let mut message =
+                    json!({"role":"assistant","content":source["content"],"tool_calls":calls});
+                if let Some(value @ Value::String(_)) = source.get("reasoning_content") {
+                    message["reasoning_content"] = value.clone();
+                }
+                vec![message]
+            }
+            ProviderWire::Messages => {
+                let content = response["content"]
+                    .as_array()?
+                    .iter()
+                    .filter(|block| {
+                        matches!(
+                            block["type"].as_str(),
+                            Some("thinking" | "redacted_thinking" | "text" | "tool_use")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                vec![json!({"role":"assistant","content":content})]
+            }
+            ProviderWire::Responses | ProviderWire::CodexEvents => response["output"]
+                .as_array()?
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("reasoning" | "message" | "function_call")
+                    )
+                })
+                .cloned()
+                .collect(),
+        };
+        let turn = Self {
+            binding,
+            scope,
+            call_id,
+            alias,
+            items,
+        };
+        turn.matches_call().then_some(turn)
+    }
+
+    fn matches_call(&self) -> bool {
+        self.calls().first() == Some(&(self.call_id.as_str(), self.alias.as_str()))
+    }
+
+    pub(crate) fn calls(&self) -> Vec<(&str, &str)> {
+        match self.binding.wire {
+            ProviderWire::ChatCompletions => self
+                .items
+                .first()
+                .and_then(|m| m["tool_calls"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|call| Some((call["id"].as_str()?, call["function"]["name"].as_str()?)))
+                .collect(),
+            ProviderWire::Messages => self
+                .items
+                .first()
+                .and_then(|m| m["content"].as_array())
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "tool_use")
+                .filter_map(|call| Some((call["id"].as_str()?, call["name"].as_str()?)))
+                .collect(),
+            ProviderWire::Responses | ProviderWire::CodexEvents => self
+                .items
+                .iter()
+                .filter(|item| item["type"] == "function_call")
+                .filter_map(|call| Some((call["call_id"].as_str()?, call["name"].as_str()?)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn permits(
+        &self,
+        binding: &McpProviderBinding,
+        scope: &[u8; 32],
+        id: &str,
+        alias: &str,
+    ) -> bool {
+        self.binding.permits_history(binding)
+            && &self.scope == scope
+            && self.call_id == id
+            && self.alias == alias
+            && self.matches_call()
+    }
+
+    pub(crate) fn append(&self, messages: &mut Vec<Value>) {
+        messages.extend(self.items.iter().cloned());
+    }
+
+    /// The correction path never feeds rejected input back to the Provider.
+    pub(crate) fn append_scrubbed(&self, messages: &mut Vec<Value>) {
+        self.append_refusals(messages, |id| id == self.call_id);
+    }
+
+    pub(crate) fn append_refusals(&self, messages: &mut Vec<Value>, scrub: impl Fn(&str) -> bool) {
+        let mut items = self.items.clone();
+        match self.binding.wire {
+            ProviderWire::ChatCompletions => {
+                for call in items[0]["tool_calls"].as_array_mut().into_iter().flatten() {
+                    if call["id"].as_str().is_some_and(&scrub) {
+                        call["function"]["arguments"] = json!("{}");
+                    }
+                }
+            }
+            ProviderWire::Messages => {
+                for call in items[0]["content"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| {
+                        item["type"] == "tool_use" && item["id"].as_str().is_some_and(&scrub)
+                    })
+                {
+                    call["input"] = json!({});
+                }
+            }
+            ProviderWire::Responses | ProviderWire::CodexEvents => {
+                for call in items.iter_mut().filter(|item| {
+                    item["type"] == "function_call" && item["call_id"].as_str().is_some_and(&scrub)
+                }) {
+                    call["arguments"] = json!("{}");
+                }
+            }
+        }
+        messages.extend(items);
+    }
+}
+
+pub(crate) fn refuse(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+    id: &str,
+    detail: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO native_batch_refusals VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+        params![
+            request.core,
+            serde_json::to_string(request)?,
+            actor,
+            id,
+            detail
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn refusals(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut query = db.prepare_cached(
+        "SELECT call_id,detail FROM native_batch_refusals WHERE (core,request,actor)=(?1,?2,?3)",
+    )?;
+    let rows = query.query_map(
+        params![request.core, serde_json::to_string(request)?, actor],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn record(db: &Connection, request: &Request, actor: Actor, turn: &Turn) -> Result<()> {
+    db.execute("INSERT INTO native_assistant_turns(core,request,actor,call_id,body) VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(core,request,actor,call_id) DO NOTHING",
+        params![request.core, serde_json::to_string(request)?, actor, turn.call_id, serde_json::to_string(turn)?])?;
+    Ok(())
+}
+
+pub(crate) fn journal(db: &Connection, request: &Request, actor: Actor) -> Result<Vec<Turn>> {
+    let mut query = db.prepare_cached(
+        "SELECT call_id,body FROM native_assistant_turns
+        WHERE (core,request,actor)=(?1,?2,?3) ORDER BY seq",
+    )?;
+    let mut rows = query.query(params![
+        request.core,
+        serde_json::to_string(request)?,
+        actor
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let turn: Turn = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        ensure!(
+            row.get::<_, String>(0)? == turn.call_id && turn.matches_call(),
+            "Invalid Provider assistant journal row"
+        );
+        out.push(turn);
+    }
+    Ok(out)
+}

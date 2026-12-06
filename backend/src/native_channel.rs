@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "thread";
 const MAX_CHANNELS: usize = 32;
-const MAX_CALLS: usize = 32;
 const MAX_NAME: usize = 96;
 const MAX_POST: usize = 4096;
 const PAGE: u32 = 8;
@@ -107,14 +106,6 @@ pub(crate) fn trace_arguments(raw: &str) -> String {
     };
     fields.retain(|name, _| matches!(name.as_str(), "action" | "name" | "channel_id" | "after"));
     args.to_string()
-}
-
-pub(crate) fn available(db: &Connection, r: &Request, actor: Actor) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT count(*) < ?4 FROM native_channel_calls WHERE core=?1 AND request=?2 AND actor=?3",
-        params![r.core, serde_json::to_string(r)?, actor, MAX_CALLS],
-        |row| row.get(0),
-    )?)
 }
 
 /// DL.Thread.Channel.recent: at most MAX_CHANNELS bounded index seeks, then
@@ -214,9 +205,6 @@ pub(crate) fn stage(
         access.core == core && (actor == core || access.belongs(actor)),
         "Channel Actor is outside the session"
     );
-    if !available(db, r, actor)? {
-        return Ok(Commit::Rejected("Channel tool limit reached for this task"));
-    }
     let request = serde_json::to_string(r)?;
     let claimed = db.execute(
         "INSERT INTO native_channel_calls(core,request,actor,call_id,correlation,arguments,receipt)
@@ -340,9 +328,9 @@ pub(crate) fn stage(
 pub(crate) fn receipts(db: &Connection, r: &Request, actor: Actor) -> Result<Vec<WorkerReceipt>> {
     let mut query = db.prepare_cached(
         "SELECT correlation,arguments,receipt FROM native_channel_calls
-        WHERE core=?1 AND request=?2 AND actor=?3 ORDER BY id LIMIT ?4",
+        WHERE core=?1 AND request=?2 AND actor=?3 ORDER BY id",
     )?;
-    let mut rows = query.query(params![r.core, serde_json::to_string(r)?, actor, MAX_CALLS])?;
+    let mut rows = query.query(params![r.core, serde_json::to_string(r)?, actor])?;
     let mut receipts = Vec::new();
     while let Some(row) = rows.next()? {
         let (result, error) = match serde_json::from_str(&row.get::<_, String>(2)?)? {

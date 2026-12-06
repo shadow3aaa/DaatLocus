@@ -4,8 +4,6 @@ import DL.AgentAutoReview
 namespace DL.AgentGithubWrite
 
 def alias : String := "github_write_draft"
-def maxCalls : Nat := 4
-def maxPending : Nat := 16
 def maxText : Nat := 4096
 def maxTitle : Nat := 256
 def maxBranch : Nat := 240
@@ -86,9 +84,9 @@ structure Proposal where
   workspace : Option String := none
   deriving DecidableEq
 
-def admits (p : Proposal) (live interactive bound unique : Bool) (used pending : Nat) : Bool :=
+def admits (p : Proposal) (live interactive bound unique : Bool) : Bool :=
   live && interactive && bound && unique && p.target.core == p.request.core &&
-    AgentMcp.WorkerNative.child p.request && valid p.operation && used < maxCalls && pending < maxPending
+    AgentMcp.WorkerNative.child p.request && valid p.operation
 
 def workspaceMatches (p : Proposal) (current : Option String) : Bool :=
   match p.operation with
@@ -98,6 +96,32 @@ def workspaceMatches (p : Proposal) (current : Option String) : Bool :=
 inductive Status where
   | pending | rejected | issued | notSent | confirmed | unknown
   deriving DecidableEq
+
+/-- Seek by immutable descending draft ID within the selected view. A status
+    change may move that row between views, but does not move any other row. -/
+def pageSize : Nat := 32
+
+/-- Stale proposals still need a possible dismissal, but never become
+    approvable merely by appearing in this view. -/
+def inReviewQueue (status : Status) : Bool := status == .pending
+
+def pageMember (reviewQueue pendingView : Bool) (before : Option Nat) (id : Nat) : Bool :=
+  reviewQueue == pendingView && before.all (fun boundary => decide (id < boundary))
+
+theorem pageExclusive {reviewQueue pendingView before id}
+    (h : pageMember reviewQueue pendingView (some before) id = true) : id < before := by
+  simpa using (Bool.and_eq_true_iff.mp h).2
+
+def nextBefore (descendingMatches : List Nat) : Option Nat :=
+  if pageSize < descendingMatches.length then descendingMatches[pageSize - 1]? else none
+
+theorem nextNeedsAnotherRow {ids cursor} (h : nextBefore ids = some cursor) : pageSize < ids.length := by
+  unfold nextBefore at h
+  split at h <;> simp_all
+
+theorem pageDoesNotRepeatBoundary (queued selected : Bool) (id : Nat) :
+    pageMember queued selected (some id) id = false := by
+  simp [pageMember]
 
 structure Row where
   proposal : Proposal

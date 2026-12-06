@@ -26,13 +26,29 @@ def page (s : Router) (generation : Nat) (r : Request) (src : Turn) : Option (Ro
     some ({ s with epoch := b.epoch, backlog := s.backlog.drop batchLimit, active := some b },
       b, ⟨r.core, generation, r, src, b.epoch⟩)
 
+/-- Later items of an already validated native reply get an empty writer
+    capture. They may not consume events that the Provider never saw. -/
+def continuationPage (s : Router) (generation : Nat) (r : Request) (src : Turn) : Option (Router × Batch × Ticket) :=
+  if s.core != r.core || s.active.isSome || s.epoch ≥ Thread.maxId then none
+  else
+    let b : Batch := ⟨s.epoch + 1, []⟩
+    some ({ s with epoch := b.epoch, active := some b }, b, ⟨r.core, generation, r, src, b.epoch⟩)
+
+theorem continuationPreservesBacklog {s g r src out b t}
+    (h : continuationPage s g r src = some (out,b,t)) :
+    b.events = [] ∧ out.backlog = s.backlog ∧ t.epoch = s.epoch + 1 := by
+  unfold continuationPage at h
+  split at h <;> try contradiction
+  cases h
+  exact ⟨rfl,rfl,rfl⟩
+
 inductive Plan where
   | finish (outcome : Outcome)
   | fanOut (goals : List String)
 
 def Plan.valid : Plan → Bool
   | .finish _ => true
-  | .fanOut goals => !goals.isEmpty && goals.length ≤ batchLimit && goals.all (Thread.fits 16384)
+  | .fanOut goals => !goals.isEmpty && goals.all (! ·.isEmpty)
 
 structure Pending where
   request : Request

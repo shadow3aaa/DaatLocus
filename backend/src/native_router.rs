@@ -1,13 +1,13 @@
 //! The conversation Router's native coordination call; never a device permit.
 use crate::{
     Request,
-    agent_routing::{CorePlan, LIMIT},
+    agent_routing::CorePlan,
     agent_tool::{McpCorrelation, McpProviderBinding},
     kernel::{Kernel, Phase},
     mcp::WorkerReceipt,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -28,15 +28,15 @@ pub(crate) struct Decision {
 }
 
 pub(crate) fn valid_goals(goals: &[String]) -> bool {
-    crate::native_delegate::valid_goals(goals, LIMIT as usize)
+    crate::native_delegate::valid_goals(goals)
 }
 
 pub(crate) fn schema() -> Value {
-    crate::native_delegate::schema(LIMIT as usize)
+    crate::native_delegate::schema()
 }
 
 pub(crate) fn parse(args: Value) -> Result<(Vec<String>, Vec<Option<String>>)> {
-    crate::native_delegate::parse(&args, LIMIT as usize)
+    crate::native_delegate::parse(&args)
 }
 
 /// Called in the same transaction as the Actor facts and plan settlement.
@@ -93,59 +93,29 @@ pub(crate) fn child_binding(
     Ok(binding)
 }
 
-pub(crate) fn receipt(
+pub(crate) fn receipts(
     db: &Connection,
     kernel: &Kernel,
     r: &Request,
-) -> Result<Option<(BTreeSet<Request>, WorkerReceipt)>> {
-    let row = db
-        .query_row(
-            "SELECT k.children,p.body FROM agent_core_native_children k
-        JOIN agent_core_plans p ON (p.core,p.epoch,p.request_key)=(k.core,k.epoch,k.request_key)
-        WHERE (k.core,k.request_key)=(?1,?2) AND p.settled=1 ORDER BY k.epoch DESC LIMIT 1",
-            params![r.core as i64, r.key],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((children, plan)) = row else {
-        return Ok(None);
-    };
-    let children: Vec<Request> = serde_json::from_str(&children)?;
-    let Some(receipt) = settled_receipt(kernel, r, &children, &plan)? else {
-        return Ok(None);
-    };
-    // No older native-linked child result may bypass the route guard by
-    // falling back to the regular conversation payload.
-    let mut all_linked = children.into_iter().collect::<BTreeSet<_>>();
+) -> Result<(BTreeSet<Request>, Vec<WorkerReceipt>)> {
     let mut query = db.prepare_cached(
-        "SELECT children FROM agent_core_native_children WHERE (core,request_key)=(?1,?2)",
+        "SELECT k.children,p.body,p.settled FROM agent_core_native_children k
+        LEFT JOIN agent_core_plans p ON (p.core,p.epoch,p.request_key)=(k.core,k.epoch,k.request_key)
+        WHERE (k.core,k.request_key)=(?1,?2) ORDER BY k.epoch",
     )?;
-    for row in query.query_map(params![r.core as i64, r.key], |row| row.get::<_, String>(0))? {
-        all_linked.extend(serde_json::from_str::<Vec<Request>>(&row?)?);
-    }
-    Ok(Some((all_linked, receipt)))
-}
-
-pub(crate) fn trace_receipts(
-    db: &Connection,
-    kernel: &Kernel,
-    r: &Request,
-    limit: usize,
-) -> Result<Vec<WorkerReceipt>> {
-    let mut query = db.prepare_cached(
-        "SELECT k.children,p.body FROM agent_core_native_children k
-        JOIN agent_core_plans p ON (p.core,p.epoch,p.request_key)=(k.core,k.epoch,k.request_key)
-        WHERE (k.core,k.request_key)=(?1,?2) AND p.settled=1 ORDER BY k.epoch LIMIT ?3",
-    )?;
-    let mut rows = query.query(params![r.core, r.key, limit])?;
+    let mut rows = query.query(params![r.core, r.key])?;
+    let mut linked = BTreeSet::new();
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let children = serde_json::from_str::<Vec<Request>>(&row.get::<_, String>(0)?)?;
-        if let Some(receipt) = settled_receipt(kernel, r, &children, &row.get::<_, String>(1)?)? {
+        if row.get::<_, Option<bool>>(2)? == Some(true)
+            && let Some(receipt) = settled_receipt(kernel, r, &children, &row.get::<_, String>(1)?)?
+        {
             out.push(receipt);
         }
+        linked.extend(children);
     }
-    Ok(out)
+    Ok((linked, out))
 }
 
 fn settled_receipt(

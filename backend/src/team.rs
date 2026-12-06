@@ -19,18 +19,46 @@ pub(crate) const MAX_PARALLEL: usize = 4;
 pub(crate) const MAX_GOAL: usize = 4096;
 pub(crate) const MAX_RESULT: usize = 4096;
 
-pub(crate) const SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS agent_teams(
  id INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, request TEXT NOT NULL,
  worker INTEGER NOT NULL, source TEXT NOT NULL, correlation TEXT NOT NULL,
- UNIQUE(core,request));
+  UNIQUE(core,request,worker,source), UNIQUE(core,request,worker,correlation));
 CREATE TABLE IF NOT EXISTS agent_team_members(
  team INTEGER NOT NULL REFERENCES agent_teams(id), member INTEGER NOT NULL,
  goal TEXT NOT NULL, result TEXT, PRIMARY KEY(team,member)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS agent_team_pending ON agent_team_members(team,member) WHERE result IS NULL;
 CREATE TABLE IF NOT EXISTS agent_team_device_slots(
  team INTEGER PRIMARY KEY REFERENCES agent_teams(id), member INTEGER NOT NULL, grant_body TEXT NOT NULL,
  task_id INTEGER UNIQUE REFERENCES device_tasks(id), FOREIGN KEY(team,member) REFERENCES agent_team_members(team,member));";
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let legacy: bool = db.query_row(
+        "SELECT NOT EXISTS(
+        SELECT 1 FROM pragma_index_list('agent_teams') i, pragma_index_info(i.name) c
+        WHERE i.origin='u' AND c.name='source')",
+        [],
+        |r| r.get(0),
+    )?;
+    if legacy {
+        db.execute_batch(
+            "ALTER TABLE agent_team_device_slots RENAME TO legacy_team_slots;
+            ALTER TABLE agent_team_members RENAME TO legacy_team_members;
+            ALTER TABLE agent_teams RENAME TO legacy_teams;",
+        )?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO agent_teams SELECT * FROM legacy_teams;
+            INSERT INTO agent_team_members SELECT * FROM legacy_team_members;
+            INSERT INTO agent_team_device_slots SELECT * FROM legacy_team_slots;
+            DROP TABLE legacy_team_slots;
+            DROP TABLE legacy_team_members;
+            DROP TABLE legacy_teams;",
+        )?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS agent_team_pending ON agent_team_members(team,member) WHERE result IS NULL;")?;
+    Ok(())
+}
 
 #[derive(Debug)]
 pub(crate) struct Selection {
@@ -78,7 +106,7 @@ pub(crate) fn arguments(
 
 pub(crate) fn schema(device: bool) -> Value {
     let goal = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL});
-    let goals = crate::agent_tool::array_first(MAX_MEMBERS, goal.clone(), [goal]);
+    let goals = crate::agent_tool::array_first(Some(MAX_MEMBERS), goal.clone(), [goal]);
     let mut schema = json!({"type":"object","properties":{"goal":goals},
         "required":["goal"],"additionalProperties":false});
     if device {
@@ -128,10 +156,15 @@ pub(crate) fn waiting(kernel: &Kernel, request: &Request, source: Turn) -> bool 
         })
 }
 
-pub(crate) fn exists(db: &Connection, request: &Request) -> Result<bool> {
+pub(crate) fn conflicts(
+    db: &Connection,
+    request: &Request,
+    source: Turn,
+    correlation: &McpCorrelation,
+) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_teams WHERE (core,request)=(?1,?2))",
-        params![request.core, serde_json::to_string(request)?],
+        "SELECT EXISTS(SELECT 1 FROM agent_teams WHERE (core,request,worker)=(?1,?2,?3) AND (source=?4 OR correlation=?5))",
+        params![request.core, serde_json::to_string(request)?, source.actor, serde_json::to_string(&source)?, serde_json::to_string(correlation)?],
         |r| r.get(0),
     )?)
 }
@@ -347,21 +380,27 @@ pub(crate) fn ready(db: &Connection, request: &Request, source: Turn) -> Result<
     )?)
 }
 
-pub(crate) fn receipt(
+pub(crate) fn receipts(
     db: &Connection,
     request: &Request,
     worker: Actor,
-) -> Result<Option<WorkerReceipt>> {
-    let header = db
-        .query_row(
-            "SELECT id,correlation FROM agent_teams WHERE (core,request,worker)=(?1,?2,?3)",
-            params![request.core, serde_json::to_string(request)?, worker],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((team, correlation)) = header else {
-        return Ok(None);
-    };
+) -> Result<Vec<WorkerReceipt>> {
+    let mut headers = db.prepare_cached(
+        "SELECT id,correlation FROM agent_teams WHERE (core,request,worker)=(?1,?2,?3) ORDER BY id",
+    )?;
+    let mut rows = headers.query(params![
+        request.core,
+        serde_json::to_string(request)?,
+        worker
+    ])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.extend(receipt(db, row.get(0)?, &row.get::<_, String>(1)?)?);
+    }
+    Ok(out)
+}
+
+fn receipt(db: &Connection, team: i64, correlation: &str) -> Result<Option<WorkerReceipt>> {
     let mut query = db.prepare_cached(
         "SELECT member,goal,result FROM agent_team_members WHERE team=?1 ORDER BY member",
     )?;
@@ -389,7 +428,7 @@ pub(crate) fn receipt(
         arguments["device_member"] = json!(member);
     }
     Ok(Some(WorkerReceipt {
-        correlation: serde_json::from_str(&correlation)?,
+        correlation: serde_json::from_str(correlation)?,
         alias: ALIAS.into(),
         arguments,
         result: json!({"members":results}),

@@ -9,7 +9,6 @@ open AgentTimer (Schedule)
     deletes every schedule in settings. -/
 def alias : String := "dl_schedule_message"
 def msPerMinute : Nat := 60000
-def maxPerRequest : Nat := 4
 def maxSchedulesPerSession : Nat := 32
 
 structure Args where
@@ -26,10 +25,10 @@ def admits (now : Nat) (a : Args) : Bool :=
     !a.text.isEmpty && Thread.fits AgentTimer.maxContentBytes a.text
 
 /-- Only the main agent of a live, foreground request, never the Router or a
-    background source; bounded per request and per session. -/
-def eligible (generation current : Nat) (owned background root : Bool) (used existing : Nat) : Bool :=
+    background source; only outstanding schedules occupy capacity. -/
+def eligible (generation current : Nat) (owned background root : Bool) (_used existing : Nat) : Bool :=
   generation == current && owned && !background && root &&
-    decide (used < maxPerRequest) && decide (existing < maxSchedulesPerSession)
+    decide (existing < maxSchedulesPerSession)
 
 def schedule (core : Actor) (id now : Nat) (a : Args) : Schedule :=
   { core, id, next := some (firstAt now a), interval := interval a, text := a.text }
@@ -48,7 +47,7 @@ structure Contract : Prop where
   validSchedule : ∀ now a, admits now a = true →
     AgentTimer.valid (firstAt now a) (interval a) a.text = true
   exactEligible : ∀ g c own bg root used n, eligible g c own bg root used n = true →
-    g = c ∧ own = true ∧ bg = false ∧ root = true ∧ used < maxPerRequest ∧ n < maxSchedulesPerSession
+     g = c ∧ own = true ∧ bg = false ∧ root = true ∧ n < maxSchedulesPerSession
   together : ∀ ss rs ok row, commit ss rs true ok row ≠ (ss, rs) →
     commit ss rs true ok row = (ss ++ [row.schedule], rs ++ [row])
   rollback : ∀ ss rs allowed row, commit ss rs allowed false row = (ss, rs)
@@ -70,8 +69,8 @@ theorem verified : Contract where
       omega
   exactEligible g c own bg root used n h := by
     simp only [eligible, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Bool.not_eq_true'] at h
-    obtain ⟨⟨⟨⟨⟨gen, o⟩, b⟩, r⟩, u⟩, e⟩ := h
-    exact ⟨gen, o, b, r, u, e⟩
+    obtain ⟨⟨⟨⟨gen, o⟩, b⟩, r⟩, e⟩ := h
+    exact ⟨gen, o, b, r, e⟩
   together ss rs ok row h := by
     unfold commit at h ⊢
     cases ok <;> simp_all

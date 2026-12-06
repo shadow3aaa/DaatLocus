@@ -1,8 +1,10 @@
 pub mod agent_routing;
 mod agent_tool;
+mod assistant_history;
 mod bash_tools;
 pub mod calendar;
 mod config;
+mod context_compaction;
 mod deployment;
 pub mod device_daemon;
 mod dispatch_route;
@@ -59,8 +61,8 @@ pub use github::automation::{GithubEventSettings, GithubEventTask, GithubPullFil
 pub use github::comment::{GithubCommentProgress, GithubCommentTarget};
 pub use github::read::{GithubReadOperation, GithubReadScope, GithubReadState};
 pub use github::write::{
-    GithubIssueState, GithubMergeMethod, GithubWriteDraft, GithubWriteOperation,
-    GithubWriteReceipt, GithubWriteStatus,
+    GithubIssueState, GithubMergeMethod, GithubWriteDraft, GithubWriteOperation, GithubWritePage,
+    GithubWriteReceipt, GithubWriteStatus, GithubWriteView,
 };
 pub use github::{GithubIngressOptions, GithubIngressReport, GithubPollStatus};
 pub use header_template::{SESSION as HEADER_TEMPLATE_SESSION, TOKENS as HEADER_TEMPLATE_TOKENS};
@@ -85,7 +87,9 @@ use runner::Runner;
 pub use runner::{TitleCompletion, TitleRequest};
 use std::{collections::BTreeMap, path::Path};
 use store::Store;
-pub use terminal::{TerminalOptions, TerminalOutput, TerminalRevision, TerminalStatus};
+pub use terminal::{
+    TerminalOptions, TerminalOutput, TerminalOutputPage, TerminalRevision, TerminalStatus,
+};
 pub use threads::{
     ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,
     ThreadTopic, Threads, WorkerInboxResult,
@@ -359,7 +363,7 @@ impl Backend {
         Ok(true)
     }
 
-    /// Bounded live output for this conversation, independent of model receipts.
+    /// Bounded previews of recent terminal handles for this conversation.
     pub fn terminal_output(&self, core: Actor) -> Vec<TerminalOutput> {
         if self.store.foreground
             && self
@@ -372,6 +376,20 @@ impl Backend {
         } else {
             Vec::new()
         }
+    }
+
+    /// Read one page of an existing archive, including after process exit.
+    pub fn read_terminal_output(
+        &self,
+        core: Actor,
+        id: &str,
+        cursor: u64,
+    ) -> Result<TerminalOutputPage> {
+        anyhow::ensure!(
+            self.store.foreground && self.store.active_session(core),
+            "Terminal output is unavailable"
+        );
+        self.runner.read_terminal_output(core, id, cursor)
     }
 
     pub fn terminal_revision(&self) -> TerminalRevision {
@@ -401,7 +419,18 @@ impl Backend {
     /// Diagnostic data for one in-memory session. The local UI chooses where
     /// to save it. This does not export the database, settings, or attachments.
     pub fn session_diagnostics(&self, core: Actor) -> Result<Vec<u8>> {
-        trace::diagnostics(self, core)
+        let mut bytes = Vec::new();
+        self.write_session_diagnostics(core, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Stream a diagnostic without buffering complete terminal logs in memory.
+    pub fn write_session_diagnostics(
+        &self,
+        core: Actor,
+        writer: impl std::io::Write,
+    ) -> Result<()> {
+        trace::diagnostics(self, core, writer)
     }
 
     /// Short display title supplied when this Worker task was delegated.
@@ -769,7 +798,29 @@ impl Backend {
     }
 
     pub fn github_write_drafts(&self, core: Actor) -> Result<Vec<GithubWriteDraft>> {
-        self.github.write_drafts(&self.store, core)
+        let mut drafts = self
+            .github_write_draft_page(core, GithubWriteView::Pending, None)?
+            .drafts;
+        if drafts.len() < 32 {
+            drafts.extend(
+                self.github_write_draft_page(core, GithubWriteView::History, None)?
+                    .drafts
+                    .into_iter()
+                    .take(32 - drafts.len()),
+            );
+        }
+        drafts.sort_unstable_by_key(|d| d.id);
+        Ok(drafts)
+    }
+
+    /// Read a descending page of pending or historical proposals using an exclusive ID cursor.
+    pub fn github_write_draft_page(
+        &self,
+        core: Actor,
+        view: GithubWriteView,
+        before: Option<u64>,
+    ) -> Result<GithubWritePage> {
+        self.github.write_drafts(&self.store, core, view, before)
     }
 
     pub fn github_event_tasks(&self) -> Result<Vec<GithubEventTask>> {

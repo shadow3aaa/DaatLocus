@@ -22,11 +22,11 @@ namespace NativeInput
 
 /-- Presentation only: place the batch branch first in the Provider-facing
     `anyOf`. Some tool generators are order-sensitive; admission is unchanged. -/
-def arrayBranch (max : Nat) (item : Value) : Value :=
-  .object [("type", .text "array"), ("minItems", .integer 1),
-    ("maxItems", .integer (Int.ofNat max)), ("items", item)]
+def arrayBranch (max : Option Nat) (item : Value) : Value :=
+  .object ([("type", .text "array"), ("minItems", .integer 1), ("items", item)] ++
+    (max.map (fun n => [("maxItems", .integer (Int.ofNat n))])).getD [])
 
-def arrayFirst (max : Nat) (item : Value) (single : List Value) : Value :=
+def arrayFirst (max : Option Nat) (item : Value) (single : List Value) : Value :=
   .object [("anyOf", .array (arrayBranch max item :: single))]
 
 /-- The model renders one value or an ordered list of values. The canonical
@@ -180,6 +180,34 @@ def visible (role : Role) (d : Definition) : Bool :=
   | .worker => d.id.origin != .core || d.effect == .coordination || d.effect == .observation
 
 namespace Bash
+
+/-- Bound each scheduler visit, not frame size or the number of steps in a
+    launch. A command applet reads its correlated receipt until the launch
+    closes, with no fixed duration. A running shell can yield independently. -/
+def framesPerPump : Nat := 32
+
+def waitForReceipt (portPresent receiptAvailable : Bool) := portPresent && !receiptAvailable
+
+def keepPort (running pending fullVisit : Bool) : Bool := running || pending || fullVisit
+
+/-- An exited launch with unread data or unsettled connector calls gets
+    another visit before releasing its captured Worker turn. A running
+    background command does not, by itself, block the next inference. -/
+def awaitPortBeforeInference (running pending fullVisit reviewing : Bool) : Bool :=
+  reviewing || (!running && (pending || fullVisit))
+
+/-- Native call IDs use at most 128 allowed ASCII bytes. Preserve the whole
+    parent ID with a length prefix in a distinct stage namespace; the host's
+    internal connector ID need not fit the Provider's wire format. -/
+def stageId (parent : String) (stage : Nat) : String :=
+  "bash-" ++ toString parent.utf8ByteSize ++ "-" ++ parent ++ "-" ++ toString stage
+
+theorem fullVisitKeepsPort (running pending : Bool) : keepPort running pending true = true := by
+  simp [keepPort]
+
+theorem exitedFullVisitBlocksInference (pending reviewing : Bool) :
+    awaitPortBeforeInference false pending true reviewing = true := by
+  simp [awaitPortBeforeInference]
 
 inductive Surface where | direct | command
   deriving DecidableEq
@@ -346,8 +374,9 @@ def terminalInput (tool : Terminal.Tool) : Schema :=
   match tool with
   | .exec => .object [("cmd", true, .text 8192), ("workdir", false, .text 16384),
       ("tty", false, .bool), ("yield_time_ms", false, .integer 0 maxWord)]
-  | .writeStdin => .object [("session_id", true, .text 41), ("chars", true, .text 8192),
-      ("yield_time_ms", false, .integer 0 maxWord)]
+  | .writeStdin => .object [("session_id", false, .text 41), ("chars", false, .text 8192),
+      ("yield_time_ms", false, .integer 0 maxWord), ("output_id", false, .text 36),
+      ("output_cursor", false, .integer 0 maxWord)]
 
 def terminalOffer (tool : Terminal.Tool) : ToolId := ⟨.terminal, Terminal.name tool, 1⟩
 
@@ -368,7 +397,11 @@ theorem bashCommandConflict {a b : String} (ne : a ≠ b) :
 
 def normalizeTerminalArgs (tool : Terminal.Tool) (args : Value) : Option Value :=
   match tool, args with
-  | .writeStdin, _ => some args
+  | .writeStdin, .object fields =>
+    let has := fun name => (fields.lookup name).isSome
+    if (has "output_id" && has "output_cursor" && !(has "session_id" || has "chars" || has "yield_time_ms")) ||
+       (has "session_id" && has "chars" && !(has "output_id" || has "output_cursor")) then some args else none
+  | .writeStdin, _ => none
   | .exec, .object fields => do
     if !unique (fields.map Prod.fst) then none else
       let cmd ← bashCommand (fields.lookup "cmd") (fields.lookup "command")

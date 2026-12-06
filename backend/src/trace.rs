@@ -15,14 +15,8 @@ CREATE TABLE IF NOT EXISTS agent_trace(
  thinking TEXT NOT NULL, started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, call TEXT,
  PRIMARY KEY(core,request,seq)) WITHOUT ROWID;";
 
-/// DL.AgentTrace.maxThinkingBytes
-const MAX_THINKING: usize = 262144;
-/// DL.AgentTrace.maxArgumentBytes
-const MAX_ARGUMENTS: usize = 65536;
 /// DL.AgentTrace.maxRejectionBytes
 pub(crate) const MAX_REJECTION: usize = 1024;
-/// DL.AgentTrace.maxRows
-const MAX_ROWS: usize = 64;
 
 /// DL.AgentTrace.Call
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -70,13 +64,11 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<bool> {
             .get(&turn.request)
             .is_some_and(|j| j.actor == turn.worker && j.phase.live());
     let admitted = current
-        && turn.thinking.len() <= MAX_THINKING
         && turn.started_ms <= turn.ended_ms
         && turn.call.as_ref().is_none_or(|c| {
-            c.arguments.len() <= MAX_ARGUMENTS
-                && c.rejection
-                    .as_ref()
-                    .is_none_or(|reason| reason.len() <= MAX_REJECTION)
+            c.rejection
+                .as_ref()
+                .is_none_or(|reason| reason.len() <= MAX_REJECTION)
         });
     if !admitted {
         return Ok(false);
@@ -85,13 +77,10 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<bool> {
     let request = serde_json::to_string(&turn.request)?;
     let tx = db.unchecked_transaction()?;
     let seq: usize = tx.query_row(
-        "SELECT count(*) FROM agent_trace WHERE core=?1 AND request=?2",
+        "SELECT coalesce(max(seq)+1,0) FROM agent_trace WHERE core=?1 AND request=?2",
         params![turn.request.core as i64, request],
         |r| r.get(0),
     )?;
-    if seq >= MAX_ROWS {
-        return Ok(false);
-    }
     tx.execute(
         "INSERT INTO agent_trace VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
@@ -110,7 +99,7 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<bool> {
 }
 
 /// A parsed selection rejected by the writer before dispatch. Only annotate the
-/// latest recorded call, never a previous issued call that used the same ID.
+/// latest matching call, which need not be the last item in a batch.
 pub(crate) fn reject(
     s: &Store,
     r: &Request,
@@ -122,8 +111,9 @@ pub(crate) fn reject(
     let db = s.mcp_db();
     let key = serde_json::to_string(r)?;
     let Some((seq, Some(raw))) = db.query_row(
-        "SELECT seq,call FROM agent_trace WHERE (core,request,worker)=(?1,?2,?3) ORDER BY seq DESC LIMIT 1",
-        params![r.core,key,worker], |row| Ok((row.get::<_, u64>(0)?,row.get::<_, Option<String>>(1)?)),
+        "SELECT seq,call FROM agent_trace WHERE (core,request,worker)=(?1,?2,?3)
+        AND json_extract(call,'$.alias')=?4 AND json_extract(call,'$.call_id')=?5 ORDER BY seq DESC LIMIT 1",
+        params![r.core,key,worker,alias,id], |row| Ok((row.get::<_, u64>(0)?,row.get::<_, Option<String>>(1)?)),
     ).optional()? else { return Ok(()) };
     let mut call: Call = serde_json::from_str(&raw)?;
     if call.alias == alias && call.call_id == id && call.rejection.is_none() {
@@ -166,14 +156,13 @@ pub struct TraceCall {
 
 /// DL.AgentTrace.Diagnostic: export the selected session's observed state,
 /// without reading Provider config, attachments, or copying the database.
-pub(crate) fn diagnostics(backend: &crate::Backend, core: Actor) -> Result<Vec<u8>> {
+pub(crate) fn diagnostics(
+    backend: &crate::Backend,
+    core: Actor,
+    mut writer: impl std::io::Write,
+) -> Result<()> {
     use serde_json::json;
     use std::ops::Bound::{Excluded, Included, Unbounded};
-
-    const TASK_LIMIT: usize = 128;
-    const TERMINAL_LIMIT: usize = 128;
-    const TASK_BYTES: usize = 24 * 1024 * 1024;
-    const TERMINAL_BYTES: usize = 8 * 1024 * 1024;
 
     let s = &backend.store;
     anyhow::ensure!(
@@ -185,77 +174,48 @@ pub(crate) fn diagnostics(backend: &crate::Backend, core: Actor) -> Result<Vec<u
         .session_records
         .get(&core)
         .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
-    let workspace = s.terminal.as_ref().and_then(|host| host.workspace(k, core));
+    let workspace = s
+        .terminal
+        .as_ref()
+        .and_then(|host| host.workspace(s.mcp_db(), k, core));
     let end = core
         .checked_add(1)
         .map_or(Unbounded, |next| Excluded(Request::root(next, 0)));
-    let mut newest = k
-        .jobs
-        .range((Included(Request::root(core, 0)), end))
-        .rev()
-        .peekable();
     let mut tasks = Vec::new();
-    let mut task_bytes = TASK_BYTES;
-    let mut tasks_truncated = false;
-    for (r, job) in newest.by_ref().take(TASK_LIMIT) {
+    for (r, job) in k.jobs.range((Included(Request::root(core, 0)), end)) {
         let (steps, trace_error) = match backend.trace(r) {
             Ok(steps) => (steps, None),
             Err(error) => (Vec::new(), Some(format!("{error:#}"))),
         };
-        keep_diagnostic(
-            &mut tasks,
-            &mut task_bytes,
-            &mut tasks_truncated,
-            json!({
-                "request": r, "parent": r.parent(), "actor": job.actor,
-                "superseded": k.superseded(r), "phase": job.phase,
-                "title": backend.worker_task_title(r)?,
-                "goal": k.effective(r, 0, &job.body).text,
-                "followups": k.inputs(r, job).skip(1).map(|body| body.text.clone()).collect::<Vec<_>>(),
-                "steps": steps, "trace_error": trace_error,
-            }),
-        )?;
+        tasks.push(json!({
+            "request": r, "parent": r.parent(), "actor": job.actor,
+            "superseded": k.superseded(r), "phase": job.phase,
+            "title": backend.worker_task_title(r)?,
+            "goal": k.effective(r, 0, &job.body).text,
+            "followups": k.inputs(r, job).skip(1).map(|body| body.text.clone()).collect::<Vec<_>>(),
+            "steps": steps, "trace_error": trace_error,
+        }));
     }
-    tasks_truncated |= newest.peek().is_some();
-    tasks.reverse();
 
-    let live = backend.terminal_output(core);
-    let mut terminal_truncated = live.len() > TERMINAL_LIMIT;
-    let mut terminal_bytes = TERMINAL_BYTES;
-    let mut terminal = Vec::new();
-    for output in live.into_iter().rev().take(TERMINAL_LIMIT) {
-        keep_diagnostic(
-            &mut terminal,
-            &mut terminal_bytes,
-            &mut terminal_truncated,
-            serde_json::to_value(output)?,
-        )?;
-    }
-    terminal.reverse();
-
-    Ok(serde_json::to_vec(&json!({
-        "format": "dl-session-diagnostics", "version": 1,
+    write!(
+        writer,
+        "{{\"terminal_encoding\":\"base64-pages\",\"terminal\":"
+    )?;
+    backend.runner.export_terminal(core, &mut writer)?;
+    let header = json!({
+        "format": "dl-session-diagnostics", "version": 2,
         "backend_version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
         "captured_ms": now_ms(), "generation": s.generation,
         "session": session, "workspace": workspace.as_ref().map(|p| p.to_string_lossy()),
-        "tasks": tasks, "tasks_truncated": tasks_truncated,
-        "terminal": terminal, "terminal_truncated": terminal_truncated,
-    }))?)
-}
-
-fn keep_diagnostic(
-    rows: &mut Vec<Value>,
-    remaining: &mut usize,
-    truncated: &mut bool,
-    row: Value,
-) -> Result<()> {
-    let bytes = serde_json::to_vec(&row)?.len();
-    if let Some(left) = remaining.checked_sub(bytes) {
-        *remaining = left;
-        rows.push(row);
-    } else {
-        *truncated = true;
+        "tasks": tasks, "tasks_truncated": false,
+    });
+    for (name, value) in header.as_object().unwrap() {
+        write!(writer, ",")?;
+        serde_json::to_writer(&mut writer, name)?;
+        write!(writer, ":")?;
+        serde_json::to_writer(&mut writer, value)?;
     }
+    write!(writer, "}}")?;
     Ok(())
 }
 
@@ -263,15 +223,11 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
     let db = s.mcp_db();
     let mut query = db.prepare_cached(
         "SELECT worker,thinking,started_ms,ended_ms,call FROM agent_trace
-        WHERE core=?1 AND request=?2 ORDER BY seq LIMIT ?3",
+        WHERE core=?1 AND request=?2 ORDER BY seq",
     )?;
     let rows = query
         .query_map(
-            params![
-                request.core as i64,
-                serde_json::to_string(request)?,
-                MAX_ROWS
-            ],
+            params![request.core as i64, serde_json::to_string(request)?],
             |r| {
                 Ok((
                     r.get::<_, i64>(0)? as Actor,
@@ -443,9 +399,7 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
     let db = s.mcp_db();
     let mut all = crate::native_channel::receipts(db, r, worker)?;
     if r.children.is_empty() {
-        all.extend(crate::native_router::trace_receipts(
-            db, &s.kernel, r, MAX_ROWS,
-        )?);
+        all.extend(crate::native_router::receipts(db, &s.kernel, r)?.1);
         all.extend(crate::native_router_read::trace_receipts(db, r)?);
         return Ok(all);
     }
@@ -453,18 +407,22 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
         all.extend(history);
     }
     all.extend(crate::github::read::history(db, r, worker)?.unwrap_or_default());
-    all.extend(crate::github::login::receipt(db, r, worker)?);
+    all.extend(crate::github::login::receipts(db, r, worker)?);
     all.extend(crate::github::write::receipts(db, r, worker)?);
-    all.extend(crate::native_note::receipt(db, r, worker)?);
+    all.extend(crate::native_note::receipts(db, r, worker)?);
     all.extend(crate::native_timer::receipts(db, r, worker)?);
     all.extend(
         crate::native_delegate::receipts(db, &s.kernel, r, worker)?
             .into_iter()
             .map(|(_, receipt)| receipt),
     );
-    all.extend(crate::team::receipt(db, r, worker)?);
+    all.extend(crate::team::receipts(db, r, worker)?);
     all.extend(crate::native_read::receipts(db, &s.kernel, r, worker)?);
-    all.extend(crate::native_permission::receipt(db, r, worker)?.map(|(_, receipt)| receipt));
+    all.extend(
+        crate::native_permission::receipts(db, r, worker)?
+            .into_iter()
+            .map(|(_, receipt)| receipt),
+    );
     if let Some(source) = crate::device_daemon::worker_source(db, r, worker)? {
         all.extend(
             crate::device_daemon::resume(db, r, source)?
