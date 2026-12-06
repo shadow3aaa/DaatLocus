@@ -269,9 +269,9 @@ impl Access {
             "Terminal working directory is outside the Session workspace"
         );
         let argv = if cfg!(windows) && args.tty {
-            CommandPath::pty_args(args.cmd)
+            CommandPath::pty_args(args.cmd, self.policy.host_reads)
         } else {
-            CommandPath::command_args(args.cmd)
+            CommandPath::command_args(args.cmd, self.policy.host_reads)
         };
         Ok(sandbox::Invocation {
             executable: self.bundle.shell(),
@@ -308,6 +308,25 @@ pub(crate) struct Invocation {
     pub(crate) arguments: Value,
 }
 
+impl Invocation {
+    pub(crate) fn same_operation(&self, other: &Self) -> bool {
+        if self.name != other.name {
+            return false;
+        }
+        if self.name == "bash" {
+            let parse = |call: &Self| serde_json::from_value::<Exec>(call.arguments.clone()).ok();
+            if let (Some(a), Some(b)) = (parse(self), parse(other)) {
+                return a.cmd == b.cmd
+                    && a.workdir.unwrap_or_default() == b.workdir.unwrap_or_default();
+            }
+        } else if self.name == "write_stdin" {
+            return self.arguments["session_id"] == other.arguments["session_id"]
+                && self.arguments["chars"] == other.arguments["chars"];
+        }
+        self.arguments == other.arguments
+    }
+}
+
 pub(crate) const fn terminal_tool_revision() -> u64 {
     1
 }
@@ -337,7 +356,7 @@ struct Registration {
 const TOOLS: &[Registration] = &[
     Registration {
         name: "bash",
-        description: "Bash 5.3-compatible (Rubash). Each call starts a new sandboxed shell. Set tty=true for a PTY. If still running after yield_time_ms, use the returned session_id with write_stdin.",
+        description: "Bash 5.3-compatible (Rubash). Each call starts a new sandboxed shell. Set tty=true for a PTY. If a session_id is returned, poll it with write_stdin and empty chars.",
         fields: &[
             Field("cmd", true, Shape::Text(8192)),
             Field("workdir", false, Shape::Text(16384)),
@@ -368,24 +387,43 @@ const TOOLS: &[Registration] = &[
     },
 ];
 
-pub(crate) fn catalog() -> Vec<(&'static str, &'static str, Value)> {
+pub(crate) fn catalog() -> Vec<(&'static str, String, Value)> {
     TOOLS
         .iter()
         .map(|tool| {
             (
                 tool.name,
-                tool.description,
+                format!(
+                    "{} yield_time_ms controls how long this call waits before returning (default {DEFAULT_WAIT_MS} ms, capped at {MAX_WAIT_MS} ms); it is not a process timeout.",
+                    tool.description,
+                ),
                 agent_tool::parameters(tool.fields),
             )
         })
         .collect()
 }
 
-pub(crate) fn resolve_call(alias: &str, arguments: Value) -> Result<Invocation> {
+pub(crate) fn resolve_call(alias: &str, mut arguments: Value) -> Result<Invocation> {
     let registration = TOOLS
         .iter()
         .find(|tool| alias == tool.name)
         .context("Tool alias was not offered")?;
+    if alias == "bash" {
+        let fields = arguments
+            .as_object_mut()
+            .context("Tool arguments must be an object")?;
+        if let Some(command) = fields.remove("command") {
+            if let Some(cmd) = fields.get("cmd") {
+                ensure!(
+                    cmd.as_str()
+                        .is_some_and(|text| command.as_str() == Some(text)),
+                    "Conflicting tool arguments: cmd and command must be identical strings"
+                );
+            } else {
+                fields.insert("cmd".into(), command);
+            }
+        }
+    }
     agent_tool::validate(registration.fields, &arguments)?;
     Ok(Invocation {
         name: registration.name.into(),
@@ -420,7 +458,7 @@ impl TerminalStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TerminalOutput {
     pub generation: u64,
     pub serial: u64,
@@ -503,7 +541,7 @@ impl Log {
         self.incomplete || self.status == TerminalStatus::Draining
     }
 
-    fn model_result(&self, session_id: &str, cursor: u64) -> Outcome {
+    fn model_result(&self, session_id: &str, cursor: u64, submitted_input: bool) -> Outcome {
         let (output, omitted) = self.output(cursor, CHUNK);
         let (code, signal) = self.exit_fields();
         let mut reply = json!({"state":self.status, "output":output, "omitted_bytes":omitted,
@@ -523,7 +561,9 @@ impl Log {
         if let Some(input) = &self.input {
             reply["input"] = json!(input);
         }
-        if self.status == TerminalStatus::Failed {
+        if self.status == TerminalStatus::Failed
+            || (submitted_input && matches!(self.input, Some(InputStatus::Failed(_))))
+        {
             Outcome::Failure(reply.to_string().into())
         } else {
             Outcome::Success(reply.to_string().into())
@@ -560,7 +600,7 @@ impl Entry {
             && Arc::strong_count(&self.shared) == 1
     }
 
-    fn wait(&mut self, id: String, until: Instant, poll: bool) -> Wait {
+    fn wait(&mut self, id: String, until: Instant, poll: bool, submitted_input: bool) -> Wait {
         let lease = Arc::new(());
         self.interaction = Arc::downgrade(&lease);
         Wait {
@@ -568,6 +608,7 @@ impl Entry {
             owner: self.owner,
             until,
             poll,
+            submitted_input,
             _lease: lease,
         }
     }
@@ -578,6 +619,7 @@ pub(crate) struct Wait {
     owner: Owner,
     until: Instant,
     poll: bool,
+    submitted_input: bool,
     _lease: Arc<()>,
 }
 
@@ -587,8 +629,11 @@ pub(crate) struct Terminal {
     next: u64,
 }
 
+const DEFAULT_WAIT_MS: u64 = 1000;
+const MAX_WAIT_MS: u64 = 5000;
+
 fn deadline(ms: Option<u64>) -> Instant {
-    Instant::now() + Duration::from_millis(ms.unwrap_or(1000).min(5000))
+    Instant::now() + Duration::from_millis(ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS))
 }
 
 impl Terminal {
@@ -750,7 +795,7 @@ impl Terminal {
             interaction: Weak::new(),
             input,
         };
-        let wait = entry.wait(id.clone(), until, false);
+        let wait = entry.wait(id.clone(), until, false, false);
         self.handles.insert(id, entry);
         Ok(wait)
     }
@@ -762,7 +807,8 @@ impl Terminal {
             entry.interaction.strong_count() == 0,
             "Terminal session already has a pending call"
         );
-        if !args.chars.is_empty() {
+        let submitted_input = !args.chars.is_empty();
+        if submitted_input {
             ensure!(
                 args.chars.len() <= MAX_INPUT,
                 "Terminal input exceeds 8192 bytes"
@@ -785,7 +831,7 @@ impl Terminal {
                 .context("Terminal input transport is unavailable")?;
             log.input = Some(InputStatus::Pending);
         }
-        Ok(entry.wait(args.session_id, until, true))
+        Ok(entry.wait(args.session_id, until, true, submitted_input))
     }
 
     pub fn poll(&mut self, wait: &Wait) -> Result<Option<Outcome>> {
@@ -798,7 +844,7 @@ impl Terminal {
                 && log.next > entry.model_cursor
                 && !matches!(log.input, Some(InputStatus::Pending)))
         {
-            let result = log.model_result(&wait.id, entry.model_cursor);
+            let result = log.model_result(&wait.id, entry.model_cursor, wait.submitted_input);
             entry.model_cursor = log.next;
             return Ok(Some(result));
         }

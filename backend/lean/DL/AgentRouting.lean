@@ -251,7 +251,7 @@ def Channel.deliverable : Channel → Bool
 def allowedDecision (d : Thread.Directory) (ts : Thread.State) (core : Actor) (reactive : Bool) : Decision → Bool
   | .delegate request w goal => request.core == core && Thread.belongs d core w && !goal.isEmpty
   | .idleDispatch event goal => event > 0 && Thread.fits 16384 goal
-  | .read link => Thread.resolves d ts core .router link
+  | .read link => !Thread.isChannelLink ts core link && Thread.resolves d ts core .router link
   | .tell n ch text => ch.deliverable && !text.isEmpty && (reactive || proactive n)
 
 def commit (d : Thread.Directory) (ts : Thread.State) (s : Router) (epoch : Nat) (actions : List Decision) :
@@ -305,7 +305,7 @@ def delegation (history : Runtime.State) (child : Request) (w : Actor) (goal : S
     let job ← Runtime.job history parent
     let turn ← Runtime.owningTurn history parent
     if turn.actor != child.core then none else
-    pure (.delegate parent child w { job.input with text := goal } turn)
+    pure (.delegate parent child w (job.input.forChild goal) turn)
 
 inductive ReadResult where
   | thread (id : Thread.Id) (topic : Thread.Topic)

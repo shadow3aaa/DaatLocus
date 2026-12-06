@@ -22,6 +22,7 @@ const EXECUTION_TABLES: &[&str] = &[
     "notes",
     "native_note_calls",
     "native_worker_delegations",
+    "worker_task_titles",
     "terminal_receipts",
     "native_terminal_calls",
     "retired_workers",
@@ -31,6 +32,7 @@ const EXECUTION_TABLES: &[&str] = &[
     "snapshot_v1",
     "snapshot_v2",
     "threads",
+    "native_channel_calls",
     "thread_messages",
     "native_thread_reads",
     "thread_subscriptions",
@@ -269,6 +271,8 @@ fn project(input: &Path, output: &Path, slot: Option<&Slot>) -> Result<()> {
                 | "github_worker_reads"
                 | "github_login_receipts"
                 | "github_event_tasks"
+                | "worker_task_titles"
+                | "native_channel_calls"
         ) && !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM origin.sqlite_schema WHERE type='table' AND name=?1)",
             [table],

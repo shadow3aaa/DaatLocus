@@ -404,7 +404,7 @@ impl Port {
                     self.begin(s, id, "bash", None, &json!({"cmd":cmd}))?;
                 }
                 Operation::Finish { status } if !self.pending.contains_key(&id) => {
-                    self.settle(s, id, &json!({"exit_code":status}), status != 0)?;
+                    self.settle(s, id, &json!({"exit_code":status}), false)?;
                 }
                 _ => (),
             }

@@ -3,26 +3,29 @@ import DL.AgentNativeDelegate
 namespace DL.AgentNativeParallel
 
 open AgentNativeNote (Ticket Correlation validId)
-open AgentNativeDelegate (maxGoalBytes)
+open AgentNativeDelegate (maxGoalBytes Brief)
 
-def alias : String := "delegate_parallel"
-def minGoals : Nat := 2
+def minGoals : Nat := 1
 def maxGoals : Nat := 8
 
 def valid (goals : List String) : Bool :=
   minGoals ≤ goals.length && goals.length ≤ maxGoals && goals.all (Thread.fits maxGoalBytes)
 
-def texts : List AgentTool.Value → Option (List String)
-  | [] => some []
-  | .text goal :: rest => (texts rest).map (goal :: ·)
-  | _ => none
+def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List Brief) :=
+  AgentNativeDelegate.decode name AgentNativeDelegate.alias valid args id
 
-def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List String) := do
-  match args with
-  | .object [("goals", .array items)] =>
-    let goals ← texts items
-    if name == alias && valid goals && validId id then some goals else none
-  | _ => none
+theorem arrayOrder (goals : List String) :
+    AgentNativeDelegate.briefs (goals.map AgentTool.Value.text) =
+      some (goals.map fun goal => ⟨none, goal⟩) := by
+  induction goals <;> simp_all [AgentNativeDelegate.briefs, AgentNativeDelegate.readBrief]
+
+theorem conflictingGoalsNeverDecode (name id : String) (goal goals : AgentTool.Value) :
+    decode name (.object [("goal", goal), ("goals", goals)]) id = none := by
+  simp [decode, AgentNativeDelegate.decode, AgentNativeDelegate.conflictingTargets]
+
+theorem singletonGoal (name id goal : String) :
+    decode name (.object [("goal", .text goal)]) id =
+    decode name (.object [("goal", .array [.text goal])]) id := rfl
 
 structure Assignment where
   worker : Actor
@@ -34,7 +37,7 @@ def children (parent : Request) (plan : List Assignment) : List Request :=
 
 def facts (t : Ticket) (body : Body) (plan : List Assignment) : List DL.Event :=
   plan.flatMap (fun a => [.spawn t.request.core a.worker,
-    .delegate t.request (.child t.request a.key) a.worker {body with text := a.goal} t.turn]) ++
+    .delegate t.request (.child t.request a.key) a.worker (body.forChild a.goal) t.turn]) ++
     [.waitFor t.request "child" t.turn, .endTurn t.turn]
 
 structure Row where
@@ -71,9 +74,8 @@ def receipt (row : Row) (parent : Request) (worker : Actor) (phase : Request →
     (join phase row.children).map (row.correlation, ·) else none
 
 structure Contract : Prop where
-  boundedInput : ∀ name args id goals, decode name args id = some goals →
-    name = alias ∧ validId id = true ∧ minGoals ≤ goals.length ∧ goals.length ≤ maxGoals ∧
-    ∀ goal ∈ goals, Thread.fits maxGoalBytes goal = true
+  boundedInput : ∀ name args id tasks, decode name args id = some tasks →
+    name = AgentNativeDelegate.alias ∧ validId id = true ∧ valid (tasks.map Brief.goal) = true
   atomic : ∀ dev h t goals correlation allowed ok after row,
     Commit dev h t goals correlation allowed ok after (some row) →
     allowed = true ∧ ok = true ∧ valid goals = true ∧
@@ -111,17 +113,8 @@ private theorem joined {phase ids rows} (h : join phase ids = some rows) :
 theorem verified : Contract := by
   constructor
   · intro name args id goals h
-    unfold decode at h
-    split at h
-    · rename_i items
-      cases txt : texts items with
-      | none => simp [txt] at h
-      | some decoded =>
-        simp [txt, Bool.and_eq_true,beq_iff_eq] at h
-        obtain ⟨⟨⟨name, bounds⟩, id⟩, rfl⟩ := h
-        simp [valid, Bool.and_eq_true, List.all_eq_true] at bounds
-        exact ⟨name,id,bounds.1.1,bounds.1.2,bounds.2⟩
-    · contradiction
+    obtain ⟨name, bounds, id⟩ := AgentNativeDelegate.decodeBound h
+    exact ⟨name,id,bounds⟩
   · intro dev h t goals correlation allowed ok after row step
     cases step with
     | installed a b valid goal job guarded => exact ⟨a,b,valid,_,_,rfl,goal,job,guarded⟩

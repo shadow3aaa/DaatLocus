@@ -10,11 +10,11 @@ structure Image (α : Type) where
   host : App.Host
   data : α
 
-def fresh (defaults : α) : Image α := ⟨Welcome.host, defaults⟩
+def fresh (text : Welcome.Text) (defaults : α) : Image α := ⟨Welcome.host text, defaults⟩
 
-def load (m : Medium) (defaults : α) (saved : Option (Image α)) : Image α := match m with
-  | .disk => saved.getD (fresh defaults)
-  | .memory => fresh defaults
+def load (m : Medium) (text : Welcome.Text) (defaults : α) (saved : Option (Image α)) : Image α := match m with
+  | .disk => saved.getD (fresh text defaults)
+  | .memory => fresh text defaults
 
 /-- Physical workspace writes emitted on commit. In-instance state advances
     on either medium. An empty effect list means *no writes*, not write/undo. -/
@@ -39,29 +39,30 @@ theorem memoryTrace {i t : Image α} (run : Run .memory d cat i effects t) :
   | commitData _ ih => exact ih
 
 structure FirstOpenSpec (d : Device) : Prop where
-  firstOpen : ∀ {α} (defaults : α), load .disk defaults none = fresh defaults
-  privateOpen : ∀ {α} (defaults : α) saved, load .memory defaults saved = fresh defaults
-  reopen : ∀ {α} (defaults : α) saved, load .disk defaults (some saved) = saved
-  validImage : ∀ later, App.Valid d (Welcome.catalog later) Welcome.host
-  sampleConversation : sessions Welcome.history = [⟨Welcome.core,Welcome.title,.unbound,.active⟩] ∧
-    original Welcome.history Welcome.request = some Welcome.question ∧
-    phase Welcome.history Welcome.request = some (.finished (.success Welcome.answer)) ∧ active Welcome.history Welcome.core = none
+  firstOpen : ∀ {α} text (defaults : α), load .disk text defaults none = fresh text defaults
+  privateOpen : ∀ {α} text (defaults : α) saved, load .memory text defaults saved = fresh text defaults
+  reopen : ∀ {α} text (defaults : α) saved, load .disk text defaults (some saved) = saved
+  validImage : ∀ text later, App.Valid d (Welcome.catalog text later) (Welcome.host text)
+  sampleConversation : ∀ (text : Welcome.Text), sessions (Welcome.history text) = [⟨Welcome.core,text.title,.unbound,.active⟩] ∧
+    original (Welcome.history text) Welcome.request = some (Welcome.question text) ∧
+    phase (Welcome.history text) Welcome.request = some (.finished (.success (Welcome.answer text))) ∧
+    active (Welcome.history text) Welcome.core = none
 
 theorem firstOpenVerified (d : Device) : FirstOpenSpec d :=
-  ⟨fun _ => rfl, fun _ _ => rfl, fun _ _ => rfl, Welcome.valid d, Welcome.contents⟩
+  ⟨fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ _ => rfl, Welcome.valid d, Welcome.contents⟩
 
 structure Contract (d : Device) : Prop where
-  isolation : ∀ {α cat defaults saved effects} {t : Image α},
-    Run .memory d (Welcome.catalog cat) (load .memory defaults saved) effects t →
-    effects = [] ∧ App.Valid d (Welcome.catalog cat) t.host ∧ load .memory defaults saved = fresh defaults
+  isolation : ∀ {α cat text defaults saved effects} {t : Image α},
+    Run .memory d (Welcome.catalog text cat) (load .memory text defaults saved) effects t →
+    effects = [] ∧ App.Valid d (Welcome.catalog text cat) t.host ∧ load .memory text defaults saved = fresh text defaults
   warmResume : ∀ {α cat} (h : App.Host) (data : α), h.mode = .foreground →
     Run .memory d cat ⟨h,data⟩ [] ⟨App.activate {h with mode := .suspended},data⟩
 
 theorem verified (d : Device) : Contract d := by
   constructor
-  · intro α cat defaults saved effects t run
+  · intro α cat text defaults saved effects t run
     obtain ⟨empty,path⟩ := memoryTrace run
-    exact ⟨empty,App.validLater (Welcome.valid d cat) path,rfl⟩
+    exact ⟨empty,App.validLater (Welcome.valid d text cat) path,rfl⟩
   · intro α cat h data fg
     exact .host (.suspend fg) (.host (.resume rfl) .stop)
 

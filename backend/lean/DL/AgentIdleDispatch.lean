@@ -15,11 +15,11 @@ def allowsWorkerTools (background : Bool) : Bool := !background
 def plan (core worker : Actor) (goal : String) (h : Runtime.State) : List DL.Event :=
       let root := Request.root core h.length
       let child := Request.child root 0
-      let input := DL.Event.commitInput core h.length ⟨backgroundLabel,[],[]⟩
+      let input := DL.Event.commitInput core h.length ⟨backgroundLabel,[],[],[]⟩
       let t := Turn.mk core ((Runtime.directory h).tail core) (h.length + 1)
       let tick := DL.Event.tick core
       let spawn := DL.Event.spawn core worker
-      let delegate := DL.Event.delegate root child worker ⟨goal,[],[]⟩ t
+      let delegate := DL.Event.delegate root child worker ⟨goal,[],[],[]⟩ t
       let wait := DL.Event.waitFor root "child" t
       [input,tick,spawn,delegate,wait,.endTurn t]
 

@@ -152,7 +152,12 @@ fn append_arg(dst: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn attach(console: &Console, source: &OsStr, tool_port: Option<&OsStr>) -> io::Result<OwnedHandle> {
+fn attach(
+    console: &Console,
+    source: &OsStr,
+    tool_port: Option<&OsStr>,
+    host_path: bool,
+) -> io::Result<OwnedHandle> {
     let image = std::env::current_exe()?;
     let module: Vec<u16> = image.as_os_str().encode_wide().chain([0]).collect();
     let mut argv = Vec::new();
@@ -165,6 +170,10 @@ fn attach(console: &Console, source: &OsStr, tool_port: Option<&OsStr>) -> io::R
             argv.push(b' ' as u16);
         }
         append_arg(&mut argv, arg)?;
+    }
+    if host_path {
+        argv.push(b' ' as u16);
+        append_arg(&mut argv, OsStr::new(crate::HOST_PATH_ARG))?;
     }
     if let Some(path) = tool_port {
         for arg in [OsStr::new("--dl-tool-port"), path] {
@@ -189,7 +198,11 @@ fn attach(console: &Console, source: &OsStr, tool_port: Option<&OsStr>) -> io::R
             null(),
             0,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            environment.as_ptr().cast(),
+            if host_path {
+                null()
+            } else {
+                environment.as_ptr().cast()
+            },
             null(),
             &startup.StartupInfo,
             &mut process,
@@ -205,7 +218,11 @@ fn attach(console: &Console, source: &OsStr, tool_port: Option<&OsStr>) -> io::R
     }
 }
 
-pub(super) fn run(args: &[OsString], tool_port: Option<&OsStr>) -> io::Result<i32> {
+pub(super) fn run(
+    args: &[OsString],
+    tool_port: Option<&OsStr>,
+    host_path: bool,
+) -> io::Result<i32> {
     let [_, _, source] = args else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -247,7 +264,7 @@ pub(super) fn run(args: &[OsString], tool_port: Option<&OsStr>) -> io::Result<i3
                 stdout.flush()?;
             }
         })?;
-    let child = attach(&console, source, tool_port)?;
+    let child = attach(&console, source, tool_port, host_path)?;
     thread::Builder::new()
         .name("dl-conpty-input".into())
         .spawn(move || {

@@ -13,8 +13,27 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Copy supplied by the local host for a new workspace (DL.Runtime.Welcome.Text).
+#[derive(Clone)]
+pub struct WelcomeText {
+    pub title: String,
+    pub question: String,
+    pub answer: String,
+}
+
+impl Default for WelcomeText {
+    fn default() -> Self {
+        Self {
+            title: "Example session".into(),
+            question: "How do I turn a discussion into a next step?".into(),
+            answer: "Write down what you agreed on, then pick one thing you can do now.\n\nFor example, after planning a trip, your next step could be: tonight, look up two trains that leave on Saturday and send the times and fares to your travel companions.".into(),
+        }
+    }
+}
+
 /// DL.Runtime.Welcome.history, in chronological order for the fact store.
-fn welcome_facts() -> [Event; 7] {
+fn welcome_facts(text: WelcomeText) -> Result<[Event; 7]> {
+    ensure!(!text.title.is_empty(), "The example session title is empty");
     let core = 1;
     let request = Request::root(core, 0);
     let turn = Turn {
@@ -22,12 +41,11 @@ fn welcome_facts() -> [Event; 7] {
         slot: 0,
         epoch: 3,
     };
-    let question = Body::from("How do I turn a discussion into a next step?".to_owned());
-    let answer = Body::from("Write down what you agreed on, then pick one thing you can do now.\n\nFor example, after planning a trip, your next step could be: tonight, look up two trains that leave on Saturday and send the times and fares to your travel companions.".to_owned());
-    [
+    let answer = Body::from(text.answer);
+    Ok([
         Event::NewSession(core, SessionBinding::Unbound),
-        Event::RenameSession(core, "Example session".into()),
-        Event::Accept(core, 0, question, request.clone()),
+        Event::RenameSession(core, text.title),
+        Event::Accept(core, 0, Body::from(text.question), request.clone()),
         Event::Tick(core),
         Event::Reply(request.clone(), answer.clone(), turn),
         Event::Publish(
@@ -37,7 +55,7 @@ fn welcome_facts() -> [Event; 7] {
             turn,
         ),
         Event::EndTurn(turn),
-    ]
+    ])
 }
 
 pub struct Store {
@@ -103,6 +121,10 @@ impl Resources for Boundary<'_> {
                 children.peek().is_some() && children.all(|(_, j)| !j.phase.live())
             }
             "device" => self.k.confirmed.keys().any(|c| &c.request == r),
+            crate::native_permission::WAIT_REASON => {
+                crate::team::live(self.k, r, source.actor)
+                    && crate::native_permission::reviewed(self.db, r, source.actor).unwrap_or(false)
+            }
             crate::team::WAIT_REASON => {
                 crate::team::waiting(self.k, r, source)
                     && crate::team::ready(self.db, r, source).unwrap_or(false)
@@ -199,10 +221,7 @@ impl Boundary<'_> {
         else {
             return Delegation::Wait;
         };
-        let body = Body {
-            text: goal.to_owned(),
-            ..job.body.clone()
-        };
+        let body = job.body.for_child(goal.to_owned());
         let fact = Event::Delegate(parent, child.clone(), worker, body, turn);
         if self.k.allows(&fact, self) {
             Delegation::Apply(fact)
@@ -225,12 +244,16 @@ impl Boundary<'_> {
     }
 }
 impl Store {
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.db.path() == Some("")
+    }
+
     pub(crate) fn create_transfer_schema(path: &Path) -> Result<()> {
         let db = Connection::open(path)?;
         Self::configure_disk(&db)?;
-        Self::init(db, None, None, crate::deployment::Open::Unmanaged).map(drop)
+        Self::init(db, None, None, crate::deployment::Open::Unmanaged, None).map(drop)
     }
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open(path)?;
         Self::configure_disk(&db)?;
         Self::init(
@@ -238,6 +261,7 @@ impl Store {
             Some(config_dir(path)),
             path.parent().map(Path::to_owned),
             crate::deployment::Open::Unmanaged,
+            Some(welcome),
         )
     }
 
@@ -249,6 +273,7 @@ impl Store {
             None,
             path.parent().map(Path::to_owned),
             crate::deployment::Open::Leased(lease),
+            None,
         )
     }
 
@@ -260,6 +285,7 @@ impl Store {
             None,
             path.parent().map(Path::to_owned),
             crate::deployment::Open::Service,
+            None,
         )
     }
 
@@ -270,10 +296,16 @@ impl Store {
         Ok(())
     }
 
-    pub fn memory() -> Result<Self> {
+    pub fn memory(welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open_in_memory()?;
         db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA journal_mode=MEMORY;")?;
-        Self::init(db, None, None, crate::deployment::Open::Unmanaged)
+        Self::init(
+            db,
+            None,
+            None,
+            crate::deployment::Open::Unmanaged,
+            Some(welcome),
+        )
     }
 
     fn init(
@@ -281,6 +313,7 @@ impl Store {
         config_dir: Option<PathBuf>,
         private_dir: Option<PathBuf>,
         mode: crate::deployment::Open<'_>,
+        welcome: Option<WelcomeText>,
     ) -> Result<Self> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)?;
         tx.execute_batch(crate::deployment::SCHEMA)?;
@@ -319,6 +352,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS snapshot_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
         tx.execute_batch(frontend_settings::SCHEMA)?;
         tx.execute_batch(crate::threads::SCHEMA)?;
+        tx.execute_batch(crate::native_channel::SCHEMA)?;
         tx.execute_batch(crate::permission::SCHEMA)?;
         crate::permission::ensure_auto_policy(&tx)?;
         tx.execute_batch(crate::native_permission::SCHEMA)?;
@@ -355,8 +389,8 @@ impl Store {
         let frontend_settings = frontend_settings::load(&tx, config_dir.as_deref())?;
         user_profile::init(&tx)?;
         let user_profile = user_profile::load(&tx, config_dir.is_some())?;
-        if !initialized {
-            for event in welcome_facts() {
+        if let Some(welcome) = welcome.filter(|_| !initialized) {
+            for event in welcome_facts(welcome)? {
                 tx.execute(
                     "INSERT INTO facts(body) VALUES (?)",
                     [serde_json::to_string(&event)?],
@@ -484,13 +518,23 @@ impl Store {
         if !self.can_request_permission(g, r, turn, &scope, &selection.input.reason)
             || !crate::team::live(&self.kernel, r, turn.actor)
             || self.idle_task_source(r)?.is_some()
+            || crate::native_permission::exists(&self.db, r, turn.actor)?
         {
             return Ok(false);
         }
-        let tx = self.db.transaction()?;
-        let recorded = crate::native_permission::stage(&tx, r, turn.actor, &scope, selection)?;
-        tx.commit()?;
-        Ok(recorded)
+        self.commit_batch_with(
+            g,
+            vec![
+                Event::WaitFor(
+                    r.clone(),
+                    crate::native_permission::WAIT_REASON.into(),
+                    turn,
+                ),
+                Event::EndTurn(turn),
+            ],
+            |tx| crate::native_permission::stage(tx, r, turn.actor, &scope, selection),
+        )?;
+        Ok(true)
     }
 
     pub(crate) fn permission_reviews(
@@ -959,12 +1003,63 @@ impl Store {
         if !self.owns_router_core(generation, r, turn) {
             return Ok(false);
         }
-        let staged = agent_routing::install_core_read(&mut self.db, r, epoch, selection)?;
+        let staged =
+            agent_routing::install_core_read(&mut self.db, &self.kernel, r, epoch, selection)?;
         if !staged {
             // A still-current but now ineligible selection must free its capture.
             agent_routing::abandon_core_capture(&mut self.db, r.core, epoch)?;
         }
         Ok(staged)
+    }
+
+    pub(crate) fn channel_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
+        Ok(self.channel_turn(g, r, turn)?
+            && crate::native_channel::available(&self.db, r, turn.actor)?)
+    }
+
+    fn channel_turn(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
+        if r.children.is_empty() {
+            return Ok(self.owns_router_core(g, r, turn));
+        }
+        Ok(self.foreground
+            && self.generation == g
+            && self.kernel.online()
+            && self.kernel.owns(r, turn)
+            && self.kernel.jobs[r].phase == Phase::Running
+            && crate::team::live(&self.kernel, r, turn.actor)
+            && self.idle_task_source(r)?.is_none())
+    }
+
+    pub(crate) fn commit_channel(
+        &mut self,
+        g: u64,
+        r: &Request,
+        turn: Turn,
+        epoch: Option<u64>,
+        selection: &crate::native_channel::Selection,
+    ) -> Result<crate::native_channel::Commit> {
+        use crate::native_channel::Commit;
+        if !self.channel_turn(g, r, turn)? || r.children.is_empty() != epoch.is_some() {
+            return Ok(Commit::Stale);
+        }
+        let tx = self.db.transaction()?;
+        if let Some(epoch) = epoch
+            && !agent_routing::core_capture_current(&tx, r.core, epoch)?
+        {
+            return Ok(Commit::Stale);
+        }
+        let access = crate::threads::Access {
+            kernel: &self.kernel,
+            core: r.core,
+        };
+        let outcome = crate::native_channel::stage(&tx, access, r, turn.actor, selection)?;
+        if outcome == Commit::Applied {
+            if let Some(epoch) = epoch {
+                agent_routing::abandon_core_in(&tx, r.core, epoch)?;
+            }
+            tx.commit()?;
+        }
+        Ok(outcome)
     }
 
     pub(crate) fn apply_router_core(
@@ -1006,15 +1101,18 @@ impl Store {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                linked = Some(children);
+                linked = Some((children, decision.titles));
                 events
             }
         };
         events.push(Event::EndTurn(turn));
         self.commit_batch_with(generation, events, |tx| {
             agent_routing::settle_core_plan(tx, r, epoch)?;
-            if let Some(children) = linked {
+            if let Some((children, titles)) = linked {
                 crate::native_router::link(tx, r, epoch, &children)?;
+                if let Some(titles) = titles {
+                    crate::native_delegate::bind_titles(tx, &children, &titles)?;
+                }
             }
             if let Some(children) = legacy {
                 crate::dispatch_route::record_legacy(tx, r, epoch, &children)?;
@@ -1275,7 +1373,14 @@ impl Store {
         agent_routing::idle_task_source(&self.db, request)
     }
 
-    pub(crate) fn thread_read_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
+    pub(crate) fn router_read_offer(&self, r: &Request) -> Result<Vec<crate::ThreadLink>> {
+        if !crate::native_router_read::available(&self.db, r, None)? {
+            return Ok(Vec::new());
+        }
+        crate::native_read::known_links(&self.db, &self.kernel, r, crate::ThreadPrincipal::Router)
+    }
+
+    fn thread_read_available(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
         Ok(self.foreground
             && self.generation == g
             && self.kernel.online()
@@ -1285,6 +1390,29 @@ impl Store {
             && crate::native_read::available(&self.db, r, turn.actor)?)
     }
 
+    pub(crate) fn thread_read_offer(
+        &self,
+        g: u64,
+        r: &Request,
+        turn: Turn,
+    ) -> Result<Vec<crate::ThreadMessageId>> {
+        if !self.thread_read_available(g, r, turn)? {
+            return Ok(Vec::new());
+        }
+        Ok(crate::native_read::known_links(
+            &self.db,
+            &self.kernel,
+            r,
+            crate::ThreadPrincipal::Worker(turn.actor),
+        )?
+        .into_iter()
+        .filter_map(|link| match link {
+            crate::ThreadLink::Message(id) => Some(id),
+            _ => None,
+        })
+        .collect())
+    }
+
     pub(crate) fn read_native_thread(
         &mut self,
         g: u64,
@@ -1292,7 +1420,7 @@ impl Store {
         turn: Turn,
         selection: &crate::native_read::Selection,
     ) -> Result<bool> {
-        if !self.thread_read_offer(g, r, turn)? {
+        if !self.thread_read_available(g, r, turn)? {
             return Ok(false);
         }
         let tx = self.db.transaction()?;
@@ -1329,12 +1457,14 @@ impl Store {
         source: Turn,
         selection: &crate::native_delegate::Selection,
     ) -> Result<bool> {
-        if !selection.goals.valid() || !self.delegate_offer(g, r, source, Some(selection))? {
+        if !crate::native_delegate::valid_goals(&selection.goals, crate::native_delegate::MAX_GOALS)
+            || !self.delegate_offer(g, r, source, Some(selection))?
+        {
             return Ok(false);
         }
         let mut worker = self.kernel.highest;
         let mut key = 0_u64;
-        let goals = selection.goals.items();
+        let goals = &selection.goals;
         let mut children = Vec::with_capacity(goals.len());
         let mut events = Vec::with_capacity(goals.len() * 2 + 2);
         for goal in goals {
@@ -1346,10 +1476,7 @@ impl Store {
             }
             worker = worker.checked_add(1).context("Actor ID exhausted")?;
             let child = r.child(key);
-            let body = Body {
-                text: goal.clone(),
-                ..self.kernel.jobs[r].body.clone()
-            };
+            let body = self.kernel.jobs[r].body.for_child(goal.clone());
             events.push(Event::Spawn(r.core, worker));
             events.push(Event::Delegate(
                 r.clone(),
@@ -2502,10 +2629,7 @@ impl Store {
                 r.clone(),
                 r.child(key),
                 worker,
-                Body {
-                    text: goal.clone(),
-                    ..parent.body.clone()
-                },
+                parent.body.for_child(goal.clone()),
                 turn,
             ));
         }

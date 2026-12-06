@@ -4,10 +4,7 @@ use crate::{
     host::{conversation_updates, with_backend},
     res::I18N,
 };
-use dl_backend::{
-    Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode, TerminalOutput,
-    TerminalStatus,
-};
+use dl_backend::{Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode};
 use std::{collections::BTreeMap, sync::Arc};
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -78,7 +75,6 @@ pub(crate) fn conversation_content(child: RenderSlot) {
 enum RowKey {
     Owner(MessageKey),
     Core(u64, usize),
-    Terminal(u64, u64),
     Notice(u64, u32),
     Request(u64),
     Comment(u64, u32),
@@ -107,6 +103,7 @@ impl TaskState {
             Phase::Waiting(reason) => Self::Waiting(match reason.as_str() {
                 "child" | "team" => "activity-worker-waiting-workers",
                 "device" | "device-profile" => "activity-worker-waiting-device",
+                "permission-review" => "activity-worker-waiting-permission",
                 _ => "activity-worker-waiting",
             }),
             Phase::Finished(Outcome::Failure(reason)) => Self::Failed(reason.clone()),
@@ -200,13 +197,6 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             push_turn(r.key, job.body, job.inbox, job.answers, true, state, steps);
         }
     }
-    // TEMPORARY: demo timeline on the first answer (crate::demo_trace).
-    if let Some(MessageRow::Core { steps, .. }) = rows
-        .iter_mut()
-        .find(|row| matches!(row, MessageRow::Core { .. }))
-    {
-        *steps = Some(Arc::new(crate::demo_trace::main_agent()));
-    }
     Ok(Arc::new(rows))
 }
 
@@ -279,7 +269,6 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let history = remember(|| {
         with_backend(|backend| conversation_rows(backend, core)).map_err(|e| e.to_string())
     });
-    let terminal = remember(|| Arc::new(Vec::new()));
     // Answer text streaming in for running main-agent requests, by key.
     let previews = remember(|| Arc::new(BTreeMap::<u64, (String, String)>::new()));
     // The tool call whose raw JSON is open in the sheet.
@@ -356,11 +345,6 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     }
                     previews.set_if_changed(Arc::new(next));
                 }
-                if previous.is_none_or(|old| {
-                    old.terminal != revision.terminal || old.messages != revision.messages
-                }) {
-                    terminal.set_if_changed(Arc::new(backend.terminal_output(core)));
-                }
             }
             previous = Some(revision);
             if updates.changed().await.is_err() {
@@ -374,7 +358,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let viewport = remember(|| 0.0_f32);
     let viewport_height = remember(|| 0.0_f32);
     let footer_height = remember(|| Px::ZERO);
-    let shown = remember(|| (0_usize, 0_usize, 0_usize, 0_usize));
+    let shown = remember(|| (0_usize, 0_usize, 0_usize));
     let follow = remember(|| Follow {
         active: true,
         position: 0.0,
@@ -439,14 +423,13 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
             let streamed =
                 previews.with(|p| p.values().map(|(a, t)| a.len() + t.len()).sum::<usize>());
-            let outputs = terminal.with(|t| t.len());
             let extra = activity
                 .with(|a| a.notices.len() + a.requests.len() + usize::from(a.comment.is_some()));
-            let signature = (rows, streamed, outputs, extra);
+            let signature = (rows, streamed, extra);
             if shown.get() != signature {
                 shown.set(signature);
                 if follow.with(|f| f.active) && viewport_height.get() > 0.0 {
-                    let end = rows + extra + outputs;
+                    let end = rows + extra;
                     let offset =
                         (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
                     scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
@@ -598,18 +581,6 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     });
                 },
             );
-            let outputs = terminal.get();
-            let keys = outputs.clone();
-            list.items_with_key(
-                outputs.len(),
-                move |i| RowKey::Terminal(keys[i].generation, keys[i].serial),
-                move |i| {
-                    let outputs = outputs.clone();
-                    conversation_content(move || {
-                        terminal_row(outputs[i].clone());
-                    });
-                },
-            );
             list.item_with_key(RowKey::End, move || {
                 bottom_sentinel(scroll, viewport, footer_height, follow);
             });
@@ -625,72 +596,20 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                 )
                 .children(move || {
                     conversation_content(move || {
-                        crate::workers_panel::workers_status(core, workers);
+                        row()
+                            .cross_axis_alignment(CrossAxisAlignment::Center)
+                            .children(move || {
+                                crate::workers_panel::workers_status(core, workers);
+                                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                                if crate::host::in_memory() {
+                                    crate::diagnostics::export_button(core);
+                                }
+                            });
                     });
                     conversation_content(move || composer(core, accepted));
                 });
             crate::workers_panel::workers_sheet(core, workers, detail);
             crate::timeline::tool_sheet(detail);
-        });
-}
-
-#[tessera]
-fn terminal_row(output: TerminalOutput) {
-    let theme = use_context::<MaterialTheme>().unwrap().get();
-    let status = match output.status {
-        TerminalStatus::Starting => I18N.text("terminal-starting"),
-        TerminalStatus::Running => I18N.text("terminal-running"),
-        TerminalStatus::Draining => I18N.text("terminal-draining"),
-        TerminalStatus::Failed => I18N.text("terminal-failed"),
-        TerminalStatus::Exited => match (output.exit_code, output.signal) {
-            (Some(code), _) => {
-                I18N.format("terminal-exit-code", [("code", code.to_string().into())])
-            }
-            (_, Some(signal)) => I18N.format(
-                "terminal-exit-signal",
-                [("signal", signal.to_string().into())],
-            ),
-            _ => I18N.text("terminal-exited"),
-        },
-    };
-    let start = output
-        .output
-        .ceil_char_boundary(output.output.len().saturating_sub(8192));
-    let omitted = output.omitted_bytes + start as u64;
-    let body: String = output.output[start..]
-        .chars()
-        .filter_map(|c| match c {
-            '\n' | '\t' => Some(c),
-            '\r' => None,
-            '\u{1b}' => Some('\u{241b}'),
-            c if c.is_control() => Some('\u{fffd}'),
-            c => Some(c),
-        })
-        .collect();
-    column()
-        .modifier(Modifier::new().padding_all(Dp(8.0)))
-        .children(move || {
-            text(I18N.format(
-                "terminal-heading",
-                [
-                    ("serial", output.serial.to_string().into()),
-                    ("status", status.clone().into()),
-                ],
-            ))
-            .style(theme.typography.label_large);
-            if omitted != 0 || output.output_incomplete {
-                text(I18N.text("terminal-output-incomplete"))
-                    .color(theme.color_scheme.on_surface_variant)
-                    .style(theme.typography.body_small);
-            }
-            if let Some(error) = &output.error {
-                text(error.clone())
-                    .color(theme.color_scheme.error)
-                    .style(theme.typography.body_small);
-            }
-            if !body.is_empty() {
-                text(body.clone()).style(theme.typography.body_small);
-            }
         });
 }
 

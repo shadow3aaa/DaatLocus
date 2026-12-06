@@ -18,6 +18,42 @@ def unique [BEq α] : List α → Bool
   | [] => true
   | x :: xs => !xs.contains x && unique xs
 
+namespace NativeInput
+
+/-- Presentation only: place the batch branch first in the Provider-facing
+    `anyOf`. Some tool generators are order-sensitive; admission is unchanged. -/
+def arrayBranch (max : Nat) (item : Value) : Value :=
+  .object [("type", .text "array"), ("minItems", .integer 1),
+    ("maxItems", .integer (Int.ofNat max)), ("items", item)]
+
+def arrayFirst (max : Nat) (item : Value) (single : List Value) : Value :=
+  .object [("anyOf", .array (arrayBranch max item :: single))]
+
+/-- The model renders one value or an ordered list of values. The canonical
+    executor input does not retain that presentation choice. -/
+def items : Value → List Value
+  | .array xs => xs
+  | v => [v]
+
+theorem scalarText (text : String) : items (.text text) = items (.array [.text text]) := rfl
+
+/-- Field synonyms do not introduce precedence or silently shadow goals. -/
+def target (fields : List (String × Value)) : Option Value :=
+  match fields.lookup "goal", fields.lookup "goals" with
+  | some v, none | none, some v => some v
+  | _, _ => none
+
+theorem conflict {fields a b} (ha : fields.lookup "goal" = some a)
+    (hb : fields.lookup "goals" = some b) : target fields = none := by simp [target, ha, hb]
+
+def object (allowed : List String) : Value → Option (List (String × Value))
+  | .object fields =>
+    if unique (fields.map Prod.fst) && fields.all (fun field => allowed.contains field.1) then
+      some fields else none
+  | _ => none
+
+end NativeInput
+
 def validates : Nat → Schema → Value → Bool
   | 0, _, _ => false
   | _+1, .null, .null => true
@@ -304,8 +340,8 @@ def resolveCall (p : ProviderPort) (offered : List Definition) (wire : Value) : 
 def maxWord : Int := 18446744073709551615
 
 /-- The existing terminal port takes these two closed input objects. The same
-    values produce the provider description and gate admission. The native
-    sandbox still performs its own path and command checks. -/
+    shapes produce the provider schema and gate canonical execution. The
+    native sandbox still performs its own path and command checks. -/
 def terminalInput (tool : Terminal.Tool) : Schema :=
   match tool with
   | .exec => .object [("cmd", true, .text 8192), ("workdir", false, .text 16384),
@@ -315,9 +351,34 @@ def terminalInput (tool : Terminal.Tool) : Schema :=
 
 def terminalOffer (tool : Terminal.Tool) : ToolId := ⟨.terminal, Terminal.name tool, 1⟩
 
-def terminalArgs (offered : List Terminal.Tool) (alias : Nat) (args : Value) : Option Terminal.Tool := do
+/-- Bash accepts either spelling, but only identical strings can coexist. -/
+def bashCommand (cmd command : Option Value) : Option Value :=
+  match cmd, command with
+  | some v, none | none, some v => some v
+  | some (.text a), some (.text b) => if a == b then some (.text a) else none
+  | _, _ => none
+
+theorem bashCommandSame (cmd : String) :
+    bashCommand (some (.text cmd)) (some (.text cmd)) = some (.text cmd) := by
+  simp [bashCommand]
+
+theorem bashCommandConflict {a b : String} (ne : a ≠ b) :
+    bashCommand (some (.text a)) (some (.text b)) = none := by
+  simp [bashCommand, ne]
+
+def normalizeTerminalArgs (tool : Terminal.Tool) (args : Value) : Option Value :=
+  match tool, args with
+  | .writeStdin, _ => some args
+  | .exec, .object fields => do
+    if !unique (fields.map Prod.fst) then none else
+      let cmd ← bashCommand (fields.lookup "cmd") (fields.lookup "command")
+      pure (.object (("cmd", cmd) :: fields.filter (fun f => f.1 != "cmd" && f.1 != "command")))
+  | .exec, _ => none
+
+def terminalArgs (offered : List Terminal.Tool) (alias : Nat) (args : Value) : Option (Terminal.Tool × Value) := do
   let tool ← offered[alias]?
-  if validates 32 (terminalInput tool) args then some tool else none
+  let canonical ← normalizeTerminalArgs tool args
+  if validates 32 (terminalInput tool) canonical then some (tool, canonical) else none
 
 /-- Calls generated through the native offer retain the revision when written
     to the existing terminal ledger. Old rows without a revision belong to
@@ -350,8 +411,9 @@ structure Contract : Prop where
   providerBound : ∀ p, ProviderAssumptions p → ∀ defs wire d args,
     resolveCall p defs wire = some (d, args) →
     ∃ alias, p.nativeCall wire alias args ∧ p.advertised (p.encode defs) alias d.id
-  terminalArgsBound : ∀ offered alias args tool, terminalArgs offered alias args = some tool →
-    offered[alias]? = some tool ∧ validates 32 (terminalInput tool) args = true
+  terminalArgsBound : ∀ offered alias args tool canonical, terminalArgs offered alias args = some (tool, canonical) →
+    offered[alias]? = some tool ∧ normalizeTerminalArgs tool args = some canonical ∧
+    validates 32 (terminalInput tool) canonical = true
   terminalRevisionBound : ∀ tool revision args, terminalDispatchable tool revision args = true →
     revision = (terminalOffer tool).revision
 

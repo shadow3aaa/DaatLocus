@@ -33,6 +33,7 @@ use tessera_ui::{Callback, Dp, Modifier, State, key, launch_once, remember, tess
 pub(crate) struct WorkerEntry {
     request: Request,
     worker: Actor,
+    title: String,
     goal: String,
     phase: Phase,
     notes: Vec<String>,
@@ -45,6 +46,16 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
             .into_iter()
             .filter(|(r, ..)| !r.children.is_empty())
             .map(|(request, job, _)| WorkerEntry {
+                title: b
+                    .worker_task_title(&request)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        I18N.format(
+                            "worker-task-untitled",
+                            [("id", job.actor.to_string().into())],
+                        )
+                    }),
                 notes: b
                     .notes(&request)
                     .into_iter()
@@ -61,15 +72,6 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
             .collect::<Vec<_>>())
     })
     .unwrap_or_default();
-    // TEMPORARY: demo Worker for review (crate::demo_trace).
-    entries.push(WorkerEntry {
-        request: Request::root(core, u64::MAX),
-        worker: 0,
-        goal: "Run the test suite and check the PR diff".into(),
-        phase: Phase::Running,
-        notes: vec!["Tests pass on Windows".into()],
-        steps: Arc::new(crate::timeline::visible_steps(&crate::demo_trace::worker())),
-    });
     // Live tasks first, then the rest in task order.
     entries.sort_by_key(|e| !e.phase.live());
     entries
@@ -82,6 +84,7 @@ fn phase_label(phase: &Phase) -> String {
         Phase::Waiting(reason) => match reason.as_str() {
             "child" | "team" => "activity-worker-waiting-workers",
             "device" | "device-profile" => "activity-worker-waiting-device",
+            "permission-review" => "activity-worker-waiting-permission",
             _ => "activity-worker-waiting",
         },
         Phase::Finished(Outcome::Success(_)) => "worker-succeeded",
@@ -180,7 +183,9 @@ pub(crate) fn workers_sheet(
                 .get()
                 .and_then(|r| entries.iter().find(|e| e.request == r).cloned());
             key(
-                current.as_ref().map(|e| e.request.key),
+                current
+                    .as_ref()
+                    .map(|e| (e.request.key, e.request.children.clone())),
                 move || match current.clone() {
                     Some(entry) => {
                         worker_detail(entry, selected, detail);
@@ -249,7 +254,10 @@ fn worker_list(entries: Vec<WorkerEntry>, selected: State<Option<Request>>, clos
                             .color(theme.color_scheme.on_surface_variant);
                     }
                     for entry in entries.clone() {
-                        worker_row(entry, selected);
+                        key(
+                            (entry.request.key, entry.request.children.clone()),
+                            move || worker_row(entry.clone(), selected),
+                        );
                     }
                 });
         });
@@ -295,6 +303,7 @@ fn worker_row(entry: WorkerEntry, selected: State<Option<Request>>) {
     }
     let request = entry.request.clone();
     let phase = entry.phase.clone();
+    let title = entry.title;
     list_item()
         .modifier(Modifier::new().fill_max_width())
         .vertical_alignment(ListItemVerticalAlignment::Center)
@@ -303,7 +312,10 @@ fn worker_row(entry: WorkerEntry, selected: State<Option<Request>>) {
             ..ListItemDefaults::colors(&theme.color_scheme)
         })
         .leading(move || status_mark(phase.clone()))
-        .headline(entry.goal.clone())
+        .accessibility_label(title.clone())
+        .content(move || {
+            text(title.clone()).single_line(true);
+        })
         .supporting_text(supporting)
         .trailing(|| {
             icon().painter(filled::CHEVRON_RIGHT_SVG).size(Dp(20.0));
@@ -323,13 +335,14 @@ fn worker_detail(
     let scroll = remember(ScrollableController::new);
     let error = remember(|| None::<String>);
     let confirming = remember(|| false);
+    let goal_open = remember(|| false);
     let live = entry.phase.live();
     let (core, worker) = (entry.request.core, entry.worker);
     let request = entry.request.clone();
     column()
         .modifier(Modifier::new().fill_max_size())
         .children(move || {
-            sheet_header(I18N.text("workers-detail"), back, true);
+            sheet_header(entry.title.clone(), back, true);
             let entry = entry.clone();
             let request = request.clone();
             column()
@@ -341,7 +354,10 @@ fn worker_detail(
                         .padding_symmetric(Dp(24.0), Dp(4.0)),
                 )
                 .children(move || {
+                    let show_goal = goal_open.get();
+                    let has_goal = !entry.goal.is_empty();
                     row()
+                        .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children({
                             let phase = entry.phase.clone();
@@ -351,12 +367,18 @@ fn worker_detail(
                                 text(phase_label(&phase))
                                     .style(theme.typography.label_large)
                                     .color(scheme.on_surface_variant);
+                                spacer().modifier(Modifier::new().weight(1.0));
+                                if has_goal {
+                                    goal_toggle(show_goal, goal_open);
+                                }
                             }
                         });
-                    spacer().modifier(Modifier::new().height(Dp(8.0)));
-                    text(entry.goal.clone())
-                        .style(theme.typography.title_medium)
-                        .color(scheme.on_surface);
+                    if show_goal {
+                        spacer().modifier(Modifier::new().height(Dp(8.0)));
+                        text(entry.goal.clone())
+                            .style(theme.typography.body_medium)
+                            .color(scheme.on_surface);
+                    }
                     match &entry.phase {
                         Phase::Finished(Outcome::Success(body)) if !body.text.is_empty() => {
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
@@ -433,5 +455,26 @@ fn worker_detail(
                     }
                     spacer().modifier(Modifier::new().height(Dp(24.0)));
                 });
+        });
+}
+
+#[tessera]
+fn goal_toggle(expanded: bool, open: State<bool>) {
+    button()
+        .variant(ButtonVariant::Text)
+        .on_click(move || open.set(!expanded))
+        .trailing_icon(move || {
+            icon().painter(if expanded {
+                filled::EXPAND_LESS_SVG
+            } else {
+                filled::EXPAND_MORE_SVG
+            });
+        })
+        .child(move || {
+            text(I18N.text(if expanded {
+                "worker-task-hide-goal"
+            } else {
+                "worker-task-show-goal"
+            }));
         });
 }

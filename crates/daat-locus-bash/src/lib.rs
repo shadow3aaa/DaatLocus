@@ -23,6 +23,8 @@ fn filename(name: &str) -> String {
 /// directory themselves; this API neither grants access nor starts processes.
 pub struct CommandPath(tempfile::TempDir);
 
+const HOST_PATH_ARG: &str = "--dl-host-path";
+
 impl CommandPath {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn scoped(&self, commands: &[String]) -> io::Result<Self> {
@@ -83,13 +85,21 @@ impl CommandPath {
     }
 
     /// Pass source as one operand; never let it be parsed as a shell option.
-    /// The process installs only the bundle directory as its initial PATH.
-    pub fn command_args(source: String) -> Vec<String> {
-        vec!["--dl-command-bundle".into(), source]
+    /// Host-read launches prepend the bundle to the forwarded PATH.
+    pub fn command_args(source: String, host_path: bool) -> Vec<String> {
+        Self::launch_args("--dl-command-bundle", source, host_path)
     }
 
-    pub fn pty_args(source: String) -> Vec<String> {
-        vec!["--dl-command-pty".into(), source]
+    pub fn pty_args(source: String, host_path: bool) -> Vec<String> {
+        Self::launch_args("--dl-command-pty", source, host_path)
+    }
+
+    fn launch_args(mode: &str, source: String, host_path: bool) -> Vec<String> {
+        let mut args = vec![mode.into(), source];
+        if host_path {
+            args.push(HOST_PATH_ARG.into());
+        }
+        args
     }
 
     pub const PTY_STARTED: &'static str = "DL_CONPTY_STARTED";
@@ -97,8 +107,12 @@ impl CommandPath {
     pub const PTY_DRAINED: &'static str = "DL_CONPTY_DRAINED";
 
     pub fn prepend(&self, inherited: Option<&OsStr>) -> io::Result<OsString> {
-        let rest = inherited.into_iter().flat_map(env::split_paths);
-        env::join_paths(std::iter::once(self.directory().to_owned()).chain(rest))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+        prepend_directory(self.directory(), inherited)
     }
+}
+
+fn prepend_directory(directory: &Path, inherited: Option<&OsStr>) -> io::Result<OsString> {
+    let rest = inherited.into_iter().flat_map(env::split_paths);
+    env::join_paths(std::iter::once(directory.to_owned()).chain(rest))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }

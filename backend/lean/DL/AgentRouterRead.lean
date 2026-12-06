@@ -1,5 +1,6 @@
 import DL.AgentRouterNative
 import DL.AgentReadOutbox
+import DL.AgentNativeRead
 
 namespace DL.AgentRouterRead
 
@@ -28,6 +29,15 @@ structure Selection where
 
 def valid (selection : Selection) : Bool := validLink selection.link && validId selection.correlation.callId
 
+def known (d : Thread.Directory) (ts : Thread.State) (r : Request) (inputs : List Body) : List Thread.Link :=
+  AgentNativeRead.knownLinks inputs (fun link => validLink link && !Thread.isChannelLink ts r.core link && Thread.resolves d ts r.core .router link)
+
+theorem knownAndScoped {d ts r inputs link} (h : link ∈ known d ts r inputs) :
+    Thread.resolves d ts r.core .router link = true ∧ ∃ body ∈ inputs, link ∈ body.threadRefs := by
+  obtain ⟨candidate, allowedRef⟩ := AgentNativeRead.knownAndEligible h
+  simp only [Bool.and_eq_true] at allowedRef
+  exact ⟨allowedRef.2, AgentNativeRead.knownFromInput candidate⟩
+
 structure Slot where
   request : Request
   key : ActionKey
@@ -52,11 +62,12 @@ def stage (s : Router) (g : Nat) (t : Ticket) (selection : Selection) (used : Na
     outbox := s.outbox ++ [⟨key t,.read selection.link,.pending,none,none⟩] },
     ⟨t.request,key t,selection.correlation⟩)
 
-inductive Commit (d : Thread.Directory) (h : Runtime.State) (s : Router) (g : Nat) (t : Ticket)
+inductive Commit (d : Thread.Directory) (ts : Thread.State) (inputs : List Body) (h : Runtime.State) (s : Router) (g : Nat) (t : Ticket)
     (selection : Selection) (used : Nat) (duplicate : Bool) : Bool → Router → Option Slot → Prop where
-  | aborted : Commit d h s g t selection used duplicate false s none
-  | installed : ownsCore d h t.request t.source → stage s g t selection used duplicate = some (out,slot) →
-      Commit d h s g t selection used duplicate true out (some slot)
+  | aborted : Commit d ts inputs h s g t selection used duplicate false s none
+  | installed : ownsCore d h t.request t.source → selection.link ∈ known d ts t.request inputs →
+      stage s g t selection used duplicate = some (out,slot) →
+      Commit d ts inputs h s g t selection used duplicate true out (some slot)
 
 def observedLink : ReadResult → Thread.Link
   | .thread id _ => .thread id
@@ -73,9 +84,10 @@ def receipt (r : Request) (slot : Slot) (row : ActionRow) (ledger : AgentReadOut
   return (slot.correlation,result)
 
 structure Contract : Prop where
-  atomic : ∀ d h s g t sel used dup ok out slot,
-    Commit d h s g t sel used dup ok out slot →
+  atomic : ∀ d ts inputs h s g t sel used dup ok out slot,
+    Commit d ts inputs h s g t sel used dup ok out slot →
     if ok then ownsCore d h t.request t.source ∧ current s g t = true ∧ t.request.core = s.core ∧
+      sel.link ∈ known d ts t.request inputs ∧
       slot = some ⟨t.request,key t,sel.correlation⟩ ∧
       ∃ b, s.active = some b ∧ out = { s with
         active := none
@@ -97,10 +109,10 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
-  · intro d h s g t sel used dup ok out slot step
+  · intro d ts inputs h s g t sel used dup ok out slot step
     cases step with
     | aborted => simp
-    | installed own installed =>
+    | installed own knownRef installed =>
       cases hc : admits s g t sel used dup <;> cases ha : s.active <;> simp [stage,hc,ha] at installed
       obtain ⟨rfl,rfl⟩ := installed
       simp only [admits, Bool.and_eq_true, beq_iff_eq] at hc
@@ -109,7 +121,7 @@ theorem verified : Contract := by
         simp only [current, Bool.and_eq_true, beq_iff_eq] at cur
         exact cur.1.1.1
       simp only [ite_true]
-      exact ⟨own, cur, hc.1.1.1.2.trans same, True.intro, _, rfl, rfl⟩
+      exact ⟨own, cur, hc.1.1.1.2.trans same, knownRef, True.intro, _, rfl, rfl⟩
   · intro s g t selection used dup bad
     rcases bad with h | h | h | h <;> simp [stage, admits, current,h]
   · intro s event g t sel used dup eq

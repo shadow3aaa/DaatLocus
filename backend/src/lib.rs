@@ -14,6 +14,7 @@ mod kernel;
 mod mcp;
 mod model_discovery;
 mod model_request;
+mod native_channel;
 mod native_delegate;
 mod native_note;
 mod native_permission;
@@ -37,6 +38,7 @@ pub mod remote_authority;
 mod runner;
 pub mod sandbox;
 mod store;
+pub use store::WelcomeText;
 mod team;
 pub mod telegram;
 mod terminal;
@@ -157,8 +159,19 @@ impl std::fmt::Debug for ExecutionHandoffError {
 
 impl Backend {
     pub fn open(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        Self::from_store(Store::open(&dir.join("dl.sqlite"))?)
+        Self::open_local(Some(dir), WelcomeText::default())
+    }
+
+    /// Open a local workspace. A missing directory selects a private in-memory
+    /// workspace. The example text is only used when creating a fresh store.
+    pub fn open_local(dir: Option<&Path>, welcome: WelcomeText) -> Result<Self> {
+        let store = if let Some(dir) = dir {
+            std::fs::create_dir_all(dir)?;
+            Store::open(&dir.join("dl.sqlite"), welcome)?
+        } else {
+            Store::memory(welcome)?
+        };
+        Self::from_store(store)
     }
 
     /// Open the same durable execution authority, initially inactive.
@@ -232,7 +245,7 @@ impl Backend {
     /// A private workspace with the same executor and store schema. Its data
     /// and settings live for the lifetime of this handle only.
     pub fn in_memory() -> Result<Self> {
-        Self::from_store(Store::memory()?)
+        Self::open_local(None, WelcomeText::default())
     }
     fn from_store(store: Store) -> Result<Self> {
         let cursor = store.cursor()?;
@@ -383,6 +396,17 @@ impl Backend {
     /// call with its result once settled (DL.AgentTrace).
     pub fn trace(&self, request: &Request) -> Result<Vec<TraceStep>> {
         trace::steps(&self.store, request)
+    }
+
+    /// Diagnostic data for one in-memory session. The local UI chooses where
+    /// to save it. This does not export the database, settings, or attachments.
+    pub fn session_diagnostics(&self, core: Actor) -> Result<Vec<u8>> {
+        trace::diagnostics(self, core)
+    }
+
+    /// Short display title supplied when this Worker task was delegated.
+    pub fn worker_task_title(&self, request: &Request) -> Result<Option<String>> {
+        native_delegate::title(self.store.mcp_db(), request)
     }
 
     /// Changes whenever any stream preview changes.
@@ -1239,7 +1263,7 @@ impl Backend {
         let devices_changed = self.store.kernel.online() && self.store.retire_due_devices()?;
         // Remote authorities have their own bounded producer, independent of Advance.
         let timers_changed = !remote_advance && self.store.pump_timers(false)?;
-        let stages_changed = self.runner.pump(
+        let timeline_changed = self.runner.pump(
             &mut self.store,
             &mut self.mcp_stdio,
             &mut self.github,
@@ -1255,7 +1279,7 @@ impl Backend {
         }
         Ok((
             mcp_changed
-                || stages_changed
+                || timeline_changed
                 || github_changed
                 || calendar_changed
                 || devices_changed

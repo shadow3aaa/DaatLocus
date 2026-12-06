@@ -6,6 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+pub(crate) const CHANNEL_DOMAIN: &str = "actor_channel";
+
 pub(crate) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS threads(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,7 +54,9 @@ pub(crate) const SCHEMA: &str = "
         core INTEGER NOT NULL, worker INTEGER NOT NULL, thread INTEGER NOT NULL,
         message INTEGER NOT NULL, body TEXT NOT NULL,
         PRIMARY KEY(core,worker,thread,message)
-    ) WITHOUT ROWID;";
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS thread_claims_by_channel ON thread_worker_claims(core,thread);
+    CREATE INDEX IF NOT EXISTS thread_receipts_by_channel ON thread_worker_receipts(core,thread);";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -200,6 +204,10 @@ impl<'a> Threads<'a> {
     /// Open idempotently; the same topic in another session is independent.
     pub fn open(&mut self, topic: &ThreadTopic) -> Result<ThreadId> {
         self.ensure_writable()?;
+        ensure!(
+            topic.domain != CHANNEL_DOMAIN,
+            "Actor channels must be created with a subscriber"
+        );
         let tx = self.db.transaction()?;
         let id = open_topic(&tx, self.core, topic)?;
         tx.commit()?;
@@ -217,23 +225,7 @@ impl<'a> Threads<'a> {
             access.belongs(worker) && has_thread(&tx, access.core, thread)?,
             "Thread subscription is unavailable"
         );
-        let keys = params![actor_key(access.core), thread, actor_key(worker)];
-        if on {
-            tx.execute(
-                "INSERT INTO thread_subscriptions(core,thread,worker) VALUES (?1,?2,?3)
-                ON CONFLICT(core,thread,worker) DO NOTHING",
-                keys,
-            )?;
-        } else {
-            tx.execute(
-                "DELETE FROM thread_inbox WHERE core=?1 AND thread=?2 AND worker=?3",
-                keys,
-            )?;
-            tx.execute(
-                "DELETE FROM thread_subscriptions WHERE core=?1 AND thread=?2 AND worker=?3",
-                keys,
-            )?;
-        }
+        change_member(&tx, access.core, id, worker, on)?;
         tx.commit()?;
         Ok(())
     }
@@ -318,7 +310,7 @@ pub(crate) fn append_in(
     )
     .map_err(id_error)?;
     let message = tx.last_insert_rowid();
-    {
+    if !is_channel(tx, access.core, id)? {
         let mut query =
             tx.prepare("SELECT worker FROM thread_subscriptions WHERE core=?1 AND thread=?2")?;
         let workers = query.query_map(params![core, thread], |r| r.get::<_, i64>(0))?;
@@ -418,21 +410,14 @@ impl Threads<'_> {
             access.may_read(self.db, thread, who)?,
             "Thread is unavailable"
         );
-        let mut query = self.db.prepare(
-            "SELECT id,thread,author_kind,author,source_key,text,links
-            FROM thread_messages INDEXED BY thread_history
-            WHERE core=?1 AND thread=?2 AND id>?3 ORDER BY id LIMIT ?4",
-        )?;
-        let rows = query.query_map(
-            params![
-                actor_key(access.core),
-                thread,
-                i64::try_from(after.0).unwrap_or(i64::MAX),
-                page_limit(limit)
-            ],
-            message_row,
-        )?;
-        rows.map(|row| row?.decode()).collect()
+        history_page(
+            self.db,
+            access.core,
+            id,
+            after.0,
+            i64::MAX as u64,
+            page_limit(limit),
+        )
     }
 
     /// Ascending page of this Worker's pending deliveries; a read does not consume.
@@ -631,6 +616,17 @@ pub(crate) fn recover_worker_claims(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Result<()> {
+    let channels = db
+        .prepare_cached(
+            "SELECT s.thread FROM thread_subscriptions s INDEXED BY thread_subscription_worker
+         CROSS JOIN threads t ON t.core=s.core AND t.id=s.thread
+         WHERE s.core=?1 AND s.worker=?2 AND t.domain=?3",
+        )?
+        .query_map(
+            params![actor_key(core), actor_key(worker), CHANNEL_DOMAIN],
+            |r| r.get::<_, u64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let key = params![actor_key(core), actor_key(worker)];
     db.execute(
         "DELETE FROM thread_worker_claims WHERE core=?1 AND worker=?2",
@@ -645,6 +641,9 @@ pub(crate) fn remove_worker(db: &Connection, core: Actor, worker: Actor) -> Resu
         "DELETE FROM thread_subscriptions WHERE core=?1 AND worker=?2",
         key,
     )?;
+    for channel in channels {
+        collect_channel(db, core, ThreadId(channel))?;
+    }
     Ok(())
 }
 
@@ -667,10 +666,11 @@ impl Access<'_> {
             return Ok(false);
         }
         match who {
-            ThreadPrincipal::Router => Ok(true),
-            ThreadPrincipal::Worker(w) if self.belongs(w) => Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM thread_subscriptions WHERE core=?1 AND thread=?2 AND worker=?3)",
-                params![actor_key(self.core),thread,actor_key(w)], |r| r.get(0))?),
+            ThreadPrincipal::Router => Ok(!is_channel(db, self.core, ThreadId(thread as u64))?
+                || subscribed(db, self.core, ThreadId(thread as u64), self.core)?),
+            ThreadPrincipal::Worker(w) if self.belongs(w) => {
+                subscribed(db, self.core, ThreadId(thread as u64), w)
+            }
             ThreadPrincipal::Worker(_) => Ok(false),
         }
     }
@@ -791,7 +791,11 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-fn find_topic(db: &Connection, core: Actor, topic: &ThreadTopic) -> Result<Option<ThreadId>> {
+pub(crate) fn find_topic(
+    db: &Connection,
+    core: Actor,
+    topic: &ThreadTopic,
+) -> Result<Option<ThreadId>> {
     Ok(db
         .query_row(
             "SELECT id FROM threads WHERE core=?1 AND domain=?2 AND topic_key=?3",
@@ -799,6 +803,123 @@ fn find_topic(db: &Connection, core: Actor, topic: &ThreadTopic) -> Result<Optio
             |r| Ok(ThreadId(r.get(0)?)),
         )
         .optional()?)
+}
+
+pub(crate) fn is_channel(db: &Connection, core: Actor, id: ThreadId) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM threads WHERE core=?1 AND id=?2 AND domain=?3)",
+        )?
+        .query_row(
+            params![actor_key(core), thread_key(id)?, CHANNEL_DOMAIN],
+            |r| r.get(0),
+        )?)
+}
+
+pub(crate) fn is_channel_link(db: &Connection, core: Actor, link: &ThreadLink) -> Result<bool> {
+    match link {
+        ThreadLink::Thread(id) if to_key(id.0).is_some() => is_channel(db, core, *id),
+        ThreadLink::Message(id) => {
+            let Some(id) = to_key(id.0) else {
+                return Ok(false);
+            };
+            Ok(db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages m CROSS JOIN threads t
+                ON t.core=m.core AND t.id=m.thread WHERE m.core=?1 AND m.id=?2 AND t.domain=?3)",
+                )?
+                .query_row(params![actor_key(core), id, CHANNEL_DOMAIN], |r| r.get(0))?)
+        }
+        _ => Ok(false),
+    }
+}
+
+pub(crate) fn subscribed(db: &Connection, core: Actor, id: ThreadId, actor: Actor) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT EXISTS(SELECT 1 FROM thread_subscriptions WHERE core=?1 AND thread=?2 AND worker=?3)")?
+        .query_row(params![actor_key(core), thread_key(id)?, actor_key(actor)], |r| r.get(0))?)
+}
+
+/// DL.Thread.Channel.subscribe/leave: callers hold the writer transaction.
+pub(crate) fn change_member(
+    db: &Connection,
+    core: Actor,
+    id: ThreadId,
+    actor: Actor,
+    on: bool,
+) -> Result<bool> {
+    let key = params![actor_key(core), thread_key(id)?, actor_key(actor)];
+    if on {
+        db.execute(
+            "INSERT INTO thread_subscriptions(core,thread,worker) VALUES (?1,?2,?3)
+            ON CONFLICT(core,thread,worker) DO NOTHING",
+            key,
+        )?;
+        return Ok(false);
+    }
+    db.execute(
+        "DELETE FROM thread_worker_claims WHERE core=?1 AND thread=?2 AND worker=?3",
+        key,
+    )?;
+    db.execute(
+        "DELETE FROM thread_inbox WHERE core=?1 AND thread=?2 AND worker=?3",
+        key,
+    )?;
+    db.execute(
+        "DELETE FROM thread_subscriptions WHERE core=?1 AND thread=?2 AND worker=?3",
+        key,
+    )?;
+    collect_channel(db, core, id)
+}
+
+fn collect_channel(db: &Connection, core: Actor, id: ThreadId) -> Result<bool> {
+    let key = params![actor_key(core), thread_key(id)?];
+    let dropped = db.execute(
+        "DELETE FROM threads WHERE core=?1 AND id=?2 AND domain=?3 AND NOT EXISTS
+        (SELECT 1 FROM thread_subscriptions WHERE core=?1 AND thread=?2)",
+        params![actor_key(core), thread_key(id)?, CHANNEL_DOMAIN],
+    )? == 1;
+    if dropped {
+        db.execute(
+            "DELETE FROM thread_worker_claims WHERE core=?1 AND thread=?2",
+            key,
+        )?;
+        db.execute(
+            "DELETE FROM thread_worker_receipts WHERE core=?1 AND thread=?2",
+            key,
+        )?;
+        db.execute("DELETE FROM thread_inbox WHERE core=?1 AND thread=?2", key)?;
+        db.execute(
+            "DELETE FROM thread_messages WHERE core=?1 AND thread=?2",
+            key,
+        )?;
+    }
+    Ok(dropped)
+}
+
+pub(crate) fn history_page(
+    db: &Connection,
+    core: Actor,
+    id: ThreadId,
+    after: u64,
+    through: u64,
+    limit: u32,
+) -> Result<Vec<ThreadMessage>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,thread,author_kind,author,source_key,text,links
+        FROM thread_messages INDEXED BY thread_history
+        WHERE core=?1 AND thread=?2 AND id>?3 AND id<=?4 ORDER BY id LIMIT ?5",
+    )?;
+    let rows = query.query_map(
+        params![
+            actor_key(core),
+            thread_key(id)?,
+            i64::try_from(after).unwrap_or(i64::MAX),
+            i64::try_from(through).unwrap_or(i64::MAX),
+            limit
+        ],
+        message_row,
+    )?;
+    rows.map(|row| row?.decode()).collect()
 }
 
 pub(crate) fn open_topic(db: &Connection, core: Actor, topic: &ThreadTopic) -> Result<ThreadId> {

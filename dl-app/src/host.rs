@@ -1,22 +1,40 @@
 use anyhow::{Context, Result, ensure};
-use dl_backend::Backend;
+use dl_backend::{Backend, WelcomeText};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tessera_ui::{Plugin, PluginContext, PluginResult};
 use tokio::sync::watch;
 
-fn open_backend() -> Result<Backend> {
-    let mut backend = match data_dir()? {
-        Some(dir) => Backend::open(&dir),
-        None => Backend::in_memory(),
-    }?;
+fn open_backend(welcome: WelcomeText) -> Result<Backend> {
+    let mut backend = Backend::open_local(data_dir()?.as_deref(), welcome)?;
     // The terminal is part of every Session. Only a target without the
     // bundled shell leaves it unavailable; that never blocks the app.
     if let Err(error) = terminal_options().and_then(|options| backend.configure_terminal(options)) {
         eprintln!("DL terminal unavailable: {error:#}");
     }
     Ok(backend)
+}
+
+fn system_welcome() -> WelcomeText {
+    use tessera_i18n::langid;
+
+    let locale = if sys_locale::get_locale()
+        .as_deref()
+        .and_then(|tag| tag.split(['-', '_']).next())
+        .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
+    {
+        langid!("zh-CN")
+    } else {
+        langid!("en-US")
+    };
+    // The host opens storage before registering the UI localization package.
+    let catalog = crate::res::i18n().locale(locale);
+    WelcomeText {
+        title: catalog.text("welcome-session-title"),
+        question: catalog.text("welcome-session-question"),
+        answer: catalog.text("welcome-session-answer"),
+    }
 }
 
 fn terminal_options() -> Result<dl_backend::TerminalOptions> {
@@ -47,6 +65,10 @@ fn runtime_reads() -> Vec<PathBuf> {
     reads.sort();
     reads.dedup();
     reads
+}
+
+pub(crate) fn in_memory() -> bool {
+    std::env::var_os("DL_IN_MEMORY").is_some_and(|v| v == "1")
 }
 
 pub(crate) fn data_dir() -> Result<Option<PathBuf>> {
@@ -95,6 +117,7 @@ pub struct LocalApp {
     updates: watch::Sender<Result<Arc<Snapshot>, String>>,
     conversation: watch::Sender<ConversationRevision>,
     active: bool,
+    welcome: WelcomeText,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -210,7 +233,8 @@ fn drive_backend(
 impl LocalApp {
     pub fn new() -> Self {
         let conversation = watch::channel(ConversationRevision::default()).0;
-        let opened = open_backend().and_then(|mut backend| {
+        let welcome = system_welcome();
+        let opened = open_backend(welcome.clone()).and_then(|mut backend| {
             backend.activate()?;
             crate::connections::apply_all(&mut backend);
             let directory = snapshot(&mut backend)?;
@@ -227,6 +251,7 @@ impl LocalApp {
             backend: opened.ok().map(|(b, _)| b),
             updates: watch::channel(initial).0,
             conversation,
+            welcome,
         }
     }
 
@@ -316,7 +341,7 @@ impl Plugin for LocalApp {
             let backend = match &mut self.backend {
                 Some(backend) => backend,
                 slot @ None => {
-                    let backend = Arc::new(Mutex::new(open_backend()?));
+                    let backend = Arc::new(Mutex::new(open_backend(self.welcome.clone())?));
                     drive_backend(&backend, self.conversation.clone())?;
                     slot.insert(backend)
                 }

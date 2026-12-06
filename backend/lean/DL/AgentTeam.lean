@@ -1,4 +1,5 @@
 import DL.AgentIdleDispatch
+import DL.AgentTool
 
 namespace DL.AgentTeam
 
@@ -13,6 +14,24 @@ def maxResultBytes : Nat := 4096
 
 def validGoals (goals : List String) : Bool :=
   !goals.isEmpty && goals.length ≤ maxMembers && goals.all (Thread.fits maxGoalBytes)
+
+def goalItems (value : AgentTool.Value) : Option (List String) :=
+  (AgentTool.NativeInput.items value).mapM fun arg => match arg with
+    | .text goal => some goal
+    | _ => none
+
+def readArguments (args : AgentTool.Value) (deviceOffered : Bool) : Option (List String × Option Nat) := do
+  let fields ← AgentTool.NativeInput.object ["goal", "goals", "device_member"] args
+  let value ← AgentTool.NativeInput.target fields
+  let goals ← goalItems value
+  if !validGoals goals then none else
+  match fields.lookup "device_member" with
+  | none => some (goals, none)
+  | some (.integer n) => if deviceOffered && 0 < n && n ≤ Int.ofNat goals.length then
+      some (goals, some n.toNat) else none
+  | _ => none
+
+theorem singletonGoal (goal : String) : goalItems (.text goal) = goalItems (.array [.text goal]) := rfl
 
 def admit (worker pureBackground alreadyCreated : Bool) (goals : List String) : Bool :=
   worker && !pureBackground && !alreadyCreated && validGoals goals

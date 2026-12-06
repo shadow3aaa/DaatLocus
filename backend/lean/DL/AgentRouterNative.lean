@@ -6,6 +6,7 @@ namespace DL.AgentRouterNative
 open AgentRouting (Router Batch interrupt batchLimit)
 open AgentPump (Ticket Plan Pending CommitPlan ApplyPlan ownsCore current stage)
 open AgentNativeNote (Correlation validId)
+open AgentNativeDelegate (Brief)
 
 def alias : String := "route_workers"
 
@@ -13,12 +14,8 @@ def alias : String := "route_workers"
     Provider supplies goals, not a Session, Actor, request, or batch field. -/
 def catalog : List String := [alias]
 
-def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List String) := do
-  match args with
-  | .object [("goals", .array items)] =>
-    let goals ← AgentNativeParallel.texts items
-    if name == alias && (Plan.fanOut goals).valid && validId id then some goals else none
-  | _ => none
+def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List Brief) :=
+  AgentNativeDelegate.decode name alias (fun goals => (Plan.fanOut goals).valid) args id
 
 structure Decision where
   goals : List String
@@ -56,8 +53,8 @@ def receipt (row : Report) (request : Request) (phase : Request → Option Phase
   else none
 
 structure Contract : Prop where
-  closedPlan : ∀ name args id goals, decode name args id = some goals →
-    name ∈ catalog ∧ (Plan.fanOut goals).valid = true ∧ validId id = true
+  closedPlan : ∀ name args id tasks, decode name args id = some tasks →
+    name ∈ catalog ∧ (Plan.fanOut (tasks.map Brief.goal)).valid = true ∧ validId id = true
   stale : ∀ dir h s q g t d out pending row,
     (t.epoch ≠ s.epoch ∨ t.generation ≠ g) → ¬ Commit dir h s q g t d true out pending row
   preempted : ∀ dir h s q g t d event out pending row,
@@ -79,16 +76,8 @@ structure Contract : Prop where
 theorem verified : Contract := by
   constructor
   · intro name args id goals h
-    unfold decode at h
-    split at h
-    · rename_i items
-      cases txt : AgentNativeParallel.texts items with
-      | none => simp [txt] at h
-      | some values =>
-        simp [txt, Bool.and_eq_true, beq_iff_eq] at h
-        obtain ⟨⟨⟨name, valid⟩, id⟩, rfl⟩ := h
-        exact ⟨by simp [catalog,name],valid,id⟩
-    · contradiction
+    obtain ⟨name, valid, id⟩ := AgentNativeDelegate.decodeBound h
+    exact ⟨by simp [catalog,name],valid,id⟩
   · intro dir h s q g t d out pending row bad step
     cases step with
     | installed _ commit =>

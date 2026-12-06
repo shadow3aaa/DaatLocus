@@ -212,6 +212,35 @@ impl Plan {
         })
     }
 
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn command_env(&self) -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+        // DL.Sandbox.commandEnv. Nothing from this environment grants access.
+        #[cfg(windows)]
+        let names = [
+            "PATH",
+            "PATHEXT",
+            "HOME",
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "TEMP",
+            "TMP",
+        ];
+        #[cfg(unix)]
+        let names = ["PATH", "HOME"];
+        let host_reads = self.host_reads;
+        names
+            .into_iter()
+            .filter(move |_| host_reads)
+            .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+    }
+
     #[cfg(any(windows, target_os = "macos"))]
     fn rules(&self) -> impl Iterator<Item = Rule<'_>> {
         self.grants
@@ -277,8 +306,8 @@ pub struct Child {
 impl Child {
     /// A successful call owns a native supervisor, not a successful workload.
     /// The caller must keep the host bindings stable and grant only trusted
-    /// host objects. No process environment is inherited from the caller;
-    /// Windows uses the OS account's default environment. Drain both output
+    /// host objects. Host-read mode forwards a fixed command environment;
+    /// scoped Windows launches use the OS account's default. Drain both output
     /// pipes concurrently when observing a child.
     pub fn spawn(policy: &Policy, invocation: Invocation) -> io::Result<Self> {
         Self::spawn_with_transport(policy, invocation, Transport::Pipes)

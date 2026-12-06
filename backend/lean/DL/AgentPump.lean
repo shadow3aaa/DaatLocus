@@ -74,8 +74,8 @@ inductive Goals (dev : Device) (r : Request) (src : Turn) (body : Body) :
   | done : Goals dev r src body s [] s
   | spawn : Guard dev s (.spawn r.core w) → Goals dev r src body (.spawn r.core w :: s) goals out →
     Goals dev r src body s goals out
-  | delegate (childKey : Nat) : Guard dev s (.delegate r (.child r childKey) w {body with text := goal} src) →
-    Goals dev r src body (.delegate r (.child r childKey) w {body with text := goal} src :: s) goals out →
+  | delegate (childKey : Nat) : Guard dev s (.delegate r (.child r childKey) w (body.forChild goal) src) →
+    Goals dev r src body (.delegate r (.child r childKey) w (body.forChild goal) src :: s) goals out →
     Goals dev r src body s (goal :: goals) out
 
 inductive Effects (dev : Device) (s : Runtime.State) (r : Request) (src : Turn) :
@@ -136,7 +136,7 @@ private theorem advanceGoals {dev r src body s goals t} (run : Goals dev r src b
   | @delegate before worker goal _ _ childKey guard _ ih =>
     obtain ⟨reach, safe⟩ := ih (.next start ⟨guard, rfl⟩)
     refine ⟨reach, fun e mem absent c => ?_⟩
-    by_cases h : e ∈ .delegate r (.child r childKey) worker {body with text := goal} src :: before
+    by_cases h : e ∈ .delegate r (.child r childKey) worker (body.forChild goal) src :: before
     · rcases List.mem_cons.mp h with he | old
       · subst e; simp
       · exact False.elim (absent old)

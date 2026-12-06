@@ -8,6 +8,42 @@ use serde::{
 use serde_json::{Map, Value, json};
 use std::fmt;
 
+// DL.AgentTool.NativeInput: accept equivalent forms without guessing a target.
+pub(crate) fn native_object<'a>(
+    args: &'a Value,
+    allowed: &[&str],
+) -> Result<&'a Map<String, Value>> {
+    let object = args
+        .as_object()
+        .context("Tool arguments must be an object")?;
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        anyhow::bail!("Unknown tool argument: {key:?}");
+    }
+    Ok(object)
+}
+
+pub(crate) fn goal_items(object: &Map<String, Value>) -> Result<&[Value]> {
+    let target = match (object.get("goal"), object.get("goals")) {
+        (Some(value), None) | (None, Some(value)) => value,
+        (Some(_), Some(_)) => anyhow::bail!("Supply either goal or goals, not both"),
+        _ => anyhow::bail!("Missing goal; supply a single goal or an array of goals"),
+    };
+    Ok(match target {
+        Value::Array(items) => items,
+        _ => std::slice::from_ref(target),
+    })
+}
+
+/// Some providers emit stringified batches when the text branch comes first.
+pub(crate) fn array_first(
+    max: usize,
+    item: Value,
+    single: impl IntoIterator<Item = Value>,
+) -> Value {
+    let array = json!({"type":"array","minItems":1,"maxItems":max,"items":item});
+    json!({"anyOf":std::iter::once(array).chain(single).collect::<Vec<_>>()})
+}
+
 #[derive(Default)]
 pub(crate) struct Offers {
     pub terminal: bool,
@@ -16,10 +52,11 @@ pub(crate) struct Offers {
     pub note: bool,
     /// DL.AgentNativeTimer: the main agent may schedule a message.
     pub timer: bool,
-    pub thread_read: bool,
+    pub thread_read: Vec<crate::ThreadMessageId>,
+    pub channel: bool,
     pub delegate: bool,
     pub router_dispatch: bool,
-    pub(crate) router_read: bool,
+    pub(crate) router_read: Vec<crate::ThreadLink>,
     pub device: Option<device::WorkerGrant>,
 }
 
@@ -30,16 +67,18 @@ impl Offers {
             || self.team
             || self.note
             || self.timer
-            || self.thread_read
+            || !self.thread_read.is_empty()
+            || self.channel
             || self.delegate
             || self.router_dispatch
             || self.device.is_some()
     }
 
-    pub fn router_dispatch(router_read: bool) -> Self {
+    pub fn router_dispatch(router_read: Vec<crate::ThreadLink>, channel: bool) -> Self {
         Self {
             router_dispatch: true,
             router_read,
+            channel,
             ..Self::default()
         }
     }
@@ -68,8 +107,9 @@ pub(crate) enum NativeCall {
     Note(String, String),
     Timer(crate::native_timer::Args, String),
     ThreadRead(crate::ThreadMessageId, String),
-    Delegate(crate::native_delegate::Goals, String),
-    RouterDispatch(Vec<String>, String),
+    Channel(crate::native_channel::Operation, String),
+    Delegate(Vec<String>, Vec<Option<String>>, String),
+    RouterDispatch(Vec<String>, Vec<Option<String>>, String),
     RouterRead(crate::ThreadLink, String),
     Team(Vec<String>, Option<(u32, device::WorkerGrant)>, String),
 }
@@ -91,8 +131,9 @@ impl NativeCall {
             | Self::Note(_, id)
             | Self::Timer(_, id)
             | Self::ThreadRead(_, id)
-            | Self::Delegate(_, id)
-            | Self::RouterDispatch(_, id)
+            | Self::Channel(_, id)
+            | Self::Delegate(_, _, id)
+            | Self::RouterDispatch(_, _, id)
             | Self::RouterRead(_, id)
             | Self::Team(_, _, id) => id,
         }
@@ -100,15 +141,20 @@ impl NativeCall {
 }
 
 pub(crate) fn offer(wire: ProviderWire, offered: &Offers) -> Value {
-    let definitions = if offered.router_dispatch {
-        let mut definitions = vec![(crate::native_router::ALIAS.into(), "Route one to 32 goals for the current conversation to Workers in this session. This schedules internal work only; it cannot execute external tools.".into(), crate::native_router::schema())];
-        if offered.router_read {
-            definitions.push((crate::native_router_read::ALIAS.into(), "Read a single known Thread, message, Worker or task reference in the current session. Copy the link as supplied. Nested links are not expanded. An unavailable reference returns a null observation.".into(), crate::native_router_read::schema()));
+    let mut definitions = if offered.router_dispatch {
+        let mut definitions = vec![(crate::native_router::ALIAS.into(), "Delegate one to 32 concrete subtasks whose results are needed for the current request. Pass a goal or an ordered array of goals. Do not dispatch placeholder or test tasks. If no work needs delegating, reply directly. This schedules internal work only; it cannot execute external tools.".into(), crate::native_router::schema())];
+        if !offered.router_read.is_empty() {
+            definitions.push((crate::native_router_read::ALIAS.into(), "Read one reference from this request's readable_links. Copy it exactly. Nested links are not expanded.".into(), crate::native_router_read::schema()));
         }
         definitions
     } else {
         worker_definitions(offered)
     };
+    if offered.channel {
+        definitions.push((crate::native_channel::ALIAS.into(),
+            "List, create, subscribe to, unsubscribe from, post in, or read an Actor channel in this session. This communicates with existing Actors without assigning any task.".into(),
+            crate::native_channel::schema()));
+    }
     Value::Array(definitions.into_iter().map(|(alias, description, schema)| {
         match wire {
             ProviderWire::Messages => json!({"name":alias,"description":description,"input_schema":schema}),
@@ -123,7 +169,7 @@ fn worker_definitions(offered: &Offers) -> Vec<(String, String, Value)> {
     let mut definitions = if offered.terminal {
         terminal::catalog()
             .into_iter()
-            .map(|(name, description, schema)| (name.into(), description.into(), schema))
+            .map(|(name, description, schema)| (name.into(), description, schema))
             .collect()
     } else {
         Vec::new()
@@ -134,18 +180,17 @@ fn worker_definitions(offered: &Offers) -> Vec<(String, String, Value)> {
     if offered.note {
         definitions.push((crate::native_note::ALIAS.into(), "Save one private local note for this request. Use only when the user requested a note.".into(), parameters(&[Field("text", true, Shape::Text(crate::native_note::MAX_TEXT))])));
     }
-    if offered.thread_read {
-        definitions.push((crate::native_read::ALIAS.into(), "Read one known Thread message ID in a Thread to which this Worker is subscribed. Links are references, not expanded. An unavailable message returns null; a long message can have null text.".into(), crate::native_read::schema()));
+    if !offered.thread_read.is_empty() {
+        definitions.push((crate::native_read::ALIAS.into(), "Read one known ID from this task's readable_thread_messages. Links are references, not expanded. A long message can have null text.".into(), crate::native_read::schema(&offered.thread_read)));
     }
     if offered.delegate {
-        definitions.push((crate::native_delegate::ALIAS.into(), "Delegate one focused goal to a new Worker in this session. You will resume when the child task finishes.".into(), parameters(&[Field("goal", true, Shape::Text(crate::native_delegate::MAX_GOAL))])));
-        definitions.push((crate::native_delegate::PARALLEL_ALIAS.into(), "Delegate two to eight independent goals to new Workers in this session. You will resume with all child outcomes in goal order.".into(), crate::native_delegate::parallel_schema()));
+        definitions.push((crate::native_delegate::ALIAS.into(), "Delegate one focused goal or up to eight independent goals to new Workers. Use a single goal or an array; short titles are optional. You resume with the outcomes in goal order. Do not delegate to test tools or to send a message.".into(), crate::native_delegate::schema(crate::native_delegate::MAX_GOALS)));
     }
     if offered.device.is_some() {
         definitions.push((device::TOOL_NAME.into(), "Run the single host-approved read-only device profile for this Worker task. Use an empty object, and only call if the current task needs this profile.".into(), parameters(&[])));
     }
     if offered.team {
-        definitions.push((crate::team::ALIAS.into(), "Start one internal Team for this Worker task. Provide one to eight independent goals. A single member can use the exact approved device profile only if device_member is offered and selected. Members cannot delegate. Resume when their durable results are ready.".into(), crate::team::schema(offered.device.is_some())));
+        definitions.push((crate::team::ALIAS.into(), "Run one to eight independent analyses of material included in the goals. Team members have no Bash or workspace access and cannot delegate. If device_member is offered, that one selected member can use only the approved read-only profile. Findings return to the calling Worker.".into(), crate::team::schema(offered.device.is_some())));
     }
     definitions
 }
@@ -183,6 +228,31 @@ pub(crate) fn native_call(
     response: &Value,
     offered: &Offers,
 ) -> Result<Option<NativeCall>> {
+    let (calls, encoded) = wire_calls(wire, response)?;
+    if calls.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        offered.any() && calls.len() == 1,
+        "A single offered native tool call is required"
+    );
+    let (alias, args, call_id) = calls[0];
+    let alias = alias.as_str().context("Invalid native tool alias")?;
+    let args = if encoded {
+        serde_json::from_str::<StrictValue>(
+            args.as_str().context("Invalid native tool arguments")?,
+        )?
+        .0
+    } else {
+        args.clone()
+    };
+    ensure!(args.is_object(), "Tool arguments must be a JSON object");
+    parse_call(alias, args, call_id, offered)
+}
+
+type WireCall<'a> = (&'a Value, &'a Value, &'a Value);
+
+fn wire_calls(wire: ProviderWire, response: &Value) -> Result<(Vec<WireCall<'_>>, bool)> {
     let mut calls = Vec::new();
     let mut encoded = true;
     match wire {
@@ -223,24 +293,11 @@ pub(crate) fn native_call(
             }
         }
     }
-    if calls.is_empty() {
-        return Ok(None);
-    }
-    ensure!(
-        offered.any() && calls.len() == 1,
-        "A single offered native tool call is required"
-    );
-    let (alias, args, call_id) = calls[0];
-    let alias = alias.as_str().context("Invalid native tool alias")?;
-    let args = if encoded {
-        serde_json::from_str::<StrictValue>(
-            args.as_str().context("Invalid native tool arguments")?,
-        )?
-        .0
-    } else {
-        args.clone()
-    };
-    parse_call(alias, args, call_id, offered)
+    Ok((calls, encoded))
+}
+
+pub(crate) fn is_single_native(wire: ProviderWire, response: &Value) -> bool {
+    wire_calls(wire, response).is_ok_and(|(calls, _)| calls.len() == 1)
 }
 
 pub(crate) fn parse_command(
@@ -334,19 +391,30 @@ fn parse_call(
     call_id: &Value,
     offered: &Offers,
 ) -> Result<Option<NativeCall>> {
+    if alias == crate::native_channel::ALIAS {
+        ensure!(offered.channel, "Thread channels were not offered");
+        return Ok(Some(NativeCall::Channel(
+            crate::native_channel::parse(&args)?,
+            native_id(call_id)?,
+        )));
+    }
     if offered.router_dispatch {
-        if alias == crate::native_router_read::ALIAS && offered.router_read {
-            return Ok(Some(NativeCall::RouterRead(
-                crate::native_router_read::parse(args)?,
-                native_id(call_id)?,
-            )));
+        if alias == crate::native_router_read::ALIAS && !offered.router_read.is_empty() {
+            let link = crate::native_router_read::parse(args)?;
+            ensure!(
+                offered.router_read.contains(&link),
+                "Use a link from readable_links"
+            );
+            return Ok(Some(NativeCall::RouterRead(link, native_id(call_id)?)));
         }
         ensure!(
             alias == crate::native_router::ALIAS,
             "The Router only accepts offered coordination or observation calls"
         );
+        let (goals, titles) = crate::native_router::parse(args)?;
         return Ok(Some(NativeCall::RouterDispatch(
-            crate::native_router::parse(args)?,
+            goals,
+            titles,
             native_id(call_id)?,
         )));
     }
@@ -360,27 +428,11 @@ fn parse_call(
     }
     if alias == crate::native_delegate::ALIAS {
         ensure!(offered.delegate, "Worker delegation was not offered");
-        validate(
-            &[Field(
-                "goal",
-                true,
-                Shape::Text(crate::native_delegate::MAX_GOAL),
-            )],
-            &args,
-        )?;
-        let goal = args["goal"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("Expected a nonempty delegation goal")?;
+        let (goals, titles) =
+            crate::native_delegate::parse(&args, crate::native_delegate::MAX_GOALS)?;
         return Ok(Some(NativeCall::Delegate(
-            crate::native_delegate::Goals::Single(goal.into()),
-            native_id(call_id)?,
-        )));
-    }
-    if alias == crate::native_delegate::PARALLEL_ALIAS {
-        ensure!(offered.delegate, "Worker delegation was not offered");
-        return Ok(Some(NativeCall::Delegate(
-            crate::native_delegate::parse_parallel(args)?,
+            goals,
+            titles,
             native_id(call_id)?,
         )));
     }
@@ -416,11 +468,16 @@ fn parse_call(
         return Ok(Some(NativeCall::Device(grant, native_id(call_id)?)));
     }
     if alias == crate::native_read::ALIAS {
-        ensure!(offered.thread_read, "Thread read was not offered");
-        return Ok(Some(NativeCall::ThreadRead(
-            crate::native_read::parse(&args)?,
-            native_id(call_id)?,
-        )));
+        ensure!(
+            !offered.thread_read.is_empty(),
+            "Thread read was not offered"
+        );
+        let id = crate::native_read::parse(&args)?;
+        ensure!(
+            offered.thread_read.contains(&id),
+            "Use an ID from readable_thread_messages"
+        );
+        return Ok(Some(NativeCall::ThreadRead(id, native_id(call_id)?)));
     }
     if alias == crate::team::ALIAS {
         ensure!(offered.team, "Team was not offered");
@@ -438,13 +495,15 @@ fn parse_call(
 fn native_id(value: &Value) -> Result<String> {
     Ok(value
         .as_str()
-        .filter(|s| {
-            (1..=128).contains(&s.len())
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        })
+        .filter(|s| wire_identifier(s, 128))
         .context("Invalid Provider tool-call ID")?
         .into())
+}
+
+fn wire_identifier(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +527,51 @@ pub(crate) struct McpCorrelation {
     pub call_id: String,
 }
 
+/// DL.Native.rejectionContext: scoped to one in-memory correction, not execution history.
+#[derive(Clone, Debug)]
+pub(crate) struct RejectedCall {
+    binding: McpProviderBinding,
+    pub call_id: String,
+    alias: String,
+}
+
+impl RejectedCall {
+    pub(crate) fn new(alias: &str, id: &str, binding: McpProviderBinding) -> Option<Self> {
+        if !wire_identifier(alias, 64) || !wire_identifier(id, 128) {
+            return None;
+        }
+        Some(Self {
+            binding,
+            call_id: id.into(),
+            alias: alias.into(),
+        })
+    }
+
+    pub(crate) fn can_report(
+        &self,
+        binding: &McpProviderBinding,
+        history: &[crate::mcp::WorkerReceipt],
+    ) -> bool {
+        self.binding.permits_history(binding)
+            && !history
+                .iter()
+                .any(|row| row.correlation.call_id == self.call_id)
+    }
+}
+
+pub(crate) fn append_rejection(messages: &mut Vec<Value>, call: &RejectedCall, failure: &Value) {
+    // Keep the original name and correlation, never resubmit the rejected arguments.
+    append_native_pair(
+        messages,
+        call.binding.wire,
+        &call.call_id,
+        &call.alias,
+        &json!({}),
+        failure,
+        true,
+    );
+}
+
 /// Durable receipts are untrusted data, even inside native result blocks.
 /// Correlation uses Provider call IDs, never an MCP or device ticket ID.
 pub(crate) fn append_native_history(
@@ -486,26 +590,43 @@ pub(crate) fn append_native_history(
         if !ids.insert(&row.correlation.call_id) {
             continue;
         }
-        let id = &row.correlation.call_id;
-        let name = &row.alias;
-        let args = &row.arguments;
-        let output = row.result.to_string();
-        match binding.wire {
+        append_native_pair(
+            messages,
+            binding.wire,
+            &row.correlation.call_id,
+            &row.alias,
+            &row.arguments,
+            &row.result,
+            row.error,
+        );
+    }
+    Ok(())
+}
+
+fn append_native_pair(
+    messages: &mut Vec<Value>,
+    wire: ProviderWire,
+    id: &str,
+    name: &str,
+    args: &Value,
+    result: &Value,
+    error: bool,
+) {
+    let output = result.to_string();
+    match wire {
             ProviderWire::ChatCompletions => messages.extend([
                 json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
                 json!({"role":"tool","tool_call_id":id,"content":output}),
             ]),
             ProviderWire::Messages => messages.extend([
                 json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":args}]}),
-                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":row.error}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":error}]}),
             ]),
             ProviderWire::Responses | ProviderWire::CodexEvents => messages.extend([
                 json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
                 json!({"type":"function_call_output","call_id":id,"output":output}),
             ]),
         }
-    }
-    Ok(())
 }
 
 pub(crate) enum Shape {
@@ -547,10 +668,9 @@ pub(crate) fn validate(fields: &[Field], value: &Value) -> Result<()> {
     let map = value
         .as_object()
         .context("Tool arguments must be an object")?;
-    ensure!(
-        map.keys().all(|key| fields.iter().any(|f| f.0 == key)),
-        "Unknown tool argument"
-    );
+    if let Some(key) = map.keys().find(|key| !fields.iter().any(|f| f.0 == *key)) {
+        anyhow::bail!("Unknown tool argument: {key:?}");
+    }
     for Field(name, required, shape) in fields {
         ensure!(
             map.get(*name).map_or(!*required, |v| shape.accepts(v)),

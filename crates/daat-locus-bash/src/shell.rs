@@ -11,16 +11,27 @@ use std::{
 mod conpty;
 
 pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
-    let tool_port = if args.get(3).is_some_and(|arg| arg == "--dl-tool-port") && args.len() == 5 {
-        let path = args.pop().unwrap();
+    let mode = args.get(1).and_then(|arg| arg.to_str());
+    let internal = matches!(
+        mode,
+        Some("--dl-command-bundle" | "--dl-command-pty" | "--dl-command-pty-child")
+    );
+    let pty_child = cfg!(windows) && mode == Some("--dl-command-pty-child");
+    let tool_port =
+        if internal && (5..=6).contains(&args.len()) && args[args.len() - 2] == "--dl-tool-port" {
+            let path = args.pop().unwrap();
+            args.pop();
+            Some(path)
+        } else {
+            None
+        };
+    let host_path = internal && args.len() == 4 && args[3] == crate::HOST_PATH_ARG;
+    if host_path {
         args.pop();
-        Some(path)
-    } else {
-        None
-    };
+    }
     #[cfg(windows)]
     if args.get(1).is_some_and(|arg| arg == "--dl-command-pty") {
-        return match conpty::run(&args, tool_port.as_deref()) {
+        return match conpty::run(&args, tool_port.as_deref(), host_path) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("bash: ConPTY unavailable: {error}");
@@ -29,10 +40,7 @@ pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
         };
     }
     #[cfg(windows)]
-    let args = if args
-        .get(1)
-        .is_some_and(|arg| arg == "--dl-command-pty-child")
-    {
+    let args = if pty_child {
         if conpty::bind_standard_console().is_err()
             || !(io::stdin().is_terminal()
                 && io::stdout().is_terminal()
@@ -49,7 +57,7 @@ pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
     let result = std::thread::Builder::new()
         .name("dl-rubash".into())
         .stack_size(128 * 1024 * 1024)
-        .spawn(move || evaluate(args, posix, tool_port));
+        .spawn(move || evaluate(args, posix, tool_port, host_path, pty_child));
     match result {
         Ok(thread) => thread.join().unwrap_or(1),
         Err(error) => {
@@ -59,7 +67,13 @@ pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
     }
 }
 
-fn evaluate(args: Vec<OsString>, posix: bool, tool_port: Option<OsString>) -> i32 {
+fn evaluate(
+    args: Vec<OsString>,
+    posix: bool,
+    tool_port: Option<OsString>,
+    host_path: bool,
+    pty_child: bool,
+) -> i32 {
     let Ok(mut words) = args
         .into_iter()
         .map(OsString::into_string)
@@ -132,15 +146,33 @@ fn evaluate(args: Vec<OsString>, posix: bool, tool_port: Option<OsString>) -> i3
         }
     };
     executor.set_compatible_shell_path(&image);
+    let same_bundle_child = env::var_os("DL_BUNDLED_SHELL")
+        .map(std::path::PathBuf::from)
+        .is_some_and(|path| path.is_absolute() && path.parent() == image.parent());
     let shell = rubash::executor::shell_pwd_display_path(&image.to_string_lossy());
     executor.export_env("SHELL", &shell);
     executor.export_env("BASH", &shell);
+    if pty_child {
+        executor.export_env("TERM", "xterm");
+    }
     if bundled {
         let directory = image.parent().and_then(|path| path.to_str());
         let Some(directory) = directory else {
             return 126;
         };
         let path = rubash::executor::shell_pwd_display_path(directory);
+        let inherited = host_path.then(|| env::var_os("PATH")).flatten();
+        let path =
+            match crate::prepend_directory(path.as_ref(), inherited.as_deref()).and_then(|path| {
+                path.into_string()
+                    .map_err(|_| io::Error::other("PATH must be Unicode"))
+            }) {
+                Ok(path) => path,
+                Err(error) => {
+                    eprintln!("bash: {error}");
+                    return 126;
+                }
+            };
         executor.export_env("PATH", &path);
         executor.export_env("DL_BUNDLED_SHELL", &image.to_string_lossy());
     }
@@ -152,13 +184,18 @@ fn evaluate(args: Vec<OsString>, posix: bool, tool_port: Option<OsString>) -> i3
         return 2;
     }
     executor.inherit_process_stdin();
-    if tool_port.is_some() && bundled {
-        // Rubash inlines line filters in some pipelines, bypassing their
-        // observable applets. Use the same bundled utilities in tool shells.
+    if bundled || same_bundle_child {
+        // Rubash can inline `grep` in pipelines instead of looking it up on
+        // PATH. Expand it to the bundled rg; keep the native grep entry too.
         let directory = image.parent().unwrap();
         let mut aliases = String::new();
-        for name in ["head", "cat", "wc"] {
-            let applet = directory.join(crate::filename(name));
+        let mut applets = vec![("grep", "rg")];
+        if bundled && tool_port.is_some() {
+            // Run these actual applets so their tool-pipeline stages are observable.
+            applets.extend([("head", "head"), ("cat", "cat"), ("wc", "wc")]);
+        }
+        for (name, target) in applets {
+            let applet = directory.join(crate::filename(target));
             let path = rubash::executor::shell_pwd_display_path(&applet.to_string_lossy());
             let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
             aliases.push_str(&format!(

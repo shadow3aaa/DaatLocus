@@ -2,6 +2,13 @@ import DL.Model
 
 namespace DL.StreamPreview
 
+/-- Interactive root inference is the Core's Router attempt. Background
+    inference and delegated Workers do not feed the conversation preview. -/
+def interactiveAttempt (request : Request) (background : Bool) : Bool :=
+  match request with
+  | .root .. => !background
+  | .child .. => false
+
 /-- One provider attempt for a main-agent request. -/
 structure Key where
   request : Request
@@ -9,7 +16,8 @@ structure Key where
   attempt : Nat
   deriving DecidableEq
 
-/-- Decoded answer text received so far. It lives only in host memory: no
+/-- Assistant text deltas received so far, without a model-generated wrapper.
+    This lives only in host memory: no
     event, receipt or durable row is written for it, and the committed answer
     always comes from the completed provider response, never from here. -/
 structure Preview where
@@ -45,8 +53,9 @@ def growThinking (k : Key) (chunk : String) (p : Preview) : Preview :=
 def appendThinking (h : Host Log) (k : Key) (chunk : String) : Host Log :=
   { h with previews := h.previews.map (growThinking k chunk) }
 
-/-- A chunk for another attempt changes nothing. A chunk that would exceed
-    the bound stops growth; the final answer is unaffected. -/
+/-- Append the assistant text delta unchanged. A chunk for another attempt
+    changes nothing. A chunk above the bound stops the host preview; the final
+    answer is unaffected. -/
 def append (h : Host Log) (k : Key) (chunk : String) : Host Log :=
   { h with previews := h.previews.map (grow k chunk) }
 
@@ -58,6 +67,9 @@ def visible (h : Host Log) (r : Request) : Option String :=
   (h.previews.find? (fun p => p.key.request = r)).map Preview.text
 
 structure Contract : Prop where
+  interactiveRoot : ∀ core key, interactiveAttempt (.root core key) false = true
+  backgroundHidden : ∀ r, interactiveAttempt r true = false
+  workerHidden : ∀ parent key background, interactiveAttempt (.child parent key) background = false
   beginKeepsLog : ∀ {Log} (h : Host Log) k, (begin h k).log = h.log
   appendKeepsLog : ∀ {Log} (h : Host Log) k c, (append h k c).log = h.log
   thinkingKeepsLog : ∀ {Log} (h : Host Log) k c, (appendThinking h k c).log = h.log
@@ -72,6 +84,9 @@ structure Contract : Prop where
   replaced : ∀ {Log} (h : Host Log) k, ∀ p ∈ (begin h k).previews, p.key.request = k.request → p = ⟨k, "", ""⟩
 
 theorem verified : Contract where
+  interactiveRoot _ _ := rfl
+  backgroundHidden r := by cases r <;> rfl
+  workerHidden _ _ _ := rfl
   beginKeepsLog _ _ := rfl
   appendKeepsLog _ _ _ := rfl
   thinkingKeepsLog _ _ _ := rfl

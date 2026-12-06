@@ -12,6 +12,8 @@ structure Call where
   alias : String
   callId : String
   arguments : String
+  /-- Local validation rejected this exact call before dispatch. Not a tool receipt. -/
+  rejection : Option String := none
   deriving DecidableEq
 
 structure Row where
@@ -26,6 +28,7 @@ structure Row where
 
 def maxThinkingBytes : Nat := 262144
 def maxArgumentBytes : Nat := 65536
+def maxRejectionBytes : Nat := 1024
 def maxRows : Nat := 64
 
 /-- Stable order within one Bash launch, allocated when each stage starts.
@@ -41,6 +44,15 @@ def beginStage (stages : List Stage) (command : String) (tool : Option String) :
 
 theorem beginStageOrder (stages : List Stage) (command : String) (tool : Option String) :
     beginStage stages command tool = stages ++ [⟨stages.length, command, tool⟩] := rfl
+
+/-- A shell exit report contains only its signed exit status. In the trace
+    projection this stays a process result even if an older row marked it as
+    an error. A tool-stage receipt retains its own error classification. -/
+def stageError (shellExit : Option Int) (recordedError : Bool) : Bool :=
+  if shellExit.isSome then false else recordedError
+
+theorem shellExitIsNotError (code : Int) (recordedError : Bool) :
+    stageError (some code) recordedError = false := rfl
 
 structure PipeEnds where
   input : Option String
@@ -61,17 +73,81 @@ structure Ledger where
 
 def ofRequest (l : Ledger) (r : Request) : List Row := l.rows.filter (·.request = r)
 
+namespace Diagnostic
+
+def taskLimit : Nat := 128
+def terminalLimit : Nat := 128
+def taskBytes : Nat := 24 * 1024 * 1024
+def terminalBytes : Nat := 8 * 1024 * 1024
+
+def allowed (memory foreground sessionExists : Bool) : Bool := memory && foreground && sessionExists
+
+/-- Selection is over the indexed session range, newest keys first. A
+    diagnostic is a read-only projection, not a store backup. It reads no
+    Provider configuration, credentials, attachment contents, or raw ledgers. -/
+def taskWindow (core : Actor) (newest : List Request) : List Request :=
+  (newest.filter (·.core = core)).take taskLimit
+
+def terminalWindow (core : Actor) (newest : List (Actor × Nat)) : List (Actor × Nat) :=
+  (newest.filter (·.1 = core)).take terminalLimit
+
+def reserve (remaining encoded : Nat) : Option Nat :=
+  if encoded ≤ remaining then some (remaining - encoded) else none
+
+theorem onlyLocalMemory {memory foreground sessionExists} (h : allowed memory foreground sessionExists = true) :
+    memory = true ∧ foreground = true ∧ sessionExists = true := by
+  simpa [allowed, and_assoc] using h
+
+theorem boundedReservation {remaining encoded next} (h : reserve remaining encoded = some next) :
+    encoded + next = remaining := by
+  unfold reserve at h
+  split at h
+  · rename_i bound
+    cases h
+    exact Nat.add_sub_of_le bound
+  · contradiction
+
+theorem taskScoped {core newest r} (h : r ∈ taskWindow core newest) : r.core = core := by
+  have selected := (List.mem_filter.mp (List.mem_of_mem_take h)).2
+  simpa using selected
+
+theorem terminalScoped {core newest entry} (h : entry ∈ terminalWindow core newest) : entry.1 = core := by
+  have selected := (List.mem_filter.mp (List.mem_of_mem_take h)).2
+  simpa using selected
+
+end Diagnostic
+
+/-- Idle inference is separate; live interactive Core and Worker turns both
+    contribute a timeline to their own request. -/
+def tracesAttempt (background : Bool) : Bool := !background
+
 /-- `current` is the same fence as the turn that produced the reply (live
     owner, current generation); a stale reply records nothing. -/
 def admits (l : Ledger) (row : Row) (current : Bool) : Bool :=
   current && decide (row.thinking.utf8ByteSize ≤ maxThinkingBytes) &&
     decide (row.startedMs ≤ row.endedMs) &&
-    row.call.all (fun c => decide (c.arguments.utf8ByteSize ≤ maxArgumentBytes)) &&
+    row.call.all (fun c => decide (c.arguments.utf8ByteSize ≤ maxArgumentBytes) &&
+      c.rejection.all (fun reason => decide (reason.utf8ByteSize ≤ maxRejectionBytes))) &&
     decide (row.seq = (ofRequest l row.request).length) &&
     decide ((ofRequest l row.request).length < maxRows)
 
 def record (l : Ledger) (row : Row) (current committed : Bool) : Ledger :=
   if committed && admits l row current then { rows := l.rows ++ [row] } else l
+
+/-- A writer refusal may annotate the latest observed call for that owner,
+    without appending a fake execution or changing the call's identity. -/
+def rejectLatest (row : Row) (r : Request) (worker : Actor) (alias id detail : String) : Row :=
+  if row.request == r && row.worker == worker && detail.utf8ByteSize ≤ maxRejectionBytes then
+    { row with call := row.call.map fun call =>
+        if call.alias == alias && call.callId == id && call.rejection.isNone then
+          { call with rejection := some detail }
+        else call }
+  else row
+
+theorem rejectLatestKeepsOrder (row : Row) (r : Request) (worker : Actor) (alias id detail : String) :
+    (rejectLatest row r worker alias id detail).seq = row.seq := by
+  unfold rejectLatest
+  split <;> rfl
 
 /-- The kernel beside the trace: recording never changes it. -/
 structure Host (Kernel : Type) where
@@ -82,6 +158,9 @@ def recordIn {Kernel : Type} (h : Host Kernel) (row : Row) (current committed : 
   { h with trace := record h.trace row current committed }
 
 structure Contract : Prop where
+  processStageNotError : ∀ code recordedError, stageError (some code) recordedError = false
+  diagnosticScope : ∀ core newest r, r ∈ Diagnostic.taskWindow core newest → r.core = core
+  diagnosticTerminalScope : ∀ core newest entry, entry ∈ Diagnostic.terminalWindow core newest → entry.1 = core
   kernelUntouched : ∀ {K} (h : Host K) row current ok, (recordIn h row current ok).kernel = h.kernel
   appendOnly : ∀ l row current ok, ∃ suffix, (record l row current ok).rows = l.rows ++ suffix
   rejectedInert : ∀ l row current ok, admits l row current = false → record l row current ok = l
@@ -92,6 +171,9 @@ structure Contract : Prop where
     row.seq = (ofRequest l row.request).length ∧ (ofRequest l row.request).length < maxRows
 
 theorem verified : Contract where
+  processStageNotError := shellExitIsNotError
+  diagnosticScope _ _ _ := Diagnostic.taskScoped
+  diagnosticTerminalScope _ _ _ := Diagnostic.terminalScoped
   kernelUntouched _ _ _ _ := rfl
   appendOnly l row current ok := by
     unfold record

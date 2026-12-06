@@ -20,32 +20,23 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS agent_core_native_ch
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Decision {
     pub goals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub titles: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    pub unified: bool,
     pub correlation: McpCorrelation,
 }
 
 pub(crate) fn valid_goals(goals: &[String]) -> bool {
-    (1..=LIMIT as usize).contains(&goals.len())
-        && goals.iter().all(|goal| (1..=16_384).contains(&goal.len()))
+    crate::native_delegate::valid_goals(goals, LIMIT as usize)
 }
 
 pub(crate) fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["goals"],"properties":{
-        "goals":{"type":"array","minItems":1,"maxItems":LIMIT,
-                  "items":{"type":"string","minLength":1,"maxLength":16384}}}})
+    crate::native_delegate::schema(LIMIT as usize)
 }
 
-pub(crate) fn parse(args: Value) -> Result<Vec<String>> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        goals: Vec<String>,
-    }
-    let Args { goals } = serde_json::from_value(args)?;
-    ensure!(
-        valid_goals(&goals),
-        "Expected one to 32 bounded Router goals"
-    );
-    Ok(goals)
+pub(crate) fn parse(args: Value) -> Result<(Vec<String>, Vec<Option<String>>)> {
+    crate::native_delegate::parse(&args, LIMIT as usize)
 }
 
 /// Called in the same transaction as the Actor facts and plan settlement.
@@ -119,17 +110,60 @@ pub(crate) fn receipt(
     let Some((children, plan)) = row else {
         return Ok(None);
     };
-    let CorePlan::NativeFanOut(decision) = serde_json::from_str(&plan)? else {
+    let children: Vec<Request> = serde_json::from_str(&children)?;
+    let Some(receipt) = settled_receipt(kernel, r, &children, &plan)? else {
+        return Ok(None);
+    };
+    // No older native-linked child result may bypass the route guard by
+    // falling back to the regular conversation payload.
+    let mut all_linked = children.into_iter().collect::<BTreeSet<_>>();
+    let mut query = db.prepare_cached(
+        "SELECT children FROM agent_core_native_children WHERE (core,request_key)=(?1,?2)",
+    )?;
+    for row in query.query_map(params![r.core as i64, r.key], |row| row.get::<_, String>(0))? {
+        all_linked.extend(serde_json::from_str::<Vec<Request>>(&row?)?);
+    }
+    Ok(Some((all_linked, receipt)))
+}
+
+pub(crate) fn trace_receipts(
+    db: &Connection,
+    kernel: &Kernel,
+    r: &Request,
+    limit: usize,
+) -> Result<Vec<WorkerReceipt>> {
+    let mut query = db.prepare_cached(
+        "SELECT k.children,p.body FROM agent_core_native_children k
+        JOIN agent_core_plans p ON (p.core,p.epoch,p.request_key)=(k.core,k.epoch,k.request_key)
+        WHERE (k.core,k.request_key)=(?1,?2) AND p.settled=1 ORDER BY k.epoch LIMIT ?3",
+    )?;
+    let mut rows = query.query(params![r.core, r.key, limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let children = serde_json::from_str::<Vec<Request>>(&row.get::<_, String>(0)?)?;
+        if let Some(receipt) = settled_receipt(kernel, r, &children, &row.get::<_, String>(1)?)? {
+            out.push(receipt);
+        }
+    }
+    Ok(out)
+}
+
+fn settled_receipt(
+    kernel: &Kernel,
+    r: &Request,
+    children: &[Request],
+    plan: &str,
+) -> Result<Option<WorkerReceipt>> {
+    let CorePlan::NativeFanOut(decision) = serde_json::from_str(plan)? else {
         anyhow::bail!("Router child link is not a native plan");
     };
-    let children: Vec<Request> = serde_json::from_str(&children)?;
     ensure!(
         valid_goals(&decision.goals) && children.len() == decision.goals.len(),
         "Invalid Router child link"
     );
     let mut joined = Vec::with_capacity(children.len());
     let mut error = false;
-    for child in &children {
+    for child in children {
         ensure!(
             child.parent().as_ref() == Some(r),
             "Router child outside its request"
@@ -148,23 +182,15 @@ pub(crate) fn receipt(
         );
         joined.push(json!({"request":child,"phase":phase}));
     }
-    // No older native-linked child result may bypass the route guard by
-    // falling back to the regular conversation payload.
-    let mut all_linked = children.into_iter().collect::<BTreeSet<_>>();
-    let mut query = db.prepare_cached(
-        "SELECT children FROM agent_core_native_children WHERE (core,request_key)=(?1,?2)",
-    )?;
-    for row in query.query_map(params![r.core as i64, r.key], |row| row.get::<_, String>(0))? {
-        all_linked.extend(serde_json::from_str::<Vec<Request>>(&row?)?);
-    }
-    Ok(Some((
-        all_linked,
-        WorkerReceipt {
-            correlation: decision.correlation,
-            alias: ALIAS.into(),
-            arguments: json!({"goals":decision.goals}),
-            result: json!({"children":joined}),
-            error,
-        },
-    )))
+    Ok(Some(WorkerReceipt {
+        correlation: decision.correlation,
+        alias: ALIAS.into(),
+        arguments: crate::native_delegate::batch_args(
+            &decision.goals,
+            decision.titles.as_deref(),
+            !decision.unified,
+        )?,
+        result: json!({"children":joined}),
+        error,
+    }))
 }

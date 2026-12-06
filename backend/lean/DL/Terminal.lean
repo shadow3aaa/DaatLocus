@@ -36,10 +36,27 @@ def modelSession (exited : Bool) (handle : Handle) : Option Handle :=
 
 def canInteract (busy owned : Bool) : Bool := owned && !busy
 
-def waitMillis (requested : Option Nat) : Nat := min 5000 (requested.getD 1000)
+def defaultWaitMillis : Nat := 1000
+def maxWaitMillis : Nat := 5000
+def waitMillis (requested : Option Nat) : Nat := min maxWaitMillis (requested.getD defaultWaitMillis)
+
+def waitDescription : String :=
+  s!"yield_time_ms controls how long this call waits before returning (default {defaultWaitMillis} ms, capped at {maxWaitMillis} ms); it is not a process timeout."
 
 inductive Phase where | starting | running | draining | ended | failed
   deriving DecidableEq
+
+/-- Observing a process is independent of its exit code or signal. A failed
+    input submission belongs to the submitting call, not later observations. -/
+def resultFailed (phase : Phase) (submittedInput inputFailed : Bool) : Bool :=
+  phase == .failed || (submittedInput && inputFailed)
+
+theorem exitIsObservation (phase : Phase) (inputFailed : Bool) (healthy : phase ≠ .failed) :
+    resultFailed phase false inputFailed = false := by
+  cases phase <;> simp_all [resultFailed]
+
+theorem failedSubmissionIsError (phase : Phase) : resultFailed phase true true = true := by
+  simp [resultFailed]
 
 def continuation (phase : Phase) (handle : Handle) : Option Handle :=
   if phase == .starting || phase == .running then some handle else none
@@ -109,6 +126,9 @@ def launchArgs (command : String) : List String := ["--dl-command-bundle", comma
 
 def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child", command]
 
+def commandPathArgs (hostReads : Bool) (args : List String) : List String :=
+  args ++ if hostReads then ["--dl-host-path"] else []
+
 /-- The device daemon's separately configured profile does not inherit the
     interactive Session's host-read policy. -/
 def launchPolicy (device : Bool) (grants : List Sandbox.Grant) : Sandbox.Policy :=
@@ -128,9 +148,10 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    restrictions are unchanged.
    The staged bundle is a read-only dependency; cwd is canonical and under
    that workspace. Existing application data may not overlap the workspace
-   or runtime grants. The shell imports PATH from its own installed bundle
-   (no inherited PATH), then evaluates the second argv word as source rather
-   than as options. No plain or alternate executable launch is tried.
+   or runtime grants. For host-read launches the shell prepends its own bundle
+   to the forwarded PATH in native search order. Scoped device launches still
+   use only the bundle initially. Source is a single operand, never an option.
+   No plain or alternate executable launch is tried.
 
    Each successful Issue is allowed one dispatch, outside the single writer.
    Output is a bounded byte tail, with stdout/stderr in observed order; result
@@ -138,7 +159,7 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    a bounded drain interval, with incompleteness recorded, and never asserts
    that all descendants exited. Cancellation requests stop, not success.
    The reserved basename/argv entry carries only an opaque command operand;
-   it sets the bundle's private PATH before the requested source runs. A
+   it sets the initial PATH before the requested source runs. A
    spawned process with a lost receipt is not evidence of failure to start.
 
    Limits: 16 terminal calls per actor request, 16 owned handles globally,
@@ -193,6 +214,9 @@ structure FeatureSpec (port : Sandbox.NativePort) : Prop where
   independentRead : ∀ output cursor limit, (observe output cursor limit).2 = output
   outOfRange : ∀ oldest endIndex cursor limit, endIndex < cursor →
     readWindow oldest endIndex cursor limit = none
+  processObservationNotError : ∀ phase inputFailed, phase ≠ .failed →
+    resultFailed phase false inputFailed = false
+  inputSubmissionError : ∀ phase, resultFailed phase true true = true
 
 /-- A real transport must start the embedded binary under the selected
     platform sandbox, with a usable runtime and the bundle visible to nested
@@ -229,11 +253,20 @@ structure PlatformAssumptions (io : NativeIo) : Prop where
   exitTruthful : ∀ handle tty exit, io.attached handle tty →
     io.reportedExit handle exit → io.shellExit handle exit
 
+/-- Host-read launches resolve and execute a host PATH entry through both
+    native transports, including a nested shell and external pipeline. This
+    crosses environment forwarding, Rubash lookup and native process launch;
+    the PATH entry does not grant writes. -/
+structure HostCommandAssumption where
+  observed : Bool → Prop
+  hostCommandRuns : ∀ tty, observed tty
+
 theorem verified (port : Sandbox.NativePort) (sandbox : Sandbox.FeatureSpec port)
     (commands : CommandRuntime.FeatureSpec) : FeatureSpec port := by
   refine ⟨sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
     fun s o => sandbox.stopNotExit .cancel o (by decide) s, ?_, fun _ => rfl, rfl,
-    ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_⟩
+    ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_,
+    exitIsObservation, failedSubmissionIsError⟩
   · intro host
     exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
   · intro who h yes

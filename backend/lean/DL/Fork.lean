@@ -165,10 +165,10 @@ theorem verified (d : Device) : Contract d := by
     omega
 
 -- The seed conversation has the same two selectable messages in the native app.
-example : through (localTurns Welcome.history Welcome.core [0]) (.owner 0 0) =
-    some [⟨0, Welcome.question, [], []⟩] := rfl
+example (text : Welcome.Text) : through (localTurns (Welcome.history text) Welcome.core [0]) (.owner 0 0) =
+    some [⟨0, Welcome.question text, [], []⟩] := rfl
 
-example : through (localTurns Welcome.history Welcome.core [0]) (.agent 0 0) =
-    some [⟨0, Welcome.question, [], [Welcome.answer]⟩] := rfl
+example (text : Welcome.Text) : through (localTurns (Welcome.history text) Welcome.core [0]) (.agent 0 0) =
+    some [⟨0, Welcome.question text, [], [Welcome.answer text]⟩] := rfl
 
 end DL.Runtime.Fork

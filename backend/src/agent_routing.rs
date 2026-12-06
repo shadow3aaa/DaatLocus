@@ -395,7 +395,10 @@ impl Decision {
                 worker,
                 goal,
             } => request.core == access.core && access.belongs(*worker) && !goal.is_empty(),
-            Self::Read(link) => access.resolves(db, ThreadPrincipal::Router, link)?,
+            Self::Read(link) => {
+                !threads::is_channel_link(db, access.core, link)?
+                    && access.resolves(db, ThreadPrincipal::Router, link)?
+            }
             Self::Tell {
                 kind,
                 channel,
@@ -1365,7 +1368,7 @@ pub(crate) fn next_assessment(
     Ok(None)
 }
 
-fn core_capture_current(db: &Connection, core: Actor, epoch: u64) -> Result<bool> {
+pub(crate) fn core_capture_current(db: &Connection, core: Actor, epoch: u64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_routers r JOIN agent_core_captures c USING(core)
         WHERE r.core=?1 AND r.epoch=?2 AND r.active=?2 AND c.epoch=?2)",
@@ -1469,6 +1472,7 @@ pub(crate) fn install_core_plan(
 
 pub(crate) fn install_core_read(
     db: &mut Connection,
+    kernel: &crate::kernel::Kernel,
     r: &Request,
     epoch: u64,
     selection: &crate::native_router_read::Selection,
@@ -1477,6 +1481,8 @@ pub(crate) fn install_core_read(
     if !crate::native_router_read::valid(&selection.link)
         || !core_capture_current(&tx, r.core, epoch)?
         || !crate::native_router_read::available(&tx, r, Some(&selection.correlation))?
+        || !crate::native_read::known_links(&tx, kernel, r, crate::ThreadPrincipal::Router)?
+            .contains(&selection.link)
     {
         return Ok(false);
     }

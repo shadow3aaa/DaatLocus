@@ -15,6 +15,7 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
         return Err(unsupported());
     }
     let mut command = Command::new(executable);
+    command.env_clear().envs(plan.command_env());
     let mut profile = String::from(
         "(version 1)\n(deny default)\n(allow process-fork process-exec sysctl-read)\n",
     );

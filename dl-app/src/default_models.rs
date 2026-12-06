@@ -1,6 +1,7 @@
 use super::{settings_dialog, settings_group_rows, settings_icon};
 use crate::{host::with_backend, providers::models::brand, res::I18N};
 use dl_backend::{ModelDefaultUpdate, PromptKind, PromptSettings, ReasoningBudget};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -64,6 +65,10 @@ pub(crate) struct Defaults {
 impl Defaults {
     pub(crate) fn chat_levels(&self) -> Vec<ReasoningBudget> {
         self.tiers[0].clone()
+    }
+
+    pub(crate) fn supports_chat_budget(&self, budget: ReasoningBudget) -> bool {
+        self.tiers[0].contains(&budget)
     }
 }
 
@@ -247,6 +252,8 @@ fn prompt_dialog(
 pub(super) fn models_form() {
     let data = remember(|| with_backend(|backend| Ok(load(backend))).ok());
     let failed = remember(|| false);
+    let sheet = remember(|| BottomSheetController::new(false));
+    let selected_role = remember(|| ModelRole::Chat);
     let Some(defaults) = data.get() else {
         save_error(I18N.text("default-models-load-error"));
         return;
@@ -266,12 +273,30 @@ pub(super) fn models_form() {
     let chat = defaults.clone();
     let worker = defaults.clone();
     let fast = defaults.clone();
+    let edit_budget = CallbackWith::new(move |role| {
+        selected_role.set(role);
+        failed.set(false);
+        sheet.with_mut(BottomSheetController::open);
+    });
+    let role = selected_role.get();
+    let (budget, levels) = role.reasoning(&defaults);
+    let levels = levels.to_vec();
     settings_group_rows(vec![
-        RenderSlotWith::new(move |shape| model_card(shape, ModelRole::Chat, chat.clone(), update)),
         RenderSlotWith::new(move |shape| {
-            model_card(shape, ModelRole::Worker, worker.clone(), update)
+            model_card(shape, ModelRole::Chat, chat.clone(), update, edit_budget)
         }),
-        RenderSlotWith::new(move |shape| model_card(shape, ModelRole::Fast, fast.clone(), update)),
+        RenderSlotWith::new(move |shape| {
+            model_card(
+                shape,
+                ModelRole::Worker,
+                worker.clone(),
+                update,
+                edit_budget,
+            )
+        }),
+        RenderSlotWith::new(move |shape| {
+            model_card(shape, ModelRole::Fast, fast.clone(), update, edit_budget)
+        }),
         RenderSlotWith::new(move |shape| {
             title_row(
                 shape,
@@ -284,6 +309,15 @@ pub(super) fn models_form() {
     if failed.get() {
         save_error(I18N.text("default-models-save-error"));
     }
+    budget_sheet(
+        sheet,
+        !levels.is_empty(),
+        CallbackWith::new(move |next| update.call(role.reasoning_update(next))),
+    )
+    .budget_optional(budget)
+    .provider_default(true)
+    .levels(levels)
+    .save_failed(failed.get());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,6 +325,24 @@ enum ModelRole {
     Chat,
     Worker,
     Fast,
+}
+
+impl ModelRole {
+    fn reasoning(self, defaults: &Defaults) -> (Option<ReasoningBudget>, &[ReasoningBudget]) {
+        match self {
+            Self::Chat => (defaults.chat_budget, &defaults.tiers[0]),
+            Self::Worker => (defaults.worker_budget, &defaults.tiers[1]),
+            Self::Fast => (defaults.fast_budget, &defaults.tiers[2]),
+        }
+    }
+
+    fn reasoning_update(self, budget: Option<ReasoningBudget>) -> ModelDefaultUpdate {
+        match self {
+            Self::Chat => ModelDefaultUpdate::ChatReasoning(budget),
+            Self::Worker => ModelDefaultUpdate::WorkerReasoning(budget),
+            Self::Fast => ModelDefaultUpdate::FastReasoning(budget),
+        }
+    }
 }
 
 #[tessera]
@@ -310,32 +362,29 @@ fn model_card(
     role: ModelRole,
     defaults: Defaults,
     update: CallbackWith<ModelDefaultUpdate>,
+    edit_budget: CallbackWith<ModelRole>,
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = &theme.color_scheme;
     let background = scheme.primary_container;
     let foreground = scheme.on_primary_container;
-    let (label, description, asset, index, depth) = match role {
+    let (budget, levels) = role.reasoning(&defaults);
+    let available = !levels.is_empty();
+    let (label, description, asset) = match role {
         ModelRole::Fast => (
             "default-models-fast",
             Some("default-models-fast-description"),
             outlined::BOLT_SVG,
-            2,
-            defaults.fast_budget,
         ),
         ModelRole::Worker => (
             "default-models-worker",
             Some("default-models-worker-description"),
             outlined::SMART_TOY_SVG,
-            1,
-            defaults.worker_budget,
         ),
         ModelRole::Chat => (
             "default-models-chat",
             None,
             outlined::CHAT_BUBBLE_OUTLINE_SVG,
-            0,
-            defaults.chat_budget,
         ),
     };
     card()
@@ -372,7 +421,8 @@ fn model_card(
                     spacer().modifier(Modifier::new().height(Dp(12.0)));
                     model_picker(role == ModelRole::Fast, defaults.clone(), update)
                         .worker(role == ModelRole::Worker);
-                    role_budget(role, defaults.tiers.clone(), index, update).budget_optional(depth);
+                    role_budget(available, Callback::new(move || edit_budget.call(role)))
+                        .budget_optional(budget);
                 });
         });
 }
@@ -597,51 +647,25 @@ pub(crate) fn menu_choice(
 }
 
 #[tessera]
-fn role_budget(
-    role: ModelRole,
-    budget: Option<ReasoningBudget>,
-    tiers: Arc<[Vec<ReasoningBudget>; 3]>,
-    index: usize,
-    update: CallbackWith<ModelDefaultUpdate>,
-) {
+fn role_budget(available: bool, edit: Callback, budget: Option<ReasoningBudget>) {
     let scheme = use_context::<MaterialTheme>().unwrap().get().color_scheme;
-    let menu = remember(MenuController::new);
-    let available = !tiers[index].is_empty();
     let value = if available {
         budget_value(budget)
     } else {
         I18N.text("default-models-budget-unsupported")
     };
-    menu_anchor()
-        .controller(menu)
-        .anchor_content(move || {
-            list_item()
-                .modifier(Modifier::new().fill_max_width())
-                .min_height(Dp(48.0))
-                .colors(ListItemColors {
-                    container_color: scheme.surface_container_lowest,
-                    ..ListItemDefaults::colors(&scheme)
-                })
-                .headline(I18N.text("default-models-budget"))
-                .enabled(available)
-                .accessibility_description(value.clone())
-                .trailing({
-                    let value = value.clone();
-                    move || text(value.clone())
-                })
-                .on_click(move || menu.with_mut(MenuController::open));
+    list_item()
+        .modifier(Modifier::new().fill_max_width())
+        .min_height(Dp(48.0))
+        .colors(ListItemColors {
+            container_color: scheme.surface_container_lowest,
+            ..ListItemDefaults::colors(&scheme)
         })
-        .menu_content(move |_| {
-            for next in std::iter::once(None).chain(tiers[index].iter().copied().map(Some)) {
-                menu_choice(menu, budget_value(next), budget == next, move || {
-                    update.call(match role {
-                        ModelRole::Chat => ModelDefaultUpdate::ChatReasoning(next),
-                        ModelRole::Worker => ModelDefaultUpdate::WorkerReasoning(next),
-                        ModelRole::Fast => ModelDefaultUpdate::FastReasoning(next),
-                    })
-                });
-            }
-        });
+        .headline(I18N.text("default-models-budget"))
+        .enabled(available)
+        .accessibility_description(value.clone())
+        .trailing(move || text(value.clone()))
+        .on_click_shared(edit);
 }
 
 #[tessera]
@@ -652,6 +676,7 @@ pub(crate) fn budget_sheet(
     update: CallbackWith<Option<ReasoningBudget>>,
     provider_default: Option<bool>,
     levels: Option<Vec<ReasoningBudget>>,
+    save_failed: Option<bool>,
 ) {
     let extra = usize::from(provider_default.unwrap_or(false));
     let levels = Arc::new(levels.unwrap_or_else(|| ReasoningBudget::ALL.to_vec()));
@@ -708,6 +733,9 @@ pub(crate) fn budget_sheet(
                                 }
                             });
                     }
+                    if save_failed.unwrap_or(false) {
+                        save_error(I18N.text("default-models-save-error"));
+                    }
                 });
         });
 }
@@ -732,6 +760,37 @@ fn budget_index(budget: ReasoningBudget) -> usize {
         .iter()
         .position(|candidate| *candidate == budget)
         .unwrap_or_default()
+}
+
+const BUDGET_BULB: &str = include_str!("../assets/reasoning-budget/bulb.svg");
+// Ray anchors and tips in the bulb's 24×24 viewport, ordered by tier.
+const BUDGET_RAYS: [(f64, f64, f64, f64); 5] = [
+    (12.0, 3.0, 12.0, 1.0),
+    (6.15, 4.7, 4.85, 3.3),
+    (17.85, 4.7, 19.15, 3.3),
+    (3.45, 9.0, 1.55, 8.5),
+    (20.55, 9.0, 22.45, 8.5),
+];
+
+/// The same bulb at a settled tier, as a single painter for the MD3 icon button.
+pub(crate) fn budget_icon(budget: Option<ReasoningBudget>) -> Painter {
+    let count = budget.map_or(0, budget_index);
+    if count == 0 {
+        return Painter::from(BUDGET_BULB.as_bytes());
+    }
+    let mut svg = BUDGET_BULB
+        .trim_end()
+        .strip_suffix("</svg>")
+        .unwrap()
+        .to_owned();
+    svg.push_str(
+        r##"<path fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" d=""##,
+    );
+    for &(x, y, tip_x, tip_y) in &BUDGET_RAYS[..count] {
+        write!(svg, "M{x} {y}L{tip_x} {tip_y} ").unwrap();
+    }
+    svg.push_str("\"/></svg>");
+    Painter::from(svg.into_bytes())
 }
 
 async fn animate_budget_level(level: State<f32>, target: f32) {
@@ -793,17 +852,9 @@ fn budget_mark(budget: ReasoningBudget, available: bool, size: Dp) {
 
 #[tessera]
 fn budget_bulb(level: f32, size: Dp, tint: Color) {
-    // Ray anchors and tips are in the bulb's 24×24 viewport, ordered by tier.
-    const RAYS: [(f64, f64, f64, f64); 5] = [
-        (12.0, 3.0, 12.0, 1.0),
-        (6.15, 4.7, 4.85, 3.3),
-        (17.85, 4.7, 19.15, 3.3),
-        (3.45, 9.0, 1.55, 8.5),
-        (20.55, 9.0, 22.45, 8.5),
-    ];
     let (bulb, ray) = remember(|| {
         (
-            Painter::from(include_bytes!("../assets/reasoning-budget/bulb.svg").as_slice()),
+            Painter::from(BUDGET_BULB.as_bytes()),
             Painter::from(include_bytes!("../assets/reasoning-budget/ray.svg").as_slice()),
         )
     })
@@ -814,7 +865,7 @@ fn budget_bulb(level: f32, size: Dp, tint: Color) {
         .children(move || {
             icon().painter(bulb.clone()).size(size).tint(tint);
             let unit = size.0 / 24.0;
-            for (step, (x, y, tip_x, tip_y)) in RAYS.into_iter().enumerate() {
+            for (step, (x, y, tip_x, tip_y)) in BUDGET_RAYS.into_iter().enumerate() {
                 let fraction = f64::from((level - step as f32).clamp(0.0, 1.0));
                 let dx = tip_x - x;
                 let dy = tip_y - y;

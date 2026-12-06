@@ -42,9 +42,10 @@ fn scoped_tool_commands_pass_real_pipe_io_and_report_pipeline_order() {
         .open(work.path().join(tool_port::RESPONSE))
         .unwrap();
     let script = r#"if false; then mcp__echo '{"skipped":true}'; fi
-printf '%s\n' '{"hello":true}' | mcp__echo - | head -n 1"#;
+printf '%s\n' '{"hello":true}' | mcp__echo - | grep answer | head -n 1"#;
     let child = Command::new(scoped.shell())
-        .args(["--dl-command-bundle", script, "--dl-tool-port"])
+        .args(CommandPath::command_args(script.into(), true))
+        .arg("--dl-tool-port")
         .arg(work.path())
         .current_dir(work.path())
         .stdin(Stdio::null())
@@ -55,8 +56,8 @@ printf '%s\n' '{"hello":true}' | mcp__echo - | head -n 1"#;
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut requests = tool_port::Reader::new(std::fs::File::open(input).unwrap());
     let mut order = Vec::new();
-    let mut finish = false;
-    while (!finish || order.len() < 2) && Instant::now() < deadline {
+    let mut finished = 0;
+    while (finished < 2 || order.len() < 3) && Instant::now() < deadline {
         if let Some(frame) = requests.next::<tool_port::Frame>().unwrap() {
             match frame.operation {
                 tool_port::Operation::Invoke { name, input, .. } => {
@@ -75,16 +76,21 @@ printf '%s\n' '{"hello":true}' | mcp__echo - | head -n 1"#;
                 tool_port::Operation::Start { name, .. } => order.push(name),
                 tool_port::Operation::Finish { status } => {
                     assert_eq!(status, 0);
-                    finish = true;
+                    finished += 1;
                 }
             }
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    assert!(finish, "The final stage did not finish: {order:?}");
+    assert_eq!(
+        finished, 2,
+        "A native pipeline stage did not finish: {order:?}"
+    );
     let result = child.wait_with_output().unwrap();
-    assert_eq!(order, ["mcp__echo", "head"]);
+    // CommandRuntime.PlatformAssumptions.expandsPipelineAliases: the `rg`
+    // process must appear in the real pipe; an inline Rubash grep would not.
+    assert_eq!(order, ["mcp__echo", "rg", "head"]);
     assert!(
         result.status.success(),
         "{}",

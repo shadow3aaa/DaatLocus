@@ -5,77 +5,176 @@ use crate::{
     mcp::WorkerReceipt,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "delegate";
-pub(crate) const PARALLEL_ALIAS: &str = "delegate_parallel";
+const LEGACY_PARALLEL_ALIAS: &str = "delegate_parallel";
 pub(crate) const MAX_GOAL: usize = 16384;
-const MIN_GOALS: usize = 2;
-const MAX_GOALS: usize = 8;
+const MAX_TITLE: usize = 96;
+const MAX_TITLE_CHARS: usize = 32;
+pub(crate) const MAX_GOALS: usize = 8;
 pub(crate) const MAX_PER_REQUEST: usize = 8;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_worker_delegations(
  core INTEGER NOT NULL, parent TEXT NOT NULL, source_epoch INTEGER NOT NULL, worker INTEGER NOT NULL,
  child TEXT NOT NULL, goal TEXT NOT NULL, correlation TEXT NOT NULL,
- PRIMARY KEY(core,parent,source_epoch), UNIQUE(core,parent,worker,correlation)) WITHOUT ROWID;";
+ PRIMARY KEY(core,parent,source_epoch), UNIQUE(core,parent,worker,correlation)) WITHOUT ROWID;
+ CREATE TABLE IF NOT EXISTS worker_task_titles(
+  core INTEGER NOT NULL, request TEXT NOT NULL, title TEXT NOT NULL,
+  PRIMARY KEY(core,request)) WITHOUT ROWID;";
 
 #[derive(Debug)]
 pub(crate) struct Selection {
-    pub goals: Goals,
+    pub goals: Vec<String>,
+    pub titles: Vec<Option<String>>,
     pub correlation: McpCorrelation,
 }
 
-#[derive(Debug)]
-pub(crate) enum Goals {
-    Single(String),
-    Parallel(Vec<String>),
+fn valid_title(title: &str) -> bool {
+    (1..=MAX_TITLE).contains(&title.len())
+        && title.chars().count() <= MAX_TITLE_CHARS
+        && title
+            .chars()
+            .all(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        && !title.trim_matches(' ').is_empty()
 }
 
-impl Goals {
-    pub fn items(&self) -> &[String] {
-        match self {
-            Self::Single(goal) => std::slice::from_ref(goal),
-            Self::Parallel(goals) => goals,
-        }
-    }
-
-    pub fn valid(&self) -> bool {
-        (!matches!(self, Self::Parallel(goals) if !(MIN_GOALS..=MAX_GOALS).contains(&goals.len())))
-            && self
-                .items()
-                .iter()
-                .all(|goal| (1..=MAX_GOAL).contains(&goal.len()))
-    }
+pub(crate) fn schema(max: usize) -> Value {
+    let text = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL,"description":"Full task instructions."});
+    let title = json!({"type":"string","maxLength":MAX_TITLE_CHARS,"description":"Optional one-line display title in the user's language, at most 96 UTF-8 bytes."});
+    let brief = json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{"goal":text,"title":title}});
+    let item = json!({"anyOf":[text,brief]});
+    json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{
+        "goal":crate::agent_tool::array_first(max, item, [brief,text]),
+        "title":{ "type":"string", "maxLength":MAX_TITLE_CHARS,
+                   "description":"Optional display title for a single goal. For multiple goals, title each item separately if needed." }
+    }})
 }
 
-pub(crate) fn parallel_schema() -> Value {
-    json!({"type":"object","required":["goals"],"additionalProperties":false,"properties":{"goals":{
-        "type":"array","minItems": MIN_GOALS,"maxItems": MAX_GOALS,
-        "items":{"type":"string","minLength":1,"maxLength":MAX_GOAL}}}})
+pub(crate) fn valid_goals(goals: &[String], max: usize) -> bool {
+    (1..=max).contains(&goals.len())
+        && goals
+            .iter()
+            .all(|goal| (1..=MAX_GOAL).contains(&goal.len()))
 }
 
-pub(crate) fn parse_parallel(value: Value) -> Result<Goals> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        goals: Vec<String>,
-    }
-    let goals = Goals::Parallel(serde_json::from_value::<Args>(value)?.goals);
+pub(crate) fn parse(args: &Value, max: usize) -> Result<(Vec<String>, Vec<Option<String>>)> {
+    use crate::agent_tool::{goal_items, native_object};
+    let fields = native_object(args, &["goal", "goals", "title"])?;
+    let items = goal_items(fields)?;
     ensure!(
-        goals.valid(),
-        "Expected two to eight bounded delegation goals"
+        (1..=max).contains(&items.len()),
+        "Expected one to {max} goals"
     );
-    Ok(goals)
+    let read_title = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|title| valid_title(title))
+            .map(str::to_owned)
+    };
+    let mut goals = Vec::with_capacity(items.len());
+    let mut titles = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let (goal, title) = if item.is_string() {
+            (item.as_str(), None)
+        } else {
+            let brief = native_object(item, &["goal", "title"]).with_context(|| {
+                format!(
+                    "Goal {} must be text or an object with goal and optional title",
+                    index + 1
+                )
+            })?;
+            (
+                brief.get("goal").and_then(Value::as_str),
+                read_title(brief.get("title")),
+            )
+        };
+        let goal = goal
+            .filter(|s| (1..=MAX_GOAL).contains(&s.len()))
+            .with_context(|| {
+                format!(
+                    "Goal {} needs nonempty text of at most {MAX_GOAL} UTF-8 bytes",
+                    index + 1
+                )
+            })?;
+        goals.push(goal.to_owned());
+        titles.push(title.or_else(|| {
+            (items.len() == 1)
+                .then(|| read_title(fields.get("title")))
+                .flatten()
+        }));
+    }
+    Ok((goals, titles))
 }
 
-// Existing rows encode a request object; a batch encodes a request array.
-// Both shapes share the same per-turn and Provider correlation constraints.
-#[derive(Serialize, Deserialize)]
+pub(crate) fn title(db: &Connection, r: &Request) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT title FROM worker_task_titles WHERE (core,request)=(?1,?2)",
+            params![r.core, serde_json::to_string(r)?],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn bind_titles(
+    db: &Connection,
+    children: &[Request],
+    titles: &[Option<String>],
+) -> Result<()> {
+    ensure!(
+        children.len() == titles.len(),
+        "Invalid worker task title count"
+    );
+    for (child, title) in children.iter().zip(titles) {
+        let Some(title) = title.as_deref().filter(|s| valid_title(s)) else {
+            continue;
+        };
+        db.execute(
+            "INSERT INTO worker_task_titles VALUES (?1,?2,?3)",
+            params![child.core, serde_json::to_string(child)?, title],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn batch_args(
+    goals: &[String],
+    titles: Option<&[Option<String>]>,
+    legacy: bool,
+) -> Result<Value> {
+    ensure!(
+        titles.is_none_or(|titles| titles.len() == goals.len()),
+        "Invalid worker task title count"
+    );
+    let items = goals
+        .iter()
+        .enumerate()
+        .map(
+            |(index, goal)| match titles.and_then(|titles| titles[index].as_deref()) {
+                Some(title) => json!({"goal":goal,"title":title}),
+                None => json!(goal),
+            },
+        )
+        .collect::<Vec<_>>();
+    Ok(json!({(if legacy { "goals" } else { "goal" }):items}))
+}
+
+// Legacy rows have a request object or a request array with an old-style goal array.
+// New rows store an ordered child array and a tagged, canonical goal list.
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum Children {
     Single(Request),
     Parallel(Vec<Request>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GoalList {
+    Unified { goal: Vec<String> },
+    Legacy(Vec<String>),
 }
 
 pub(crate) fn available(
@@ -115,14 +214,10 @@ pub(crate) fn bind(
         available(db, parent, source, Some(selection))?,
         "The delegation call is no longer available"
     );
-    let (children, goal) = match (&selection.goals, children) {
-        (Goals::Single(goal), [child]) => (Children::Single(child.clone()), goal.clone()),
-        (Goals::Parallel(goals), children) if goals.len() == children.len() => (
-            Children::Parallel(children.to_vec()),
-            serde_json::to_string(goals)?,
-        ),
-        _ => anyhow::bail!("Delegation child count does not match the goals"),
-    };
+    ensure!(
+        selection.goals.len() == children.len(),
+        "Delegation child count does not match the goals"
+    );
     db.execute(
         "INSERT INTO native_worker_delegations VALUES (?1,?2,?3,?4,?5,?6,?7)",
         params![
@@ -131,10 +226,11 @@ pub(crate) fn bind(
             source.epoch,
             source.actor,
             serde_json::to_string(&children)?,
-            goal,
+            serde_json::to_string(&json!({"goal":selection.goals}))?,
             serde_json::to_string(&selection.correlation)?
         ],
     )?;
+    bind_titles(db, children, &selection.titles)?;
     Ok(())
 }
 
@@ -154,14 +250,34 @@ pub(crate) fn receipts(
         let children: Children = serde_json::from_str(&row.get::<_, String>(0)?)?;
         let goal: String = row.get(1)?;
         let (ids, alias, arguments, parallel) = match children {
-            Children::Single(child) => (vec![child], ALIAS, json!({"goal":goal}), false),
+            Children::Single(child) => {
+                let arguments = match title(db, &child)? {
+                    Some(title) => json!({"goal":goal,"title":title}),
+                    None => json!({"goal":goal}),
+                };
+                (vec![child], ALIAS, arguments, false)
+            }
             Children::Parallel(ids) => {
-                let goals: Vec<String> = serde_json::from_str(&goal)?;
+                let (goals, legacy) = match serde_json::from_str(&goal)? {
+                    GoalList::Unified { goal } => (goal, false),
+                    GoalList::Legacy(goals) => (goals, true),
+                };
                 ensure!(
-                    goals.len() == ids.len() && Goals::Parallel(goals.clone()).valid(),
+                    goals.len() == ids.len()
+                        && valid_goals(&goals, MAX_GOALS)
+                        && (!legacy || goals.len() >= 2),
                     "Invalid durable delegation batch"
                 );
-                (ids, PARALLEL_ALIAS, json!({"goals":goals}), true)
+                let titles = ids
+                    .iter()
+                    .map(|child| title(db, child))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    ids,
+                    if legacy { LEGACY_PARALLEL_ALIAS } else { ALIAS },
+                    batch_args(&goals, Some(&titles), legacy)?,
+                    true,
+                )
             }
         };
         let mut joined = Vec::with_capacity(ids.len());
@@ -220,24 +336,24 @@ pub(crate) fn child_binding(
     let mut binding = None;
     while let Some(row) = rows.next()? {
         let children: Children = serde_json::from_str(&row.get::<_, String>(0)?)?;
-        let raw: String;
         let (children, goals) = match children {
-            Children::Single(id) if &id == child => {
-                raw = row.get(1)?;
-                (vec![id], Goals::Single(raw))
-            }
+            Children::Single(id) if &id == child => (vec![id], vec![row.get(1)?]),
             Children::Parallel(ids) if ids.contains(child) => {
-                raw = row.get(1)?;
-                let goals = Goals::Parallel(serde_json::from_str(&raw)?);
+                let raw: String = row.get(1)?;
+                let goals = match serde_json::from_str(&raw)? {
+                    GoalList::Unified { goal } => goal,
+                    GoalList::Legacy(goals) if goals.len() >= 2 => goals,
+                    GoalList::Legacy(_) => anyhow::bail!("Invalid legacy delegation batch"),
+                };
                 (ids, goals)
             }
             _ => continue,
         };
         ensure!(
-            goals.valid() && children.len() == goals.items().len(),
+            valid_goals(&goals, MAX_GOALS) && children.len() == goals.len(),
             "Invalid durable delegation"
         );
-        for (id, goal) in children.iter().zip(goals.items()) {
+        for (id, goal) in children.iter().zip(&goals) {
             if id == child {
                 ensure!(
                     goal == original && binding.is_none(),

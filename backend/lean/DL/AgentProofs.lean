@@ -63,12 +63,18 @@ theorem verified : Contract := by
         obtain ⟨rfl, rfl⟩ := h
         exact ⟨alias, laws.callNotAssistantText _ _ _ decoded,
           (laws.offerExact _ _ _).mpr ⟨defn, found, rfl⟩⟩
-  · intro offered alias args tool h
+  · intro offered alias args tool canonical h
     cases found : offered[alias]? with
     | none => simp [terminalArgs, found] at h
     | some selected =>
-      simp [terminalArgs, found] at h
-      exact ⟨congrArg some h.2, h.2 ▸ h.1⟩
+      cases normalized : normalizeTerminalArgs selected args with
+      | none => simp [terminalArgs, found, normalized] at h
+      | some value =>
+        by_cases valid : validates 32 (terminalInput selected) value = true
+        · simp [terminalArgs, found, normalized, valid] at h
+          obtain ⟨rfl, rfl⟩ := h
+          exact ⟨rfl, normalized, valid⟩
+        · simp [terminalArgs, found, normalized, valid] at h
   · intro tool revision args yes
     exact beq_iff_eq.mp (Bool.and_eq_true_iff.mp yes).1
 
@@ -495,7 +501,7 @@ theorem verified : Contract :=
     AgentNativeRead.verified, AgentNativeTerminal.verified, AgentNativeDelegate.verified, AgentNativeParallel.verified, AgentRouterNative.verified, AgentDispatchRoute.verified, AgentRouterRead.verified,
     AgentTimer.verified, AgentGroupChat.verified, AgentCalendar.verified,
     AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
-    AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, AgentDispatchOutbox.verified,
+     AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, Thread.Channel.verified, AgentDispatchOutbox.verified,
     AgentNoticeOutbox.verified, AgentPullComment.verified, AgentPermission.verified,
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
     AgentTool.verified, AgentTool.Bash.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,

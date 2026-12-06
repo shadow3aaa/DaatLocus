@@ -21,8 +21,8 @@ pub(crate) struct Selection {
     pub correlation: McpCorrelation,
 }
 
-pub(crate) fn schema() -> Value {
-    json!({"type":"object","properties":{"message_id":{"type":"integer","minimum":1,"maximum":i64::MAX}},
+pub(crate) fn schema(ids: &[ThreadMessageId]) -> Value {
+    json!({"type":"object","properties":{"message_id":{"type":"integer","enum":ids}},
            "required":["message_id"],"additionalProperties":false})
 }
 
@@ -40,6 +40,42 @@ pub(crate) fn parse(args: &Value) -> Result<ThreadMessageId> {
 
 fn valid(id: u64) -> bool {
     (1..=i64::MAX as u64).contains(&id)
+}
+
+/// DL.AgentNativeRead.knownLinks: only this task's typed inputs, never history,
+/// root context, free text, or the contents of a tool result.
+pub(crate) fn known_links(
+    db: &Connection,
+    kernel: &Kernel,
+    r: &Request,
+    who: ThreadPrincipal,
+) -> Result<Vec<ThreadLink>> {
+    let Some(job) = kernel.jobs.get(r) else {
+        return Ok(Vec::new());
+    };
+    let access = threads::Access {
+        kernel,
+        core: r.core,
+    };
+    let mut out = Vec::new();
+    for link in std::iter::once(&job.body)
+        .chain(&job.inbox)
+        .flat_map(|body| &body.thread_refs)
+        .take(LIMIT)
+    {
+        let valid = match who {
+            ThreadPrincipal::Worker(_) => matches!(link, ThreadLink::Message(id) if valid(id.0)),
+            ThreadPrincipal::Router => crate::native_router_read::valid(link),
+        };
+        if valid
+            && !out.contains(link)
+            && !threads::is_channel_link(db, r.core, link)?
+            && access.resolves(db, who, link)?
+        {
+            out.push(link.clone());
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn available(db: &Connection, r: &Request, w: Actor) -> Result<bool> {
@@ -60,15 +96,11 @@ pub(crate) fn stage(
     selection: &Selection,
 ) -> Result<bool> {
     ensure!(valid(selection.message.0), "Invalid Thread message ID");
-    let access = threads::Access {
-        kernel,
-        core: r.core,
-    };
-    let readable = access.resolves(
-        db,
-        ThreadPrincipal::Worker(w),
-        &ThreadLink::Message(selection.message),
-    )?;
+    if !known_links(db, kernel, r, ThreadPrincipal::Worker(w))?
+        .contains(&ThreadLink::Message(selection.message))
+    {
+        return Ok(false);
+    }
     let count = db.execute(
         "INSERT INTO native_thread_reads
         SELECT ?1,?2,?3,count(*)+1,?4,?5,?6 FROM native_thread_reads
@@ -80,7 +112,7 @@ pub(crate) fn stage(
             w,
             serde_json::to_string(&selection.correlation)?,
             selection.message.0,
-            readable,
+            true,
             LIMIT
         ],
     )?;

@@ -18,11 +18,27 @@ def Request.rootKey : Request → Nat
   | .root _ k => k
   | .child p _ => p.rootKey
 
+inductive Thread.Link where
+  | thread (id : Nat)
+  | message (id : Nat)
+  | worker (actor : Actor)
+  | task (request : Request)
+  deriving DecidableEq
+
 structure Body where
   text : String
   attachments : List Nat
   constraints : List String
+  threadRefs : List Thread.Link := [] -- explicit references attached by the host to this request
   deriving DecidableEq
+
+def Body.forChild (body : Body) (goal : String) : Body :=
+  {body with text := goal, threadRefs := []}
+
+@[simp] theorem Body.childText (body : Body) (goal : String) : (body.forChild goal).text = goal := rfl
+
+theorem Body.childHasNoImplicitRefs (body : Body) (goal : String) :
+    (body.forChild goal).threadRefs = [] := rfl
 
 structure Call where
   request : Request

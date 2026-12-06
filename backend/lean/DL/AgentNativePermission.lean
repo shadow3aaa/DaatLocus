@@ -50,11 +50,18 @@ def receipt (r : Request) (w : Actor) (binding : ProviderBinding) (row : Row) : 
   if row.request == r && row.worker == w && AgentMcp.WorkerNative.nativeHistory row.correlation.binding binding then
     some ⟨row.correlation,row.arguments,row.application⟩ else none
 
-def continuationTools (_ : Receipt) : List String := []
+def waitReason : String := "permission-review"
 
-/-- No model text can authorize or schedule work after the submission. -/
-def finish (id : Nat) (_ : Option String) : Outcome :=
-  .failure s!"Permission request #{id} was submitted for review. No tool was run."
+def waitFacts (r : Request) (t : Turn) : List Event := [.waitFor r waitReason t, .endTurn t]
+
+inductive ReviewContinuation where
+  | wait | resume (approved : Bool)
+  deriving DecidableEq
+
+/-- Review is keyed to the exact application of this request and Worker.
+    A verdict resumes inference; it never schedules the requested command. -/
+def afterReview (exactApplication : Bool) (verdict : Option Bool) : ReviewContinuation :=
+  if exactApplication then verdict.elim .wait .resume else .wait
 
 structure Contract : Prop where
   installed : ∀ fg g spent quiet ok live cap s t i c out row,
@@ -68,8 +75,10 @@ structure Contract : Prop where
   noSecond : ∀ fg g quiet ok live cap s t i c, stage fg g true quiet ok live cap s t i c = none
   correlated : ∀ r w b row got, receipt r w b row = some got →
     row.request = r ∧ row.worker = w ∧ row.correlation.binding = b ∧
-    got = ⟨row.correlation,row.arguments,row.application⟩ ∧ continuationTools got = []
-  noModelExecution : ∀ id answer, finish id answer = finish id none
+    got = ⟨row.correlation,row.arguments,row.application⟩
+  reviewOnly : ∀ exactApplication verdict approved, afterReview exactApplication verdict = .resume approved →
+    exactApplication = true ∧ verdict = some approved
+  noDispatch : ∀ r t call, .issue call ∉ waitFacts r t
 
 theorem verified : Contract := by
   constructor
@@ -102,7 +111,9 @@ theorem verified : Contract := by
   · intros; simp [stage]
   · intro r w b row got h
     simp [receipt, AgentMcp.WorkerNative.nativeHistory, Bool.and_eq_true, beq_iff_eq] at h
-    exact ⟨h.1.1.1,h.1.1.2,h.1.2.2,h.2.symm,rfl⟩
-  · intros; rfl
+    exact ⟨h.1.1.1,h.1.1.2,h.1.2.2,h.2.symm⟩
+  · intro exactApplication verdict approved h
+    cases exactApplication <;> cases verdict <;> simp_all [afterReview]
+  · intros; simp [waitFacts]
 
 end DL.AgentNativePermission

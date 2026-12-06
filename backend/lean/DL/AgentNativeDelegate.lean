@@ -3,23 +3,103 @@ import DL.AgentNativeNote
 namespace DL.AgentNativeDelegate
 
 open AgentNativeNote (Ticket Correlation validId)
+open AgentTool.NativeInput (object items target)
 
 def alias : String := "delegate"
 def maxGoalBytes : Nat := 16384
 def maxPerRequest : Nat := 8
 
-def decode (name : String) (args : AgentTool.Value) (id : String) : Option String :=
-  match args with
-  | .object [("goal", .text goal)] =>
-    if name == alias && Thread.fits maxGoalBytes goal && validId id then some goal else none
+structure Brief where
+  title : Option String
+  goal : String
+  deriving DecidableEq
+
+def maxTitleBytes : Nat := 96
+def maxTitleChars : Nat := 32
+
+def validTitle (title : String) : Bool :=
+  Thread.fits maxTitleBytes title && title.length ≤ maxTitleChars &&
+    title.toList.all (fun c => c.toNat ≥ 32 && (c.toNat < 127 || c.toNat ≥ 160) &&
+      c.toNat ≠ 0x2028 && c.toNat ≠ 0x2029) && title.toList.any (· != ' ')
+
+def readTitle : Option AgentTool.Value → Option String
+  | some (.text title) => if validTitle title then some title else none
   | _ => none
+
+def readBrief : AgentTool.Value → Option Brief
+  | .text goal => some ⟨none,goal⟩
+  | arg => do
+    let fields ← object ["goal", "title"] arg
+    match fields.lookup "goal" with
+    | some (.text goal) => some ⟨readTitle (fields.lookup "title"),goal⟩
+    | _ => none
+
+def briefs : List AgentTool.Value → Option (List Brief)
+  | [] => some []
+  | value :: rest => return (← readBrief value) :: (← briefs rest)
+
+def normalize (args : AgentTool.Value) : Option (List Brief) := do
+  let fields ← object ["goal", "goals", "title"] args
+  let value ← target fields
+  let tasks ← briefs (items value)
+  pure (match tasks with
+  | [task] => [{task with title := task.title.orElse (fun _ => readTitle (fields.lookup "title"))}]
+  | _ => tasks)
+
+def decode (name expected : String) (valid : List String → Bool) (args : AgentTool.Value)
+    (id : String) : Option (List Brief) := do
+  let tasks ← normalize args
+  if name == expected && valid (tasks.map Brief.goal) && validId id then some tasks else none
+
+theorem scalarEquivalent (goal : String) (title : AgentTool.Value) :
+    normalize (.object [("goal", .text goal), ("title", title)]) =
+    normalize (.object [("goal", .array [.text goal]), ("title", title)]) := rfl
+
+theorem outerTitleDoesNotGate (values : AgentTool.Value) (title : AgentTool.Value) :
+    (normalize (.object [("goal", values), ("title", title)])).map (List.map Brief.goal) =
+    (normalize (.object [("goal", values)])).map (List.map Brief.goal) := by
+  change (Option.map (List.map Brief.goal) (do
+    let tasks ← briefs (items values)
+    pure (match tasks with
+    | [task] => [{task with title := task.title.orElse (fun _ => readTitle (some title))}]
+    | _ => tasks))) = (Option.map (List.map Brief.goal) (do
+    let tasks ← briefs (items values)
+    pure (match tasks with
+    | [task] => [{task with title := task.title.orElse (fun _ => readTitle none)}]
+    | _ => tasks)))
+  cases h : briefs (items values) with
+  | none => rfl
+  | some tasks =>
+    cases tasks with
+    | nil => rfl
+    | cons task tail => cases tail <;> rfl
+
+theorem conflictingTargets (goal goals : AgentTool.Value) :
+    normalize (.object [("goal", goal), ("goals", goals)]) = none := rfl
+
+theorem decodeBound {name expected valid args id tasks} (h : decode name expected valid args id = some tasks) :
+    name = expected ∧ valid (tasks.map Brief.goal) = true ∧ validId id = true := by
+  cases norm : normalize args with
+  | none => simp [decode, norm] at h
+  | some values =>
+    simp [decode, norm, Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨⟨name, bounds⟩, cid⟩, rfl⟩ := h
+    exact ⟨name,bounds,cid⟩
+
+/-- Title rows are presentation metadata, installed alongside exactly the
+    children created by the dispatch. They never replace the goal in facts. -/
+def titlePairs (children : List Request) (titles : List (Option String)) : List (Request × String) :=
+  (children.zip titles).filterMap fun (child, title) => (readTitle (title.map AgentTool.Value.text)).map (child, ·)
+
+def titleRows (children : List Request) (titles : List (Option String)) (committed : Bool) : List (Request × String) :=
+  if committed && children.length == titles.length then titlePairs children titles else []
 
 def eligible (t : Ticket) (generation used : Nat) (owned background duplicate : Bool) : Bool :=
   generation == t.generation && owned && !background && !duplicate && used < maxPerRequest &&
     AgentMcp.WorkerNative.child t.request
 
 def facts (t : Ticket) (worker : Actor) (key : Nat) (body : Body) (goal : String) : List DL.Event :=
-  [.spawn t.request.core worker, .delegate t.request (.child t.request key) worker {body with text := goal} t.turn,
+   [.spawn t.request.core worker, .delegate t.request (.child t.request key) worker (body.forChild goal) t.turn,
    .waitFor t.request "child" t.turn, .endTurn t.turn]
 
 structure Row where
@@ -53,8 +133,12 @@ def receipt (row : Row) (r : Request) (w : Actor) (child : Request) (phase : Pha
   else none
 
 structure Contract : Prop where
-  closedInput : ∀ name args id goal, decode name args id = some goal →
-    name = alias ∧ args = .object [("goal", .text goal)] ∧ Thread.fits maxGoalBytes goal = true ∧ validId id = true
+  normalizedInput : ∀ name expected valid args id tasks, decode name expected valid args id = some tasks →
+    name = expected ∧ valid (tasks.map Brief.goal) = true ∧ validId id = true
+  noUncommittedTitles : ∀ children titles, titleRows children titles false = []
+  exactTitles : ∀ children titles, children.length = titles.length →
+    titleRows children titles true = titlePairs children titles
+  noPartialTitles : ∀ children titles, children.length ≠ titles.length → titleRows children titles true = []
   currentOnly : ∀ t generation used owned bg dup, eligible t generation used owned bg dup = true →
     generation = t.generation ∧ owned = true ∧ bg = false ∧ dup = false ∧ used < maxPerRequest ∧
     AgentMcp.WorkerNative.child t.request = true
@@ -75,13 +159,13 @@ structure Contract : Prop where
 
 theorem verified : Contract := by
   constructor
-  · intro name args id goal h
-    unfold decode at h
-    split at h
-    · simp [Bool.and_eq_true,beq_iff_eq] at h
-      obtain ⟨⟨⟨name, text⟩, id⟩, rfl⟩ := h
-      exact ⟨name,rfl,text,id⟩
-    · contradiction
+  · intro name expected valid args id tasks h
+    exact decodeBound h
+  · intros; rfl
+  · intro children titles count
+    simp [titleRows, count]
+  · intro children titles count
+    simp [titleRows, count]
   · intro t generation used owned bg dup h
     simpa [eligible, Bool.and_eq_true, beq_iff_eq, and_assoc] using h
   · intro dev h t goal correlation allowed ok after row step

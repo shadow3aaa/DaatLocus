@@ -62,6 +62,20 @@ pub struct Body {
     pub text: String,
     pub attachments: Vec<u64>,
     pub constraints: Vec<String>,
+    /// Explicit references attached to this request by the host, not parsed from text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thread_refs: Vec<crate::ThreadLink>,
+}
+
+impl Body {
+    pub(crate) fn for_child(&self, text: String) -> Self {
+        Self {
+            text,
+            attachments: self.attachments.clone(),
+            constraints: self.constraints.clone(),
+            thread_refs: Vec::new(),
+        }
+    }
 }
 impl From<String> for Body {
     fn from(text: String) -> Self {

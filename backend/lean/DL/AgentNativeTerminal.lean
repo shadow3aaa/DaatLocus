@@ -42,6 +42,13 @@ def settle (r : Row) (call : Call) (g : Nat) (owner : Option Turn)
 def receiptFacts (t : Ticket) (o : Outcome) : List DL.Event :=
   [.deviceReply t.call o,.receive t.call o]
 
+/-- The absent outcome remains unknown; the recovery receipt forbids replay. -/
+def receiptError : Option Outcome → Bool
+  | some (.failure _) => true
+  | _ => false
+
+theorem unknownIsNotError : receiptError none = false := rfl
+
 inductive SettleCommit (dev : Runtime.Device) (h : Runtime.State) (r : Row) (call : Call)
     (g : Nat) (owner : Option Turn) (live committed : Bool) (answer : Outcome) : Runtime.State → Row → Prop where
   | inert : SettleCommit dev h r call g owner live committed answer h r
@@ -80,6 +87,7 @@ structure Contract : Prop where
     b = row.ticket.correlation.binding ∧ alias = row.ticket.alias ∧ id = row.ticket.correlation.callId ∧ row.outcome = some o
   unknownNoReplay : ∀ row b, row.outcome = none → resume row row.ticket.call.request row.ticket.turn.actor b = .unknown
   settlementNotIssue : ∀ t o c, .issue c ∉ receiptFacts t o
+  unknownNotConfirmedError : receiptError none = false
 
 theorem verified : Contract := by
   constructor
@@ -117,5 +125,6 @@ theorem verified : Contract := by
       exact ⟨scope.1,scope.2,binding.2.symm,rfl,rfl,rfl⟩
   · intros; simp_all [resume]
   · intros; simp [receiptFacts]
+  · exact unknownIsNotError
 
 end DL.AgentNativeTerminal

@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS agent_trace(
 const MAX_THINKING: usize = 262144;
 /// DL.AgentTrace.maxArgumentBytes
 const MAX_ARGUMENTS: usize = 65536;
+/// DL.AgentTrace.maxRejectionBytes
+pub(crate) const MAX_REJECTION: usize = 1024;
 /// DL.AgentTrace.maxRows
 const MAX_ROWS: usize = 64;
 
@@ -28,6 +30,8 @@ pub(crate) struct Call {
     pub alias: String,
     pub call_id: String,
     pub arguments: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
 }
 
 /// One provider turn, sent by the model thread before its answer.
@@ -58,7 +62,7 @@ pub(crate) fn now_ms() -> u64 {
 
 /// DL.AgentTrace.record. `current` is the same fence as the producing turn:
 /// the current generation and a live task owned by `worker`.
-pub(crate) fn record(s: &Store, turn: Turn) -> Result<()> {
+pub(crate) fn record(s: &Store, turn: Turn) -> Result<bool> {
     let current = s.foreground
         && s.generation == turn.generation
         && s.kernel
@@ -68,12 +72,14 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<()> {
     let admitted = current
         && turn.thinking.len() <= MAX_THINKING
         && turn.started_ms <= turn.ended_ms
-        && turn
-            .call
-            .as_ref()
-            .is_none_or(|c| c.arguments.len() <= MAX_ARGUMENTS);
+        && turn.call.as_ref().is_none_or(|c| {
+            c.arguments.len() <= MAX_ARGUMENTS
+                && c.rejection
+                    .as_ref()
+                    .is_none_or(|reason| reason.len() <= MAX_REJECTION)
+        });
     if !admitted {
-        return Ok(());
+        return Ok(false);
     }
     let db = s.mcp_db();
     let request = serde_json::to_string(&turn.request)?;
@@ -84,7 +90,7 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<()> {
         |r| r.get(0),
     )?;
     if seq >= MAX_ROWS {
-        return Ok(());
+        return Ok(false);
     }
     tx.execute(
         "INSERT INTO agent_trace VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -100,22 +106,53 @@ pub(crate) fn record(s: &Store, turn: Turn) -> Result<()> {
         ],
     )?;
     tx.commit()?;
+    Ok(true)
+}
+
+/// A parsed selection rejected by the writer before dispatch. Only annotate the
+/// latest recorded call, never a previous issued call that used the same ID.
+pub(crate) fn reject(
+    s: &Store,
+    r: &Request,
+    worker: Actor,
+    alias: &str,
+    id: &str,
+    detail: &str,
+) -> Result<()> {
+    let db = s.mcp_db();
+    let key = serde_json::to_string(r)?;
+    let Some((seq, Some(raw))) = db.query_row(
+        "SELECT seq,call FROM agent_trace WHERE (core,request,worker)=(?1,?2,?3) ORDER BY seq DESC LIMIT 1",
+        params![r.core,key,worker], |row| Ok((row.get::<_, u64>(0)?,row.get::<_, Option<String>>(1)?)),
+    ).optional()? else { return Ok(()) };
+    let mut call: Call = serde_json::from_str(&raw)?;
+    if call.alias == alias && call.call_id == id && call.rejection.is_none() {
+        call.rejection = Some(detail[..detail.floor_char_boundary(MAX_REJECTION)].into());
+        db.execute(
+            "UPDATE agent_trace SET call=?1 WHERE (core,request,seq)=(?2,?3,?4)",
+            params![serde_json::to_string(&call)?, r.core, key, seq],
+        )?;
+    }
     Ok(())
 }
 
 /// One step of a request's timeline.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TraceStep {
     pub thinking: String,
     pub thinking_ms: u64,
+    pub started_ms: u64,
+    pub ended_ms: u64,
     pub call: Option<TraceCall>,
 }
 
 /// A native call and, once settled, its result.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TraceCall {
     /// The tool or shell command's rendering identity.
     pub alias: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     /// The MCP tool name for `dl_mcp_*` calls.
     pub tool: Option<String>,
     pub arguments: Value,
@@ -125,6 +162,101 @@ pub struct TraceCall {
     pub duration_ms: Option<u64>,
     /// Recorded invocation stages, ordered by their dispatch within this Bash call.
     pub stages: Vec<TraceCall>,
+}
+
+/// DL.AgentTrace.Diagnostic: export the selected session's observed state,
+/// without reading Provider config, attachments, or copying the database.
+pub(crate) fn diagnostics(backend: &crate::Backend, core: Actor) -> Result<Vec<u8>> {
+    use serde_json::json;
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+
+    const TASK_LIMIT: usize = 128;
+    const TERMINAL_LIMIT: usize = 128;
+    const TASK_BYTES: usize = 24 * 1024 * 1024;
+    const TERMINAL_BYTES: usize = 8 * 1024 * 1024;
+
+    let s = &backend.store;
+    anyhow::ensure!(
+        s.is_in_memory() && s.foreground,
+        "Diagnostics export is only available for the local in-memory session"
+    );
+    let k = &s.kernel;
+    let session = k
+        .session_records
+        .get(&core)
+        .ok_or_else(|| anyhow::anyhow!("Session not found"))?;
+    let workspace = s.terminal.as_ref().and_then(|host| host.workspace(k, core));
+    let end = core
+        .checked_add(1)
+        .map_or(Unbounded, |next| Excluded(Request::root(next, 0)));
+    let mut newest = k
+        .jobs
+        .range((Included(Request::root(core, 0)), end))
+        .rev()
+        .peekable();
+    let mut tasks = Vec::new();
+    let mut task_bytes = TASK_BYTES;
+    let mut tasks_truncated = false;
+    for (r, job) in newest.by_ref().take(TASK_LIMIT) {
+        let (steps, trace_error) = match backend.trace(r) {
+            Ok(steps) => (steps, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        keep_diagnostic(
+            &mut tasks,
+            &mut task_bytes,
+            &mut tasks_truncated,
+            json!({
+                "request": r, "parent": r.parent(), "actor": job.actor,
+                "superseded": k.superseded(r), "phase": job.phase,
+                "title": backend.worker_task_title(r)?,
+                "goal": k.effective(r, 0, &job.body).text,
+                "followups": k.inputs(r, job).skip(1).map(|body| body.text.clone()).collect::<Vec<_>>(),
+                "steps": steps, "trace_error": trace_error,
+            }),
+        )?;
+    }
+    tasks_truncated |= newest.peek().is_some();
+    tasks.reverse();
+
+    let live = backend.terminal_output(core);
+    let mut terminal_truncated = live.len() > TERMINAL_LIMIT;
+    let mut terminal_bytes = TERMINAL_BYTES;
+    let mut terminal = Vec::new();
+    for output in live.into_iter().rev().take(TERMINAL_LIMIT) {
+        keep_diagnostic(
+            &mut terminal,
+            &mut terminal_bytes,
+            &mut terminal_truncated,
+            serde_json::to_value(output)?,
+        )?;
+    }
+    terminal.reverse();
+
+    Ok(serde_json::to_vec(&json!({
+        "format": "dl-session-diagnostics", "version": 1,
+        "backend_version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
+        "captured_ms": now_ms(), "generation": s.generation,
+        "session": session, "workspace": workspace.as_ref().map(|p| p.to_string_lossy()),
+        "tasks": tasks, "tasks_truncated": tasks_truncated,
+        "terminal": terminal, "terminal_truncated": terminal_truncated,
+    }))?)
+}
+
+fn keep_diagnostic(
+    rows: &mut Vec<Value>,
+    remaining: &mut usize,
+    truncated: &mut bool,
+    row: Value,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(&row)?.len();
+    if let Some(left) = remaining.checked_sub(bytes) {
+        *remaining = left;
+        rows.push(row);
+    } else {
+        *truncated = true;
+    }
+    Ok(())
 }
 
 pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
@@ -162,7 +294,15 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
             .map(serde_json::from_str::<Call>)
             .transpose()?
             .map(|c| {
-                let receipt = receipts.iter().find(|r| r.correlation.call_id == c.call_id);
+                let receipt = c
+                    .rejection
+                    .is_none()
+                    .then(|| {
+                        receipts
+                            .iter()
+                            .find(|r| r.alias == c.alias && r.correlation.call_id == c.call_id)
+                    })
+                    .flatten();
                 let tool = c
                     .alias
                     .strip_prefix("dl_mcp_")
@@ -170,13 +310,17 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
                 TraceCall {
                     arguments: serde_json::from_str(&c.arguments)
                         .unwrap_or(Value::String(c.arguments.clone())),
-                    result: receipt.map(|r| r.result.clone()),
-                    error: receipt.is_some_and(|r| r.error),
+                    error: c.rejection.is_some() || receipt.is_some_and(|r| r.error),
+                    result: c
+                        .rejection
+                        .map(|message| serde_json::json!({"error":message,"executed":false}))
+                        .or_else(|| receipt.map(|r| r.result.clone())),
                     duration_ms: rows
                         .get(index + 1)
                         .map(|next| next.2.saturating_sub(*ended)),
                     tool,
                     alias: c.alias,
+                    call_id: Some(c.call_id),
                     stages: Vec::new(),
                 }
             });
@@ -189,6 +333,8 @@ pub(crate) fn steps(s: &Store, request: &Request) -> Result<Vec<TraceStep>> {
         steps.push(TraceStep {
             thinking: thinking.clone(),
             thinking_ms: ended.saturating_sub(*started),
+            started_ms: *started,
+            ended_ms: *ended,
             call,
         });
     }
@@ -200,7 +346,7 @@ fn call_id_at(encoded: &Option<String>) -> Result<Option<String>> {
         .as_deref()
         .map(serde_json::from_str::<Call>)
         .transpose()?
-        .map(|call| call.call_id))
+        .and_then(|call| call.rejection.is_none().then_some(call.call_id)))
 }
 
 fn stages(
@@ -227,13 +373,22 @@ fn stages(
     let mut stages = rows
         .map(|row| {
             let (alias, tool, arguments, result, error, input, output) = row?;
+            let result: Option<Value> = result.as_deref().map(serde_json::from_str).transpose()?;
+            // Older shell stage rows set error from exit_code; project them
+            // without altering historical receipts or connector errors.
+            let shell_exit = alias == "bash"
+                && tool.is_none()
+                && result.as_ref().and_then(Value::as_object).is_some_and(|r| {
+                    r.len() == 1 && r.get("exit_code").and_then(Value::as_i64).is_some()
+                });
             Ok((
                 TraceCall {
                     alias,
+                    call_id: None,
                     tool,
                     arguments: serde_json::from_str(&arguments)?,
-                    result: result.as_deref().map(serde_json::from_str).transpose()?,
-                    error,
+                    result,
+                    error: error && !shell_exit,
                     duration_ms: None,
                     stages: Vec::new(),
                 },
@@ -286,7 +441,14 @@ fn mcp_tool(s: &Store, request: &Request, call_id: &str) -> Option<String> {
 /// Settled native results for this request, from the ledgers that own them.
 fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::WorkerReceipt>> {
     let db = s.mcp_db();
-    let mut all = Vec::new();
+    let mut all = crate::native_channel::receipts(db, r, worker)?;
+    if r.children.is_empty() {
+        all.extend(crate::native_router::trace_receipts(
+            db, &s.kernel, r, MAX_ROWS,
+        )?);
+        all.extend(crate::native_router_read::trace_receipts(db, r)?);
+        return Ok(all);
+    }
     if let crate::mcp::WorkerHistory::Ready(history) = crate::mcp::worker_history(s, r, worker)? {
         all.extend(history);
     }
@@ -303,10 +465,26 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
     all.extend(crate::team::receipt(db, r, worker)?);
     all.extend(crate::native_read::receipts(db, &s.kernel, r, worker)?);
     all.extend(crate::native_permission::receipt(db, r, worker)?.map(|(_, receipt)| receipt));
+    if let Some(source) = crate::device_daemon::worker_source(db, r, worker)? {
+        all.extend(
+            crate::device_daemon::resume(db, r, source)?
+                .map(crate::device_daemon::Resume::observation),
+        );
+    }
     for call in crate::runner::terminal_calls(&s.kernel, r) {
-        let Some(outcome) = s.kernel.confirmed.get(call) else {
+        let outcome = s.kernel.confirmed.get(call);
+        if outcome.is_none()
+            && (!s.kernel.issued.contains(call)
+                || s.kernel
+                    .jobs
+                    .get(r)
+                    .and_then(|job| s.kernel.owning_turn(r, job))
+                    .is_some_and(|t| {
+                        crate::native_terminal::current(db, call, s.generation, t).unwrap_or(false)
+                    }))
+        {
             continue;
-        };
+        }
         let turn = crate::kernel::Turn {
             actor: worker,
             slot: 0,

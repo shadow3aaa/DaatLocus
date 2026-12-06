@@ -117,6 +117,19 @@ theorem ruleDenyExact (plan : Plan) (obj : Object) :
     Rule.deny obj ∈ rules plan ↔ plan.engine ≠ .namespace ∧ obj ∈ plan.exclusions := by
   cases h : plan.engine <;> simp [rules, h]
 
+/-- Only host-read launches receive the caller's command lookup and ordinary
+    system/profile locations. This is data for the child, not a path grant. -/
+def commandEnv (host : Host) (hostReads : Bool) : List String :=
+  if !hostReads then [] else
+  match host with
+  | .windows => ["PATH", "PATHEXT", "HOME", "SystemRoot", "WINDIR", "COMSPEC", "USERPROFILE",
+      "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP"]
+  | _ => ["PATH", "HOME"]
+
+theorem scopedCommandEnv (host : Host) : commandEnv host false = [] := by rfl
+
+theorem hostPathIncluded (host : Host) : "PATH" ∈ commandEnv host true := by cases host <;> decide
+
 /- Outside this pure compiler, host materialization resolves existing local
     non-volume-root files/directories; unrepresentable inputs are rejected.
     Launch uses that canonical image and directory without a shell, no second
@@ -124,8 +137,9 @@ theorem ruleDenyExact (plan : Plan) (obj : Object) :
      An explicit terminal transport can expose a writer and a merged PTY reader;
      a trusted terminal broker may use three pipes. This does not change grants.
      On Windows
-    the native SDK may construct the OS account's default environment; the
-    current caller's process environment and arbitrary overrides are excluded.
+     the native SDK may construct the OS account's default environment for a
+     scoped launch. In host-read mode only commandEnv is forwarded from the
+     caller. Arbitrary overrides are excluded.
     The contract does not prescribe a desktop or UI policy. Windows may use
     Win32k, with the SDK's isolated desktop and other UI defaults.
      Host-read mode gives a read-only host filesystem view before writable
@@ -136,7 +150,7 @@ theorem ruleDenyExact (plan : Plan) (obj : Object) :
      endpoints close-on-exec; only the intended slave standard streams
      cross the exec boundary. -/
 
-/-- No inherited environment or full-disk write grant. Host-read mode does
+/-- No blanket environment inheritance or full-disk write grant. Host-read mode does
      not support read exclusions; refuse rather than silently ignoring them.
      The adapter rejects unrepresentable host objects or invocations. -/
 def compile (host : Host) (p : Policy) (cmd : Invocation) : Except Refusal Plan :=

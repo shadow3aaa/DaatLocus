@@ -271,10 +271,10 @@ private def worker : Actor := ⟨2⟩
 private def r := Request.root core 1
 private def w := r.child 0
 private def src : Turn := ⟨core,0,2⟩
-private def oldInput : Body := ⟨"First",[7],["Keep this"]⟩
-private def followInput : Body := ⟨"Second",[8],[]⟩
+private def oldInput : Body := ⟨"First",[7],["Keep this"],[]⟩
+private def followInput : Body := ⟨"Second",[8],[],[]⟩
 private def oldState : State := [ .tick worker, .follow r core followInput,
-  .delegate r w worker ⟨"Worker instructions",[],[]⟩ src, .spawn core worker,
+  .delegate r w worker ⟨"Worker instructions",[],[],[]⟩ src, .spawn core worker,
   .tick core, .accept core 1 oldInput r, .newSession core .unbound ]
 
 theorem hotWhileRunning :

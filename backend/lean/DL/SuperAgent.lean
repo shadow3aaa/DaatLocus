@@ -70,6 +70,7 @@ structure Contract : Prop where
   readOutbox : AgentReadOutbox.Contract
   assessment : AgentAssessment.Contract
   mailbox : AgentMailbox.Contract
+  channel : Thread.Channel.Contract
   dispatchOutbox : AgentDispatchOutbox.Contract
   noticeOutbox : AgentNoticeOutbox.Contract
   pullComment : AgentPullComment.Contract

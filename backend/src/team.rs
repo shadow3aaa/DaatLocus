@@ -7,7 +7,7 @@ use crate::{
     kernel::{Actor, Kernel, Phase, SessionStatus, Turn},
     mcp::WorkerReceipt,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -43,28 +43,29 @@ pub(crate) fn arguments(
     value: &Value,
     offer: Option<&device::WorkerGrant>,
 ) -> Result<(Vec<String>, Option<(u32, device::WorkerGrant)>)> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Args {
-        goals: Vec<String>,
-        #[serde(default, deserialize_with = "present_member")]
-        device_member: Option<u32>,
-    }
-    fn present_member<'de, D: serde::Deserializer<'de>>(
-        d: D,
-    ) -> std::result::Result<Option<u32>, D::Error> {
-        u32::deserialize(d).map(Some)
-    }
-    let args: Args = serde_json::from_value(value.clone())?;
+    let object = crate::agent_tool::native_object(value, &["goal", "goals", "device_member"])?;
+    let items = crate::agent_tool::goal_items(object)?;
     ensure!(
-        valid_goals(&args.goals),
+        (1..=MAX_MEMBERS).contains(&items.len()),
+        "Expected one to eight Team goals"
+    );
+    let goals = items
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .context("Each Team goal must be text")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        valid_goals(&goals),
         "Expected one to eight bounded Team goals"
     );
-    let device = if let Some(member) = args.device_member {
-        ensure!(
-            (1..=args.goals.len() as u32).contains(&member),
-            "Invalid Team device member ordinal"
-        );
+    let device = if let Some(member) = object.get("device_member") {
+        let member = member
+            .as_u64()
+            .filter(|&n| (1..=goals.len() as u64).contains(&n))
+            .context("Invalid Team device member ordinal")? as u32;
         let Some(grant) = offer else {
             anyhow::bail!("Device profile was not offered to the parent Worker");
         };
@@ -72,13 +73,14 @@ pub(crate) fn arguments(
     } else {
         None
     };
-    Ok((args.goals, device))
+    Ok((goals, device))
 }
 
 pub(crate) fn schema(device: bool) -> Value {
-    let mut schema = json!({"type":"object","properties":{"goals":{"type":"array","minItems":1,
-        "maxItems": MAX_MEMBERS, "items":{"type":"string","minLength":1,"maxLength": MAX_GOAL}}},
-        "required":["goals"],"additionalProperties":false});
+    let goal = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL});
+    let goals = crate::agent_tool::array_first(MAX_MEMBERS, goal.clone(), [goal]);
+    let mut schema = json!({"type":"object","properties":{"goal":goals},
+        "required":["goal"],"additionalProperties":false});
     if device {
         schema["properties"]["device_member"] = json!({"type":"integer","minimum":1,"maximum":MAX_MEMBERS,
         "description":"Optional one-based goal index allowed to use the parent’s one approved read-only device profile"});
@@ -261,7 +263,7 @@ pub(crate) fn device_step(db: &Connection, ticket: &Ticket) -> Result<DeviceStep
         let resume = device::resume_task(db, &ticket.request, ticket.source, Some(task))?;
         return Ok(match resume {
             None => DeviceStep::Wait,
-            Some(device::Resume::Unknown) => DeviceStep::Result(MemberResult::DeviceUnknown),
+            Some(device::Resume::Unknown(_)) => DeviceStep::Result(MemberResult::DeviceUnknown),
             Some(device::Resume::Receipt { result, .. }) => {
                 DeviceStep::Result(MemberResult::DeviceReceipt(result))
             }

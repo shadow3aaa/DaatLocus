@@ -186,6 +186,15 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     let request = ExecutionRequest {
         script_code: line,
         working_directory: plan.cwd.text().into(),
+        env: plan
+            .command_env()
+            .map(|(name, value)| {
+                value
+                    .into_string()
+                    .map(|value| format!("{name}={value}"))
+                    .map_err(|_| invalid("Host command environment is not Unicode"))
+            })
+            .collect::<io::Result<_>>()?,
         policy,
         ..Default::default()
     };

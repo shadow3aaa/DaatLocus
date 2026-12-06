@@ -49,6 +49,14 @@ def entries (host : Host) : List String := catalog.map (fun entry => filename ho
 
 def commandPath (bundle : String) (inherited : List String) : List String := bundle :: inherited
 
+/-- A bundled invocation or a child from the same bundle installs aliases
+    after reading shell options and before reading user code. In particular,
+    plain `grep` must not select Rubash's separate inline pipeline filter. The
+    native `grep` entry remains for callers not using shell alias expansion. -/
+def shellAliases (bundled sameBundleChild toolPort : Bool) : List (String × String) :=
+  (if bundled || sameBundleChild then [("grep", "rg")] else []) ++
+  (if bundled && toolPort then [("head", "head"), ("cat", "cat"), ("wc", "wc")] else [])
+
 inductive ShellSource where | command | script | stdin
   deriving DecidableEq
 
@@ -120,6 +128,10 @@ structure PlatformAssumptions (host : Host) where
   /-- A Rubash child reentering `$BASH` retains argv boundaries, including spaces. -/
   preservesChildArgv : Prop
   childArgv : preservesChildArgv
+  /-- Rubash's alias expansion selects these exact bundled paths in pipelines
+      rather than running a same-named in-process filter. -/
+  expandsPipelineAliases : Prop
+  pipelineAliases : expandsPipelineAliases
 
 structure FeatureSpec : Prop where
   publishedDispatch : ∀ host entry, entry ∈ catalog →
@@ -132,6 +144,9 @@ structure FeatureSpec : Prop where
     port.observed (filename host entry.1) entry.2
   preservesNativeStreams : ∀ host (port : PlatformAssumptions host),
     port.sharesStdinCursor ∧ port.preservesChildArgv
+  grepRoutesToSearch : ∀ host args, route host (filename host "grep") args = .applet .search args
+  grepAlias : ∀ bundled child toolPort, bundled || child →
+    (shellAliases bundled child toolPort).lookup "grep" = some "rg"
   failedSearchStatus : ∀ matched, searchExit true matched = 2
 
 theorem verified : FeatureSpec := by
@@ -150,6 +165,13 @@ theorem verified : FeatureSpec := by
     cases applet <;> simp_all [route]
   · intro host port entry member; exact port.resolvesBundleFirst entry member
   · intro host port; exact ⟨port.sharedStdin, port.childArgv⟩
+  · intro host args
+    have win : dispatch .windows "grep.exe" = some .search := by decide +kernel
+    cases host
+    · simp [route, filename, win]
+    · rfl
+  · intro bundled child toolPort h
+    simp [shellAliases, h]
   · intros; rfl
 
 end DL.CommandRuntime

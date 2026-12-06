@@ -152,7 +152,7 @@ private theorem goalsPrefix {dev r src body before goals after}
     obtain ⟨pre,eq,same⟩ := ih
     refine ⟨pre ++ [_],by simpa [List.append_assoc] using eq,?_⟩
     simpa only [List.reverse_append, List.reverse_singleton, List.singleton_append,
-      List.filterMap_cons, assignment, beq_self_eq_true, ite_true, List.map_cons] using
+       List.filterMap_cons, assignment, beq_self_eq_true, ite_true, List.map_cons, Body.childText] using
       congrArg (List.cons goal) same
 
 private theorem projectedGoals {dev before r src goals after}

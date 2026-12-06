@@ -152,7 +152,11 @@ private theorem stageCommit {d ts s up g marker t answer out}
     cases h
     simp only [Bool.and_eq_true, decide_eq_true_eq] at guard
     obtain ⟨⟨⟨_, _⟩, bound⟩, scope⟩ := guard
-    exact ⟨cur, valid, rfl, rfl, rfl, bound, fun l mem => (List.all_eq_true.mp scope) _ mem⟩
+    refine ⟨cur, valid, rfl, rfl, rfl, bound, ?_⟩
+    intro l mem
+    have observed := (List.all_eq_true.mp scope) _ mem
+    simp only [allowedDecision, Bool.and_eq_true] at observed
+    exact observed.2
 
 theorem verified : AgentIdle.Contract := by
   constructor

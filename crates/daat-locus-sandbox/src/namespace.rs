@@ -43,7 +43,7 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     let mut command = Command::new(helper()?);
     // The new PID namespace has a reaper, with no authority to create nested
     // user namespaces. Do not expose host kernel or device filesystems.
-    command.args([
+    command.env_clear().args([
         "--unshare-user",
         "--unshare-pid",
         "--unshare-ipc",
@@ -55,6 +55,9 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
         "--die-with-parent",
         "--clearenv",
     ]);
+    for (name, value) in plan.command_env() {
+        command.arg("--setenv").arg(name).arg(value);
+    }
     if transport != crate::Transport::Pty {
         command.arg("--new-session");
     }

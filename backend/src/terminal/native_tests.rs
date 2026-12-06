@@ -45,7 +45,10 @@ fn tool_port_write_is_scoped_to_one_sandbox_launch() {
             sandbox::Invocation {
                 executable: bundle.shell().canonicalize().unwrap(),
                 directory: workspace.path().canonicalize().unwrap(),
-                args: CommandPath::command_args(format!("printf marker >> {}", quote(target))),
+                args: CommandPath::command_args(
+                    format!("printf marker >> {}", quote(target)),
+                    true,
+                ),
             },
         )
         .unwrap();
@@ -80,7 +83,7 @@ impl Fixture {
         fs::write(root.path().join("outside.txt"), "outside-fixture\n").unwrap();
         let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE")
             .expect("Set DL_TEST_BASH_IMAGE to a freshly built dl-bash executable");
-        let mut store = Store::memory().unwrap();
+        let mut store = Store::memory(crate::WelcomeText::default()).unwrap();
         store.activate().unwrap();
         store
             .configure_terminal(TerminalOptions {
@@ -237,6 +240,22 @@ fn runtime_reads() -> Vec<PathBuf> {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+#[test]
+#[ignore = "requires native sandbox with PTY, a built DL_TEST_BASH_IMAGE and Git on the host PATH"]
+fn host_path_resolves_external_commands_in_both_transports() {
+    // DL.Terminal.HostCommandAssumption.hostCommandRuns: a real host executable
+    // must resolve and run in a nested shell and pipeline, not merely appear
+    // in the environment. The bundle does not provide git.
+    let mut fixture = Fixture::new();
+    let command = r#""$BASH" -c 'set -o pipefail; command git --version | command head -n 1'"#;
+    for tty in [false, true] {
+        fixture.call("bash", json!({"cmd":command,"tty":tty,"yield_time_ms":100}));
+        let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
+        assert_eq!(out.exit_code, Some(0), "tty={tty}: {out:?}");
+        assert!(out.output.contains("git version "), "tty={tty}: {out:?}");
+    }
 }
 
 #[test]

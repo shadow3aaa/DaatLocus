@@ -258,11 +258,35 @@ pub(crate) fn schedule_worker(
 }
 
 pub(crate) enum Resume {
-    Unknown,
+    Unknown(McpCorrelation),
     Receipt {
         correlation: McpCorrelation,
         result: String,
     },
+}
+
+impl Resume {
+    pub(crate) fn observation(self) -> crate::mcp::WorkerReceipt {
+        use serde_json::json;
+        let (correlation, result, error) = match self {
+            Self::Unknown(correlation) => (
+                correlation,
+                json!({"status":"unknown", "replayed":false, "message":"The device outcome could not be verified. Do not retry this operation; continue only with work that does not depend on it."}),
+                true,
+            ),
+            Self::Receipt {
+                correlation,
+                result,
+            } => (correlation, json!({"device_receipt":result}), false),
+        };
+        crate::mcp::WorkerReceipt {
+            correlation,
+            result,
+            error,
+            alias: TOOL_NAME.into(),
+            arguments: json!({}),
+        }
+    }
 }
 
 pub(crate) fn resume(db: &Connection, request: &Request, source: Turn) -> Result<Option<Resume>> {
@@ -300,7 +324,7 @@ pub(crate) fn resume_task(
         .optional()?;
     row.map(|(stage, result, binding)| {
         Ok(if stage == 2 {
-            Resume::Unknown
+            Resume::Unknown(serde_json::from_str(&binding)?)
         } else {
             Resume::Receipt {
                 correlation: serde_json::from_str(&binding)?,

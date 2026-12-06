@@ -46,7 +46,6 @@ pub(crate) fn supervised(
         return unix_pty(helper);
     }
     let child = helper
-        .env_clear()
         .stdin(if transport == Transport::BrokerPipes {
             Stdio::piped()
         } else {
@@ -71,7 +70,6 @@ fn unix_pty(mut command: std::process::Command) -> io::Result<Box<dyn Process>> 
     let (master, slave) = pty_endpoints()?;
     let input = master.try_clone()?;
     command
-        .env_clear()
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));

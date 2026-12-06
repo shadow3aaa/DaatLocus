@@ -152,15 +152,30 @@ pub(crate) enum History {
 }
 
 pub(crate) fn history(db: &Connection, r: &Request) -> Result<History> {
+    let (pending, rows) = receipts(db, r)?;
+    Ok(if pending {
+        History::Pending
+    } else {
+        History::Ready(rows)
+    })
+}
+
+pub(crate) fn trace_receipts(db: &Connection, r: &Request) -> Result<Vec<WorkerReceipt>> {
+    Ok(receipts(db, r)?.1)
+}
+
+fn receipts(db: &Connection, r: &Request) -> Result<(bool, Vec<WorkerReceipt>)> {
     let mut q = db.prepare_cached("SELECT n.correlation,a.stage,a.body,s.body FROM agent_core_native_reads n
         JOIN agent_actions a USING (core,batch,ordinal) LEFT JOIN agent_local_results s USING (core,batch,ordinal)
         WHERE (n.core,n.request_key)=(?1,?2) ORDER BY n.batch,n.ordinal LIMIT ?3")?;
     let mut rows = q.query(params![r.core as i64, r.key, LIMIT])?;
     let mut history = Vec::new();
+    let mut pending = false;
     while let Some(row) = rows.next()? {
         let stage: u8 = row.get(1)?;
         if stage == 0 {
-            return Ok(History::Pending);
+            pending = true;
+            continue;
         }
         ensure!(stage == 3, "Router read is not settled");
         let action = serde_json::from_str::<Decision>(&row.get::<_, String>(2)?)?;
@@ -176,5 +191,5 @@ pub(crate) fn history(db: &Connection, r: &Request) -> Result<History> {
             result: json!({"observation":observation}),
         });
     }
-    Ok(History::Ready(history))
+    Ok((pending, history))
 }

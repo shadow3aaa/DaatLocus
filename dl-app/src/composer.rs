@@ -15,7 +15,7 @@ use tessera_components::{
         chip::chip,
         icon_button::icon_button,
         lazy_list::lazy_row,
-        material_icons::{filled, outlined},
+        material_icons::filled,
         menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
         surface::surface,
         text::text,
@@ -28,7 +28,7 @@ use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::modifier::FocusModifierExt as _;
 use tessera_ui::{
     AxisConstraint, CallbackWith, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, State,
-    key, remember, tessera, use_context,
+    key, remember, remember_with_key, tessera, use_context,
 };
 
 #[derive(Clone, Default)]
@@ -76,6 +76,7 @@ fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, B
         text: draft.text,
         attachments: draft.files.iter().map(|f| f.0).collect(),
         constraints,
+        ..Body::default()
     };
     // A running main task takes the message as a follow-up; the
     // conversation refresh shows it in that turn.
@@ -321,18 +322,20 @@ pub(crate) fn composer(
                             let configured = defaults.get();
                             let available =
                                 configured.as_ref().is_some_and(|d| d.chat_budget_available);
-                            let value = depth.get();
+                            let value = depth.get().filter(|&budget| {
+                                configured
+                                    .as_ref()
+                                    .is_some_and(|d| d.supports_chat_budget(budget))
+                            });
+                            let bulb =
+                                remember_with_key(value.map(|budget| budget.label()), || {
+                                    default_models::budget_icon(value)
+                                })
+                                .get();
                             icon_button()
                                 .standard()
                                 .round()
-                                .icon(
-                                    if value.is_some_and(|b| b != dl_backend::ReasoningBudget::Off)
-                                    {
-                                        filled::LIGHTBULB_SVG
-                                    } else {
-                                        outlined::LIGHTBULB_SVG
-                                    },
-                                )
+                                .icon(bulb)
                                 .enabled(available)
                                 .accessibility_label(I18N.text("default-models-budget"))
                                 .accessibility_description(if available {

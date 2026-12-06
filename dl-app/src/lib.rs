@@ -5,7 +5,8 @@ mod appearance;
 mod composer;
 mod connections;
 mod conversation;
-mod demo_trace;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod diagnostics;
 mod fonts;
 mod host;
 mod profile;

@@ -1,18 +1,20 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "69e871e6800c0078c828fc23dbd17d3a91a5fb57befcaaf8e9145b06d2d04f18"
+source_sha256 = "fd894cfc26efffaf811af7151e6a19027fa53ef5ea26a8e2497c0aed0bd40aef"
 contract = "DL.Runtime.verified"
 
 [modules]
 # Previews live only in Runner memory; nothing reaches the Store. runner.rs
-# begins one per main-agent attempt, feeds decoded `text` deltas from the
+# begins one per main-agent attempt, feeds assistant text deltas from the
 # provider stream, and finishes it after the attempt's answer is driven.
 "src/stream_preview.rs" = ["StreamPreview.Key", "StreamPreview.maxBytes", "StreamPreview.Host", "StreamPreview.begin", "StreamPreview.grow", "StreamPreview.append", "StreamPreview.growThinking", "StreamPreview.appendThinking", "StreamPreview.finish", "StreamPreview.visible"]
 # The model thread sends one turn per provider reply before its answer;
-# Runner::pump records turns before driving answers. Results are joined from
-# the native ledgers by Provider call ID when read.
-"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxThinkingBytes", "AgentTrace.maxArgumentBytes", "AgentTrace.maxRows", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record", "AgentTrace.Stage", "AgentTrace.beginStageOrder", "AgentTrace.PipeEnds", "AgentTrace.precedes", "AgentTrace.PipePlatform"]
-"src/bash_tools.rs" = ["AgentTool.Bash.surface", "AgentTool.Bash.providerOffers", "AgentTool.Bash.commandNotOffered", "AgentTool.Bash.Launch", "AgentTool.Bash.Platform", "AgentTool.Bash.admits", "AgentTool.Bash.verified", "AgentTrace.beginStage", "AgentTrace.PipeEnds", "AgentTrace.PipePlatform", "AgentMcp.WorkerNative.commitCall", "AgentGithubRead.issue", "AgentGithubWrite.issue", "AgentGithubWrite.settle"]
+# Runner::pump records interactive Core and Worker turns before driving their
+# answers and invalidates the timeline on append. Results come from the native
+# ledgers, including settled Router dispatches and observations. A selection
+# rejected before dispatch records only a diagnostic on its own trace call.
+"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxThinkingBytes", "AgentTrace.maxArgumentBytes", "AgentTrace.maxRejectionBytes", "AgentTrace.maxRows", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record", "AgentTrace.rejectLatest", "AgentTrace.Stage", "AgentTrace.beginStageOrder", "AgentTrace.stageError", "AgentTrace.PipeEnds", "AgentTrace.precedes", "AgentTrace.PipePlatform", "AgentTrace.Diagnostic.allowed", "AgentTrace.Diagnostic.taskWindow", "AgentTrace.Diagnostic.terminalWindow", "AgentTrace.Diagnostic.taskBytes", "AgentTrace.Diagnostic.terminalBytes", "AgentTrace.Diagnostic.reserve"]
+"src/bash_tools.rs" = ["AgentTool.Bash.surface", "AgentTool.Bash.providerOffers", "AgentTool.Bash.commandNotOffered", "AgentTool.Bash.Launch", "AgentTool.Bash.Platform", "AgentTool.Bash.admits", "AgentTool.Bash.verified", "AgentTrace.beginStage", "AgentTrace.stageError", "AgentTrace.PipeEnds", "AgentTrace.PipePlatform", "AgentMcp.WorkerNative.commitCall", "AgentGithubRead.issue", "AgentGithubWrite.issue", "AgentGithubWrite.settle"]
 # Store::schedule_native admits, then stages the schedule and call row in one
 # transaction; receipts return the schedule ID to the continuation.
 "src/native_timer.rs" = ["AgentNativeTimer.alias", "AgentNativeTimer.msPerMinute", "AgentNativeTimer.maxPerRequest", "AgentNativeTimer.maxSchedulesPerSession", "AgentNativeTimer.Args", "AgentNativeTimer.firstAt", "AgentNativeTimer.interval", "AgentNativeTimer.admits", "AgentNativeTimer.eligible", "AgentNativeTimer.schedule", "AgentNativeTimer.commit"]
@@ -22,20 +24,25 @@ contract = "DL.Runtime.verified"
 "src/dispatch_route.rs" = ["AgentDispatchRoute.Target", "AgentDispatchRoute.worker", "AgentDispatchRoute.tasks", "AgentDispatchRoute.team", "AgentDispatchRoute.classify", "AgentDispatchRoute.permits", "AgentDispatchRoute.payload", "AgentDispatchRoute.LegacyFanOut.assignments", "AgentDispatchRoute.LegacyFanOut.links", "AgentDispatchRoute.LegacyFanOut.opens", "AgentDispatchRoute.verified"]
 # F01: agent_tool.rs restricts both the Router offer and selection to local
 # fan-out and one-hop observation. Fan-out consumes the capture with a plan;
-# Store::apply_router_core settles it with guarded Actor facts and child links.
+# Store::apply_router_core settles it with guarded Actor facts, child links,
+# and separate display titles in the same transaction.
 # F02: runner.rs reports progress/results through Event::Publish; the kernel
 # checks the owned turn and routes a child Request only to its immediate parent
 # Actor (AgentRouting.reportTo and Runtime.Guard). Only root results can Reply.
-"src/native_router.rs" = ["AgentRouterNative.catalog", "AgentRouterNative.decode", "AgentRouterNative.Commit", "AgentPump.stage", "AgentPump.ApplyPlan", "AgentRouterNative.receipt", "AgentRouterNative.ordinaryChildren", "AgentNativeParallel.join"]
-# F04: native observation instead consumes the capture with a FIFO read action;
-# store.rs resolves one reference; only the originating request gets the pair.
-"src/native_router_read.rs" = ["AgentRouterRead.alias", "AgentRouterRead.validLink", "AgentRouterRead.available", "AgentRouterRead.admits", "AgentRouterRead.stage", "AgentRouterRead.Commit", "AgentReadOutbox.claim", "AgentReadOutbox.stage", "AgentRouting.observeLink", "AgentRouterRead.receipt", "AgentMcp.WorkerNative.nativeHistory"]
+"src/native_router.rs" = ["AgentRouterNative.catalog", "AgentRouterNative.decode", "AgentRouterNative.Commit", "AgentPump.stage", "AgentPump.ApplyPlan", "AgentRouterNative.receipt", "AgentRouterNative.ordinaryChildren", "AgentNativeDelegate.titleRows", "AgentNativeParallel.join"]
+# F04: a known readable request reference can consume the capture with a FIFO
+# read action; store.rs resolves one reference and only the originating request gets the pair.
+"src/native_router_read.rs" = ["AgentRouterRead.alias", "AgentRouterRead.validLink", "AgentRouterRead.known", "AgentRouterRead.knownAndScoped", "AgentRouterRead.available", "AgentRouterRead.admits", "AgentRouterRead.stage", "AgentRouterRead.Commit", "AgentReadOutbox.claim", "AgentReadOutbox.stage", "AgentRouting.observeLink", "AgentRouterRead.receipt", "AgentMcp.WorkerNative.nativeHistory"]
 # F05: immutable append rejects a conflicting source key in the same
 # transaction as the message and inbox writes. This is not a revision API.
 # F13: the Thread write enqueues live subscriptions; the mailbox seeks one
 # exact head across a Worker's Threads. Store::dispatch fences ordinary ticks
 # under a claim; finish_worker commits the receipt and removal together.
 "src/threads.rs" = ["Thread.openThread", "Thread.changeSubscription", "Thread.append", "Thread.resolves", "Thread.acknowledge", "Thread.historyRead", "Thread.inboxRead", "Thread.topicLookup", "AgentMailbox.Head", "AgentMailbox.claim", "AgentMailbox.stage", "AgentMailbox.release", "AgentMailbox.restart"]
+# Actor channels share the Thread store but not the connector mailbox pump.
+# The writer fences the operation and commits the durable call with its effect;
+# leaving and Actor retirement collect empty channels. Reads retain only a range.
+"src/native_channel.rs" = ["Thread.channelDomain", "Thread.isChannel", "Thread.isChannelLink", "Thread.Channel.Operation", "Thread.Channel.validOperation", "Thread.Channel.traceOperation", "Thread.Channel.permits", "Thread.Channel.readOrPostRequiresSubscription", "Thread.Channel.create", "Thread.Channel.subscribe", "Thread.Channel.leave", "Thread.Channel.collect", "Thread.Channel.retireSubscriptions", "Thread.Channel.offered", "Thread.Channel.commit", "Thread.Channel.recent", "Thread.Channel.recentScoped", "Thread.Channel.recentBound", "Thread.Channel.replayable", "Thread.Channel.channelNoDetachedDelivery", "Thread.Channel.guidance", "Thread.Channel.verified", "AgentPump.current", "AgentPump.abandon"]
 # AgentRouting.versionAllows applies only to a resource with a trusted
 # atomic write-time precondition. No built-in external write offers one:
 # GitHub comment creation has only an identity preflight (see GitHub REST
@@ -45,27 +52,27 @@ contract = "DL.Runtime.verified"
 # commands/PTY input carry no resource revision. Daemon profiles are read-only.
 # Local cursor, epoch and lease comparisons guard the authority's own state
 # transitions; none is a conditional write against the remote resource.
-# agent_tool.rs validates one goal or a bounded batch. store.rs applies all
-# guarded Actor effects with one durable Provider association per call.
-"src/native_delegate.rs" = ["AgentNativeDelegate.alias", "AgentNativeDelegate.maxGoalBytes", "AgentNativeDelegate.maxPerRequest", "AgentNativeDelegate.decode", "AgentNativeDelegate.eligible", "AgentNativeDelegate.facts", "AgentNativeDelegate.duplicate", "AgentNativeDelegate.Commit", "AgentNativeDelegate.receipt", "AgentNativeParallel.alias", "AgentNativeParallel.minGoals", "AgentNativeParallel.maxGoals", "AgentNativeParallel.valid", "AgentNativeParallel.decode", "AgentNativeParallel.children", "AgentNativeParallel.facts", "AgentNativeParallel.Commit", "AgentNativeParallel.join", "AgentNativeParallel.receipt"]
+# agent_tool.rs normalizes single and ordered batch goals with optional titles. store.rs
+# commits the guarded Actor facts, titles and durable Provider association together.
+"src/native_delegate.rs" = ["AgentNativeDelegate.alias", "AgentNativeDelegate.maxGoalBytes", "AgentNativeDelegate.maxPerRequest", "AgentNativeDelegate.Brief", "AgentNativeDelegate.maxTitleBytes", "AgentNativeDelegate.maxTitleChars", "AgentNativeDelegate.validTitle", "AgentNativeDelegate.readTitle", "AgentNativeDelegate.readBrief", "AgentNativeDelegate.normalize", "AgentNativeDelegate.outerTitleDoesNotGate", "AgentNativeDelegate.decode", "AgentNativeDelegate.titleRows", "AgentNativeDelegate.eligible", "AgentNativeDelegate.facts", "AgentNativeDelegate.duplicate", "AgentNativeDelegate.Commit", "AgentNativeDelegate.receipt", "AgentNativeParallel.minGoals", "AgentNativeParallel.maxGoals", "AgentNativeParallel.valid", "AgentNativeParallel.arrayOrder", "AgentNativeParallel.singletonGoal", "AgentNativeParallel.conflictingGoalsNeverDecode", "AgentNativeParallel.decode", "AgentNativeParallel.children", "AgentNativeParallel.facts", "AgentNativeParallel.Commit", "AgentNativeParallel.join", "AgentNativeParallel.receipt"]
 # agent_tool.rs captures the offered alias and Provider call ID; store.rs
 # commits the ticket before invoking the terminal and fences late settlement.
-"src/native_terminal.rs" = ["AgentNativeTerminal.Ticket", "AgentNativeTerminal.issueFacts", "AgentNativeTerminal.IssueCommit", "AgentNativeTerminal.current", "AgentNativeTerminal.settle", "AgentNativeTerminal.receiptFacts", "AgentNativeTerminal.SettleCommit", "AgentNativeTerminal.resume", "AgentMcp.WorkerNative.nativeHistory"]
+"src/native_terminal.rs" = ["AgentNativeTerminal.Ticket", "AgentNativeTerminal.issueFacts", "AgentNativeTerminal.IssueCommit", "AgentNativeTerminal.current", "AgentNativeTerminal.settle", "AgentNativeTerminal.receiptFacts", "AgentNativeTerminal.receiptError", "AgentNativeTerminal.SettleCommit", "AgentNativeTerminal.resume", "Native.recoveredTool", "AgentMcp.WorkerNative.nativeHistory"]
 # agent_tool.rs decodes the closed native input; store.rs commits the calls,
 # note and correlation together. runner.rs resumes using native history.
 "src/native_note.rs" = ["AgentNativeNote.alias", "AgentNativeNote.maxTextBytes", "AgentNativeNote.decode", "AgentNativeNote.needed", "AgentNativeNote.eligible", "AgentNativeNote.invocation", "AgentNativeNote.facts", "AgentNativeNote.Commit", "AgentNativeNote.receipt", "AgentMcp.WorkerNative.nativeHistory"]
-# The submission and Provider association share a commit. runner.rs sends a
-# tool-free acknowledgement, then publishes the host-owned finish outcome.
-"src/native_permission.rs" = ["AgentNativePermission.alias", "AgentNativePermission.scope", "AgentNativePermission.stage", "AgentNativePermission.receipt", "AgentNativePermission.continuationTools", "AgentNativePermission.finish", "AgentPermission.requestFromTurn", "AgentMcp.WorkerNative.nativeHistory"]
-# agent_tool.rs checks the closed input. store.rs binds the current Worker
-# turn; runner.rs rechecks access when assembling the native continuation.
-"src/native_read.rs" = ["AgentNativeRead.alias", "AgentNativeRead.decode", "AgentNativeRead.limit", "AgentNativeRead.admit", "AgentNativeRead.stage", "AgentNativeRead.scope", "AgentNativeRead.boundedText", "AgentNativeRead.view", "AgentNativeRead.receipt", "Thread.resolves"]
+# The submission, Provider association and WaitFor/EndTurn share a commit.
+# Only the exact recorded review makes that wait ready, with no tool dispatch.
+"src/native_permission.rs" = ["AgentNativePermission.alias", "AgentNativePermission.scope", "AgentNativePermission.stage", "AgentNativePermission.receipt", "AgentNativePermission.waitReason", "AgentNativePermission.waitFacts", "AgentNativePermission.afterReview", "AgentPermission.requestFromTurn", "AgentMcp.WorkerNative.nativeHistory"]
+# Only explicit references on the current task may be offered. store.rs rechecks
+# membership and access in the staging transaction, and receipts recheck access.
+"src/native_read.rs" = ["AgentNativeRead.alias", "AgentNativeRead.decode", "AgentNativeRead.limit", "AgentNativeRead.admit", "AgentNativeRead.knownLinks", "AgentNativeRead.offer", "AgentNativeRead.offeredIsKnown", "AgentNativeRead.stage", "AgentNativeRead.scope", "AgentNativeRead.boundedText", "AgentNativeRead.view", "AgentNativeRead.receipt", "Thread.resolves"]
 # F03: Team results are private to the owning Worker request. store.rs installs
 # the batch with WaitFor/EndTurn and commits the member's optional device
 # registration with the one-shot grant consumption and the slot link.
 # runner.rs refuses reuse of an ID in current native history before dispatch,
 # so a later Team or other tool cannot replace an existing read's pair.
-"src/team.rs" = ["AgentTeam.alias", "AgentTeam.waitReason", "AgentTeam.validGoals", "AgentTeam.members", "AgentTeam.Scope", "AgentTeam.create", "AgentTeam.settle", "AgentTeam.joined", "AgentTeam.receipt", "AgentTeam.recover", "AgentRouting.finishMember", "AgentTeamDevice.select", "AgentTeamDevice.permits", "AgentTeamDevice.install", "AgentTeamDevice.outcome"]
+"src/team.rs" = ["AgentTeam.alias", "AgentTeam.waitReason", "AgentTeam.readArguments", "AgentTeam.singletonGoal", "AgentTeam.validGoals", "AgentTeam.members", "AgentTeam.Scope", "AgentTeam.create", "AgentTeam.settle", "AgentTeam.joined", "AgentTeam.receipt", "AgentTeam.recover", "AgentRouting.finishMember", "AgentTeamDevice.select", "AgentTeamDevice.permits", "AgentTeamDevice.install", "AgentTeamDevice.outcome"]
 # F15: AgentIdle.admissible / stage: agent_routing.rs checks the selected
 # external event against the current batch. Store::apply_idle_dispatch commits
 # guarded Actor facts and the dispatch receipt together (plan / Apply / put).
@@ -102,7 +109,7 @@ contract = "DL.Runtime.verified"
 # issue and uses only the host-configured read-only profile and supervisor.
 # Profile, lease epoch, Request, nonce and deadline fence the receipt. Boot
 # and expiry retire unconfirmed issues without replay or a synthetic receipt.
-"src/device_daemon.rs" = ["AgentDeviceDaemon.register", "AgentDeviceDaemon.issue", "AgentDeviceDaemon.currentIssue", "AgentDeviceDaemon.settle", "AgentDeviceDaemon.retire", "AgentDeviceDaemon.bootRecover", "AgentDeviceDaemon.retireExpired", "AgentDeviceDaemon.locallyAllowed", "AgentDeviceDaemon.supervise", "AgentDeviceDaemon.Scheduling.authorize", "AgentDeviceDaemon.Scheduling.schedule", "AgentDeviceDaemon.Scheduling.applyReceipt", "AgentDeviceDaemon.Scheduling.settleAndWake", "AgentDeviceDaemon.Scheduling.ready"]
+"src/device_daemon.rs" = ["AgentDeviceDaemon.register", "AgentDeviceDaemon.issue", "AgentDeviceDaemon.currentIssue", "AgentDeviceDaemon.settle", "AgentDeviceDaemon.retire", "AgentDeviceDaemon.bootRecover", "AgentDeviceDaemon.retireExpired", "AgentDeviceDaemon.locallyAllowed", "AgentDeviceDaemon.supervise", "AgentDeviceDaemon.Scheduling.authorize", "AgentDeviceDaemon.Scheduling.schedule", "AgentDeviceDaemon.Scheduling.applyReceipt", "AgentDeviceDaemon.Scheduling.settleAndWake", "AgentDeviceDaemon.Scheduling.ready", "Native.recoveredTool"]
 # Store installs grant consumption, registration, WaitFor and EndTurn in one
 # transaction. It can wake the exact online Worker in the receipt transaction;
 # otherwise Runner waits for a durable disposition and an online writer.
@@ -148,11 +155,13 @@ contract = "DL.Runtime.verified"
 # and cannot change scope or execute. Legacy write policy rows mean enabled;
 # store init and portable projection preserve them as such. Non-write rows
 # are retired rather than translated into write policies.
-"src/terminal.rs" = ["Terminal.authorized", "Terminal.Binding", "Terminal.workspace", "Terminal.launchPolicy", "Terminal.effect", "Terminal.usable", "Terminal.canInteract", "Terminal.waitMillis", "Terminal.replyReady", "Terminal.canWrite", "Terminal.readWindow", "Terminal.modelWindow", "Terminal.launchArgs", "Terminal.brokerChildArgs"]
-"../crates/daat-locus-sandbox/src/lib.rs" = ["Sandbox.Policy", "Sandbox.Plan", "Sandbox.permits", "Sandbox.validInvocation", "Sandbox.compile"]
-"../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions"]
-"../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions"]
-"../crates/daat-locus-sandbox/src/psec.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions"]
+"src/terminal.rs" = ["Terminal.authorized", "Terminal.Binding", "Terminal.workspace", "Terminal.launchPolicy", "Terminal.effect", "Terminal.usable", "Terminal.canInteract", "Terminal.waitMillis", "Terminal.waitDescription", "Terminal.replyReady", "Terminal.canWrite", "Terminal.resultFailed", "Terminal.readWindow", "Terminal.modelWindow", "Terminal.launchArgs", "Terminal.brokerChildArgs", "Terminal.commandPathArgs", "AgentTool.terminalInput", "AgentTool.normalizeTerminalArgs", "AgentTool.terminalArgs", "AgentTool.terminalDispatchable"]
+"../crates/daat-locus-sandbox/src/lib.rs" = ["Sandbox.Policy", "Sandbox.Plan", "Sandbox.permits", "Sandbox.validInvocation", "Sandbox.compile", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/psec.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
+"../crates/daat-locus-bash/src/shell.rs" = ["CommandRuntime.commandPath", "CommandRuntime.shellAliases", "CommandRuntime.FeatureSpec.grepAlias", "CommandRuntime.PlatformAssumptions.expandsPipelineAliases", "Terminal.commandPathArgs", "Terminal.HostCommandAssumption"]
+"../crates/daat-locus-bash/src/conpty.rs" = ["Terminal.brokerChildArgs", "Terminal.commandPathArgs", "Terminal.HostCommandAssumption"]
 "src/permission.rs" = ["AgentPermission.Scope", "AgentPermission.Resource", "AgentPermission.toolId", "AgentPermission.scopeFits", "AgentPermission.launchScopes", "AgentPermission.request", "AgentPermission.review", "AgentPermission.permitted", "AgentPermission.authorize", "AgentPermission.reopen", "AgentAutoReview.policyEnabled", "AgentAutoReview.claim", "AgentAutoReview.current", "AgentAutoReview.effective", "AgentAutoReview.stage", "AgentAutoReview.recover", "AgentAutoReview.setEnabled", "AgentWorkerDeletion.apply", "AgentWorkerDeletion.Stage", "AgentWorkerDeletion.callback"]
 # The writer commits the current REST page and cursor together; portable execution retains the cursor.
 "src/github.rs" = ["AgentGithub.NativeIngress.fixedBinding", "AgentGithub.NativeIngress.authenticatedWebhook", "AgentGithub.NativeIngress.normalize", "AgentGithub.NativeIngress.pullRevision", "AgentGithub.NativeIngress.stage", "AgentGithub.NativeIngress.pageNumber", "AgentGithub.NativeIngress.validNext", "AgentGithub.NativeIngress.commitPoll", "AgentGithub.topic"]
@@ -233,7 +242,7 @@ contract = "DL.Runtime.verified"
 # Both ordinary Provider replies and Codex SSE events use StrictValue. The
 # runner binds the resolved POST target before serializing native history,
 # and sends using the same route without redirects. JSON-RPC IDs stay in MCP.
-"src/agent_tool.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.resolveCall", "AgentTool.terminalArgs", "AgentMcp.WorkerNative.alias", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.ProviderBinding", "AgentMcp.WorkerNative.bindEndpoint", "AgentMcp.WorkerNative.EndpointAssumptions", "AgentMcp.WorkerNative.nativeHistory", "AgentMcp.WorkerNative.continuationAllowed", "AgentMcp.WorkerNative.disclose", "AgentDeviceDaemon.Scheduling.toolName"]
+"src/agent_tool.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.NativeInput.object", "AgentTool.NativeInput.target", "AgentTool.NativeInput.items", "AgentTool.NativeInput.arrayFirst", "AgentTool.resolveCall", "AgentTool.terminalArgs", "Native.rejectionContext", "Native.rejectionPairBound", "AgentMcp.WorkerNative.alias", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.ProviderBinding", "AgentMcp.WorkerNative.bindEndpoint", "AgentMcp.WorkerNative.EndpointAssumptions", "AgentMcp.WorkerNative.nativeHistory", "AgentMcp.WorkerNative.continuationAllowed", "AgentMcp.WorkerNative.disclose", "AgentDeviceDaemon.Scheduling.toolName"]
 "src/mcp/schema.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentMcp.PlatformAssumptions.schemaProfileOnly"]
 # Provider login: provider_auth.rs/lib.rs implement ProviderAuth.deviceKind and bindLogin;
 # Copilot: provider_auth.rs reuses main's copilotDeviceClient/Issuer and copilotExchange;
@@ -267,13 +276,17 @@ contract = "DL.Runtime.verified"
 "src/model_discovery.rs" = ["ModelDiscovery.route", "ModelDiscovery.Platform", "ModelDiscovery.expose", "ModelDiscovery.reference", "ModelDiscovery.resolveGroup", "ModelDiscovery.Failure", "ModelDiscovery.httpFailure", "ModelDiscovery.Effect", "ModelDiscovery.Contract"]
 "data/models-dev.tsv" = ["ModelDiscovery.genericReference", "ModelDiscovery.ScopedReference"]
 "data/update_models_dev.py" = ["ModelDiscovery.matching", "ModelDiscovery.genericReference", "ModelDiscovery.mergeLimit", "ProviderModels.ReasoningMetadata"]
-"src/kernel.rs" = ["DL.Event", "DL.SessionBinding", "Runtime.Guard", "Runtime.session", "Runtime.sessionTitle", "Runtime.sessionBinding", "Runtime.sessionStatus", "Runtime.projectFolder", "Runtime.projects", "Runtime.sessions", "Runtime.phase", "Runtime.active", "Runtime.publicFact", "Runtime.editable", "Runtime.settledCut", "Runtime.effective", "Editing.hiddenSpec", "Editing.absorbsCut"]
+"src/kernel.rs" = ["DL.Event", "DL.Body.threadRefs", "DL.Body.forChild", "DL.SessionBinding", "Runtime.Guard", "Runtime.session", "Runtime.sessionTitle", "Runtime.sessionBinding", "Runtime.sessionStatus", "Runtime.projectFolder", "Runtime.projects", "Runtime.sessions", "Runtime.phase", "Runtime.active", "Runtime.publicFact", "Runtime.editable", "Runtime.settledCut", "Runtime.effective", "Editing.hiddenSpec", "Editing.absorbsCut"]
 "src/fork.rs" = ["Fork.Point", "Fork.TurnCopy", "Fork.localTurns", "Fork.transcript", "Fork.cutTurn", "Fork.through", "Fork.boundedRead", "Fork.inheritedBeforeLocal"]
 "src/frontend_settings.rs" = ["FrontendSettings.ThemeMode", "FrontendSettings.Settings", "FrontendSettings.defaults", "FrontendSettings.Update", "FrontendSettings.merge", "FrontendSettings.valid", "FrontendSettings.decodeLegacy", "FrontendSettings.legacyMode", "FrontendSettings.readsLegacy", "FrontendSettings.load", "FrontendSettings.AtomicReplacement"]
 "src/user_profile.rs" = ["UserProfile.Profile", "UserProfile.Change", "UserProfile.Update", "UserProfile.Avatar", "UserProfile.Preset", "UserProfile.Preset.tag", "UserProfile.presetFromTag", "UserProfile.prepareAvatar", "UserProfile.PreparedImage", "UserProfile.applyPreparedImage", "UserProfile.encodeAvatar", "UserProfile.decodeAvatar", "UserProfile.prepare", "UserProfile.normalizeName", "UserProfile.normalizeAvatar", "UserProfile.centerSquare", "UserProfile.CodecContract", "UserProfile.load", "UserProfile.AtomicReplacement"]
 "src/provider_auth.rs" = ["ProviderAuth.route", "ProviderAuth.permitted", "ProviderAuth.challenge", "ProviderAuth.start", "ProviderAuth.cancel", "ProviderAuth.takePoll", "ProviderAuth.finish", "ProviderAuth.replace", "ProviderAuth.logout", "ProviderAuth.refreshCommit", "ProviderAuth.load", "ProviderAuth.consoleReferencePath", "ProviderAuth.consoleVerification", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderAuth.optionalInferenceAuth", "ProviderAuth.defaultInferenceAgent", "ProviderAuth.codexAccountHeader", "ProviderAuth.validCodexAccount", "ProviderAuth.Contract", "ProviderProbe.subscriptionAudience", "ProviderProbe.usable", "ProviderProbe.effects"]
 "src/provider_probe.rs" = ["ProviderProbe.checks", "ProviderProbe.request", "ProviderProbe.transport", "ProviderProbe.endpointSuffix", "ProviderProbe.chooseBase", "ProviderProbe.savedAuth", "ProviderProbe.Platform", "ProviderProbe.requireEvidence", "ProviderProbe.diagnosticPreview", "ProviderProbe.responseDetail", "ProviderProbe.report", "ProviderProbe.effects", "ProviderProbe.Contract", "HeaderTemplate.expand", "ProviderAuth.clientIdentity"]
-"src/store.rs" = ["Adapter.DiskRep", "Adapter.afterCommit", "Adapter.FanOut", "AgentDispatchRoute.LegacyFanOut.Apply", "AgentDispatchRoute.LegacyFanOut.invalid", "Storage.load", "Storage.FirstOpenSpec", "Welcome.history", "Welcome.host", "Storage.writes", "App.Step", "Feed.appendFact", "Feed.stage", "Feed.commit", "Native.attachmentTexts", "Editing.redoPlan", "Editing.Stage", "Editing.stageIndex", "Editing.legacyReplay", "Fork.Plan", "Fork.commit", "Fork.inheritedContext", "FrontendSettings.load", "FrontendSettings.update", "FrontendSettings.Contract", "UserProfile.load", "UserProfile.update", "UserProfile.Contract", "ProviderAuth.commitBinding", "ProviderAuth.retainRuntimeBinding", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.pureTask", "AgentWatchdog.Recovery.eligible", "AgentWatchdog.Recovery.facts", "AgentWatchdog.Recovery.Commit", "AgentGithubWrite.ownerSubmission", "AgentGithubWrite.reviewInputs"]
-"src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.Answer", "Native.Completion.after", "Native.resolvedInbox", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.Attempt", "ProviderModels.conversationBudget", "AgentGithubWrite.autoAuthorized"]
+"src/store.rs" = ["Adapter.DiskRep", "Adapter.afterCommit", "Adapter.FanOut", "AgentDispatchRoute.LegacyFanOut.Apply", "AgentDispatchRoute.LegacyFanOut.invalid", "Storage.fresh", "Storage.load", "Storage.FirstOpenSpec", "Welcome.Text", "Welcome.english", "Welcome.history", "Welcome.host", "Storage.writes", "App.Step", "Feed.appendFact", "Feed.stage", "Feed.commit", "Native.attachmentTexts", "Editing.redoPlan", "Editing.Stage", "Editing.stageIndex", "Editing.legacyReplay", "Fork.Plan", "Fork.commit", "Fork.inheritedContext", "FrontendSettings.load", "FrontendSettings.update", "FrontendSettings.Contract", "UserProfile.load", "UserProfile.update", "UserProfile.Contract", "ProviderAuth.commitBinding", "ProviderAuth.retainRuntimeBinding", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.pureTask", "AgentWatchdog.Recovery.eligible", "AgentWatchdog.Recovery.facts", "AgentWatchdog.Recovery.Commit", "AgentGithubWrite.ownerSubmission", "AgentGithubWrite.reviewInputs"]
+# Invalid selections and writer refusals return bounded diagnostics before any
+# dispatch. Inference retries use monotonic deadlines on the owned turn; capture
+# abandonment leaves the Router page unconsumed. Neither path retries a tool.
+"src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.finalText", "Native.chatStreamEnded", "Native.Completion.after", "Native.resolvedInbox", "Native.correctTool", "Native.maxToolCorrections", "Native.inferenceRetry", "Native.recoveredTool", "AgentNativePermission.afterReview", "AgentRouting.interrupt", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.Attempt", "ProviderModels.conversationBudget", "AgentGithubWrite.autoAuthorized", "StreamPreview.interactiveAttempt", "AgentTrace.tracesAttempt"]
+"src/prompts.rs" = ["ProviderModels.defaultPrompt", "ProviderModels.normalizePrompt", "ProviderModels.updatePrompt", "ProviderModels.editablePrompt", "ProviderModels.conversationPromptKind", "ProviderModels.promptProtocol", "ProviderModels.systemPrompt", "ProviderModels.workerCoordination", "ProviderModels.noUnofferedCoordination", "ProviderModels.teamExplanationDoesNotRequireDelegation"]
 "src/config.rs" = ["Adapter.resolveMain", "Native.PlatformAssumptions", "Native.ProviderKind", "ProviderModels.Defaults", "ProviderModels.valid", "ProviderModels.candidate", "ProviderModels.insert", "ProviderModels.add", "ProviderModels.Platform", "ProviderModels.migrateRequestDefaults", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
 "src/lib.rs" = ["Storage.Contract", "SessionModel.Contract", "ActiveSession.obtainCore", "ActiveSession.Contract", "Runtime.sessionFolder", "Runtime.nextSessionId", "Runtime.nextProjectId", "App.Step", "Runtime.View", "Native.previewAttachment", "CollaborationSpec.followRoute", "Editing.Contract", "Editing.activeRequests", "Editing.inputs", "Fork.Contract", "FrontendSettings.read", "FrontendSettings.update", "UserProfile.read", "UserProfile.update", "ProviderAuth.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderProbe.savedAuth", "ProviderProbe.Contract", "ProviderModels.commit", "ProviderModels.setChatBudget", "ProviderModels.Contract"]

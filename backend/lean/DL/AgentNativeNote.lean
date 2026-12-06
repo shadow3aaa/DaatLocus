@@ -5,7 +5,7 @@ namespace DL.AgentNativeNote
 
 def alias : String := "save_note"
 def maxTextBytes : Nat := 8192
-def saved : Outcome := .success ⟨"Note saved",[],[]⟩
+def saved : Outcome := .success ⟨"Note saved",[],[],[]⟩
 
 structure Ticket where
   request : Request

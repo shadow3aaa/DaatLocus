@@ -14,8 +14,10 @@ use tessera_components::{
         bottom_sheet::{BottomSheetController, bottom_sheet},
         icon::icon,
         material_icons::{filled, outlined},
+        modifier::ModifierExt as _,
+        scrollable::ScrollableController,
         surface::surface,
-        text::text,
+        text::{TextContent, text},
         theme::MaterialTheme,
     },
     row::row,
@@ -52,6 +54,8 @@ pub(crate) fn visible_steps(steps: &[TraceStep]) -> Vec<TraceStep> {
                 visible.push(TraceStep {
                     thinking: String::new(),
                     thinking_ms: 0,
+                    started_ms: 0,
+                    ended_ms: 0,
                     call: Some(call),
                 });
             }
@@ -110,6 +114,23 @@ fn text_arg(arguments: &Value, key: &str) -> String {
     arguments[key].as_str().unwrap_or_default().to_owned()
 }
 
+fn task_args(arguments: &Value) -> &[Value] {
+    arguments
+        .get("goal")
+        .or_else(|| arguments.get("goals"))
+        .map_or(&[], |value| match value {
+            Value::Array(tasks) => tasks.as_slice(),
+            Value::String(_) | Value::Object(_) => std::slice::from_ref(value),
+            _ => &[],
+        })
+}
+
+fn without_execution(call: &TraceCall) -> bool {
+    call.result
+        .as_ref()
+        .is_some_and(|result| result["executed"] == false)
+}
+
 /// Icon, title and one-line detail for a call. Internal tools are adapted one
 /// by one; MCP tools share a generic form.
 fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
@@ -146,49 +167,67 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             I18N.text("tool-note"),
             text_arg(args, "text"),
         ),
-        "delegate" => (
-            outlined::SMART_TOY_SVG,
-            I18N.text("tool-delegate"),
-            text_arg(args, "goal"),
-        ),
-        "delegate_parallel" | "create_team" => {
-            let goals: Vec<&str> = args["goals"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|g| g.as_str().or_else(|| g["goal"].as_str()))
-                .collect();
+        "delegate" | "delegate_parallel" | "route_workers" => {
+            let tasks = task_args(args);
+            let mut titles = tasks
+                .iter()
+                .filter_map(|task| task["title"].as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if tasks.len() == 1 && titles.is_empty() {
+                titles = text_arg(args, "title");
+            }
+            let (icon, label) = if call.alias == "route_workers" {
+                (outlined::CALL_SPLIT_SVG, "tool-route")
+            } else if tasks.len() <= 1 {
+                (outlined::SMART_TOY_SVG, "tool-delegate")
+            } else {
+                (outlined::GROUPS_SVG, "tool-delegate-many")
+            };
+            (
+                icon,
+                if without_execution(call) {
+                    I18N.text("tool-dispatch-rejected")
+                } else if label == "tool-delegate" {
+                    I18N.text(label)
+                } else {
+                    I18N.format(label, [("count", (tasks.len() as i64).into())])
+                },
+                titles,
+            )
+        }
+        "create_team" => {
+            let goals: Vec<_> = task_args(args).iter().filter_map(Value::as_str).collect();
             (
                 outlined::GROUPS_SVG,
-                I18N.format(
-                    if call.alias == "create_team" {
-                        "tool-team"
-                    } else {
-                        "tool-delegate-many"
-                    },
-                    [("count", (goals.len() as i64).into())],
-                ),
+                if without_execution(call) {
+                    I18N.text("tool-dispatch-rejected")
+                } else {
+                    I18N.format("tool-team", [("count", (goals.len() as i64).into())])
+                },
                 goals.join(" · "),
             )
+        }
+        "thread" => {
+            let label = match args["action"].as_str() {
+                Some("list") => "tool-channel-list",
+                Some("create") => "tool-channel-create",
+                Some("subscribe") => "tool-channel-subscribe",
+                Some("unsubscribe") => "tool-channel-unsubscribe",
+                Some("post") => "tool-channel-post",
+                Some("read") => "tool-channel-read",
+                _ => "tool-channel",
+            };
+            let detail = args["channel_id"]
+                .as_u64()
+                .map_or_else(|| text_arg(args, "name"), |id| format!("#{id}"));
+            (outlined::FORUM_SVG, I18N.text(label), detail)
         }
         "read_thread_message" => (
             outlined::FORUM_SVG,
             I18N.text("tool-read-message"),
             format!("#{}", args["message_id"]),
         ),
-        "route_workers" => {
-            let goals: Vec<&str> = args["goals"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            (
-                outlined::CALL_SPLIT_SVG,
-                I18N.format("tool-route", [("count", (goals.len() as i64).into())]),
-                goals.join(" · "),
-            )
-        }
         "read_link" => {
             let link = &args["link"];
             let (key, target) = if let Some(id) = link.get("thread") {
@@ -522,20 +561,68 @@ fn thinking_row(thinking: String, ms: u64, connected: Option<bool>) {
         });
 }
 
+fn terminal_status(result: &Value) -> Option<String> {
+    if result["status"] == "unknown" {
+        return Some(I18N.text("timeline-result-unknown"));
+    }
+    // A native receipt wraps the observation in Outcome::Success; a shell
+    // stage records its exit code directly.
+    let decoded = result["Success"]["text"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let observation = decoded.as_ref().unwrap_or(result);
+    if let Some(code) = observation["exit_code"].as_i64().filter(|&code| code != 0) {
+        Some(I18N.format("timeline-exit-code", [("code", code.to_string().into())]))
+    } else {
+        observation["signal"].as_i64().map(|signal| {
+            I18N.format(
+                "timeline-exit-signal",
+                [("signal", signal.to_string().into())],
+            )
+        })
+    }
+}
+
+fn tool_status(call: &TraceCall) -> (bool, String) {
+    let Some(result) = call.result.as_ref() else {
+        return (false, I18N.text("timeline-running"));
+    };
+    let stage = result.get("stage").filter(|_| call.call_id.is_none());
+    let own = stage.unwrap_or(result);
+    let terminal = matches!(call.alias.as_str(), "bash" | "write_stdin");
+    let unknown = terminal && own["status"] == "unknown";
+    let failed = call.error && !unknown;
+    let mut status = if failed {
+        I18N.text("timeline-failed")
+    } else if terminal {
+        terminal_status(own).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    // Flattened pipelines keep the stages' own statuses. Report a noteworthy
+    // aggregate outcome separately on the last row, without marking it failed.
+    if let Some(shell) = stage.and_then(|_| result.get("bash"))
+        && let Some(aggregate) = if shell.get("Failure").is_some() {
+            Some(I18N.text("timeline-failed"))
+        } else {
+            terminal_status(shell)
+        }
+    {
+        let label = I18N.format("timeline-shell-status", [("status", aggregate.into())]);
+        if !status.is_empty() {
+            status.push_str(" · ");
+        }
+        status.push_str(&label);
+    }
+    (failed, status)
+}
+
 #[tessera]
 fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Option<bool>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = theme.color_scheme;
     let (asset, title, line) = summary(&call);
-    let pending = call.result.is_none();
-    let failed = call.error;
-    let status = if pending {
-        I18N.text("timeline-running")
-    } else if failed {
-        I18N.text("timeline-failed")
-    } else {
-        String::new()
-    };
+    let (failed, status) = tool_status(&call);
     let label = if status.is_empty() {
         title.clone()
     } else {
@@ -602,12 +689,15 @@ fn tool_row(call: TraceCall, detail: State<Option<ToolDetail>>, connected: Optio
         });
 }
 
-/// Reasoning arriving now: a card that shows only the top lines until opened.
+/// Reasoning arriving now: follow the newest wrapped lines until opened.
 #[tessera]
 pub(crate) fn live_thinking(thinking: String) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = theme.color_scheme;
     let open = remember(|| false);
+    let style = theme.typography.body_small;
+    let line_height = style.line_height.unwrap_or(Dp(style.font_size.0 * 1.2));
+    let thinking = TextContent::from(thinking.trim());
     surface()
         .modifier(Modifier::new().fill_max_width())
         .shape(theme.shapes.large)
@@ -621,25 +711,21 @@ pub(crate) fn live_thinking(thinking: String) {
                         .padding_symmetric(Dp(8.0), Dp(4.0)),
                 )
                 .children(move || {
-                    header_row(I18N.text("timeline-thinking"), open.get())
+                    let expanded = open.get();
+                    header_row(I18N.text("timeline-thinking"), expanded)
                         .on_click(move || open.with_mut(|o| *o = !*o));
-                    // The top three lines always show; the rest unfold.
-                    let trimmed = thinking.trim();
-                    let mut lines = trimmed.lines();
-                    let top: Vec<&str> = lines.by_ref().take(3).collect();
-                    let rest = lines.collect::<Vec<_>>().join("\n");
-                    text(top.join("\n"))
+                    let thinking = thinking.clone();
+                    boxed()
                         .modifier(Modifier::new().padding_symmetric(Dp(40.0), Dp(4.0)))
-                        .style(theme.typography.body_small)
-                        .color(scheme.on_surface_variant);
-                    if !rest.is_empty() {
-                        expandable(open.get(), move || {
-                            text(rest.clone())
-                                .modifier(Modifier::new().padding_symmetric(Dp(40.0), Dp(0.0)))
-                                .style(theme.typography.body_small)
-                                .color(scheme.on_surface_variant);
+                        .children(move || {
+                            let thinking = thinking.clone();
+                            expandable(expanded, move || {
+                                text(thinking.clone())
+                                    .style(style)
+                                    .color(scheme.on_surface_variant);
+                            })
+                            .bottom_preview(Dp(line_height.0 * 3.0));
                         });
-                    }
                 });
         });
 }
@@ -665,10 +751,14 @@ pub(crate) fn tool_sheet(detail: State<Option<ToolDetail>>) {
             let Some(detail) = current.clone() else {
                 return;
             };
+            let scroll = remember(ScrollableController::new);
             column()
                 .modifier(
                     Modifier::new()
+                        // The viewport gets the height left below the sheet handle.
+                        .weight(1.0)
                         .fill_max_width()
+                        .vertical_scroll(scroll)
                         .padding_symmetric(Dp(24.0), Dp(8.0)),
                 )
                 .children(move || {
@@ -717,11 +807,11 @@ fn json_block(json: String) {
         });
 }
 
-/// Measures its content at natural height and reports a fraction of it, so a
-/// clipped parent can grow or shrink smoothly.
+/// Reveals natural-height content from zero or from a bottom-pinned preview.
 #[derive(Clone, PartialEq)]
 struct Reveal {
     fraction: f32,
+    bottom_preview: Option<Dp>,
 }
 
 impl tessera_ui::LayoutPolicy for Reveal {
@@ -737,20 +827,32 @@ impl tessera_ui::LayoutPolicy for Reveal {
         let mut result = tessera_ui::LayoutResult::new(tessera_ui::ComputedData::ZERO);
         for child in scope.children() {
             let size = child.measure(scope, &constraint)?.size();
+            let collapsed = self.bottom_preview.map_or(tessera_ui::Px::ZERO, |height| {
+                height.to_px().min(size.height)
+            });
+            let height = collapsed
+                + tessera_ui::Px(
+                    ((size.height - collapsed).0 as f32 * self.fraction).round() as i32
+                );
             result.size = tessera_ui::ComputedData {
                 width: size.width,
-                height: tessera_ui::Px((size.height.0 as f32 * self.fraction).round() as i32),
+                height,
             };
-            result.place_child(child, tessera_ui::PxPosition::ZERO);
+            let y = if self.bottom_preview.is_some() {
+                height - size.height
+            } else {
+                tessera_ui::Px::ZERO
+            };
+            result.place_child(child, tessera_ui::PxPosition::new(tessera_ui::Px::ZERO, y));
         }
         Ok(result)
     }
 }
 
-/// Expands and collapses its content with an emphasized-decelerate height
-/// and opacity transition. Collapsed content is not composed.
+/// Expands with an emphasized-decelerate height transition. Without a preview,
+/// closed content is not composed and fades during the transition.
 #[tessera]
-fn expandable(open: bool, content: tessera_ui::RenderSlot) {
+fn expandable(open: bool, content: tessera_ui::RenderSlot, bottom_preview: Option<Dp>) {
     let progress = remember(|| if open { 1.0_f32 } else { 0.0 });
     let target = if open { 1.0 } else { 0.0 };
     tessera_ui::launch(open, async move {
@@ -774,14 +876,18 @@ fn expandable(open: bool, content: tessera_ui::RenderSlot) {
         }
     });
     let fraction = progress.get();
-    if fraction <= 0.0 {
+    if fraction <= 0.0 && bottom_preview.is_none() {
         return;
     }
     let mut modifier = Modifier::new().fill_max_width().clip_to_bounds();
-    if fraction < 1.0 {
+    if fraction < 1.0 && bottom_preview.is_none() {
         modifier = modifier.alpha(fraction);
     }
     boxed().modifier(modifier).children(move || {
-        tessera_ui::layout::layout(Reveal { fraction }).child(move || content.render());
+        tessera_ui::layout::layout(Reveal {
+            fraction,
+            bottom_preview,
+        })
+        .child(move || content.render());
     });
 }

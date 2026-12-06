@@ -28,6 +28,7 @@ cosmic-text.workspace = true
 unicode-script = "0.5"
 tessera-foundation.workspace = true
 tessera-i18n.workspace = true
+sys-locale = "0.3"
 tessera-platform.workspace = true
 tessera-shard.workspace = true
 
