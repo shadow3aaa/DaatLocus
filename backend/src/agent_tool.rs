@@ -1,4 +1,4 @@
-//! DL.AgentTool's closed schema profile and Provider boundary.
+//! DL.AgentTool's Provider boundary and canonical tool arguments.
 use crate::{device_daemon as device, provider_auth::ProviderWire, terminal};
 use anyhow::{Context, Result, ensure};
 use serde::{
@@ -8,18 +8,16 @@ use serde::{
 use serde_json::{Map, Value, json};
 use std::fmt;
 
-// DL.AgentTool.NativeInput: accept equivalent forms without guessing a target.
-pub(crate) fn native_object<'a>(
-    args: &'a Value,
-    allowed: &[&str],
-) -> Result<&'a Map<String, Value>> {
-    let object = args
-        .as_object()
-        .context("Tool arguments must be an object")?;
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        anyhow::bail!("Unknown tool argument: {key:?}");
-    }
-    Ok(object)
+// DL.AgentTool.NativeInput: read known fields without guessing a target.
+pub(crate) fn native_object(args: &Value) -> Result<&Map<String, Value>> {
+    args.as_object().context("Tool arguments must be an object")
+}
+
+pub(crate) fn retain_fields(args: &mut Value, known: &[&str]) -> Result<()> {
+    args.as_object_mut()
+        .context("Tool arguments must be an object")?
+        .retain(|key, _| known.contains(&key.as_str()));
+    Ok(())
 }
 
 pub(crate) fn goal_items(object: &Map<String, Value>) -> Result<&[Value]> {
@@ -331,7 +329,7 @@ pub(crate) fn is_single_native(wire: ProviderWire, response: &Value) -> bool {
 
 pub(crate) fn parse_command(
     alias: &str,
-    args: Value,
+    mut args: Value,
     correlation: McpCorrelation,
     offered: &crate::bash_tools::Catalog,
 ) -> Result<GithubCommand> {
@@ -353,6 +351,7 @@ pub(crate) fn parse_command(
             correlation,
         })),
         api::READ => {
+            api::project_arguments(&mut args)?;
             let request: api::GithubApiRequest = serde_json::from_value(args)?;
             request.admits(true)?;
             Ok(GithubCommand::Api(read::ApiSelection {
@@ -369,7 +368,7 @@ pub(crate) fn parse_command(
                 let (slug, scope) = read::account_args(args)?;
                 (scope, Some((slug, epoch.clone())))
             } else {
-                let scope = serde_json::from_value(args)?;
+                let scope = read::read_args(args)?;
                 ensure!(
                     offered.github.iter().any(|t| t.admits(&scope)),
                     "GitHub read scope was not offered"
@@ -387,7 +386,6 @@ pub(crate) fn parse_command(
                 .github_write
                 .clone()
                 .context("GitHub write command was not offered")?;
-            let mut args = args;
             if alias == write::CLONE {
                 ensure!(
                     args.get("operation").is_none(),
@@ -424,7 +422,7 @@ pub(crate) fn parse_command(
 
 fn parse_call(
     alias: &str,
-    args: Value,
+    mut args: Value,
     call_id: &Value,
     offered: &Offers,
 ) -> Result<Option<NativeCall>> {
@@ -457,6 +455,7 @@ fn parse_call(
     }
     if alias == REVIEW_ALIAS {
         ensure!(offered.review, "Permission request was not offered");
+        project_parameters(REVIEW_FIELDS, &mut args)?;
         validate(REVIEW_FIELDS, &args)?;
         return Ok(Some(NativeCall::Permission(
             serde_json::from_value(args)?,
@@ -481,14 +480,13 @@ fn parse_call(
     }
     if alias == crate::native_note::ALIAS {
         ensure!(offered.note, "Note tool was not offered");
-        validate(
-            &[Field(
-                "text",
-                true,
-                Shape::Text(crate::native_note::MAX_TEXT),
-            )],
-            &args,
-        )?;
+        let fields = [Field(
+            "text",
+            true,
+            Shape::Text(crate::native_note::MAX_TEXT),
+        )];
+        project_parameters(&fields, &mut args)?;
+        validate(&fields, &args)?;
         let text = args["text"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -500,6 +498,7 @@ fn parse_call(
             .device
             .clone()
             .context("Device profile was not offered")?;
+        project_parameters(&[], &mut args)?;
         validate(&[], &args)?;
         return Ok(Some(NativeCall::Device(grant, native_id(call_id)?)));
     }
@@ -781,15 +780,13 @@ pub(crate) fn parameters(fields: &[Field]) -> Value {
         .map(|Field(name, _, shape)| ((*name).into(), shape.schema()))
         .collect();
     let required: Vec<_> = fields.iter().filter(|f| f.1).map(|f| f.0).collect();
-    json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+    json!({"type":"object", "properties":properties, "required":required, "additionalProperties":true})
 }
 
 pub(crate) fn validate(fields: &[Field], value: &Value) -> Result<()> {
-    let map = value
-        .as_object()
-        .context("Tool arguments must be an object")?;
+    let map = native_object(value)?;
     if let Some(key) = map.keys().find(|key| !fields.iter().any(|f| f.0 == *key)) {
-        anyhow::bail!("Unknown tool argument: {key:?}");
+        anyhow::bail!("Unknown canonical tool argument: {key:?}");
     }
     for Field(name, required, shape) in fields {
         ensure!(
@@ -797,6 +794,14 @@ pub(crate) fn validate(fields: &[Field], value: &Value) -> Result<()> {
             "Invalid tool argument: {name}"
         );
     }
+    Ok(())
+}
+
+pub(crate) fn project_parameters(fields: &[Field], value: &mut Value) -> Result<()> {
+    value
+        .as_object_mut()
+        .context("Tool arguments must be an object")?
+        .retain(|key, _| fields.iter().any(|field| field.0 == key));
     Ok(())
 }
 

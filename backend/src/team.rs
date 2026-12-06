@@ -71,7 +71,7 @@ pub(crate) fn arguments(
     value: &Value,
     offer: Option<&device::WorkerGrant>,
 ) -> Result<(Vec<String>, Option<(u32, device::WorkerGrant)>)> {
-    let object = crate::agent_tool::native_object(value, &["goal", "goals", "device_member"])?;
+    let object = crate::agent_tool::native_object(value)?;
     let items = crate::agent_tool::goal_items(object)?;
     ensure!(
         (1..=MAX_MEMBERS).contains(&items.len()),
@@ -108,7 +108,7 @@ pub(crate) fn schema(device: bool) -> Value {
     let goal = json!({"type":"string","minLength":1,"maxLength":MAX_GOAL});
     let goals = crate::agent_tool::array_first(Some(MAX_MEMBERS), goal.clone(), [goal]);
     let mut schema = json!({"type":"object","properties":{"goal":goals},
-        "required":["goal"],"additionalProperties":false});
+        "required":["goal"],"additionalProperties":true});
     if device {
         schema["properties"]["device_member"] = json!({"type":"integer","minimum":1,"maximum":MAX_MEMBERS,
         "description":"Optional one-based goal index allowed to use the parent’s one approved read-only device profile"});

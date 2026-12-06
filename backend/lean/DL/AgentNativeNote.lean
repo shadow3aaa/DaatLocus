@@ -21,8 +21,8 @@ def validId (id : String) : Bool :=
   Thread.fits 128 id && id.toList.all (fun c => c.isAlphanum || c == '_' || c == '-')
 
 def decode (name : String) (args : AgentTool.Value) (id : String) : Option String :=
-  match args with
-  | .object [("text", .text text)] =>
+  match AgentTool.NativeInput.field "text" args with
+  | some (.text text) =>
     if name == alias && Thread.fits maxTextBytes text && validId id then some text else none
   | _ => none
 
@@ -61,7 +61,7 @@ def receipt (row : Option Row) (request : Request) (worker : Actor) : Option (Co
 structure Contract : Prop where
   closedInput : ∀ name args id text, decode name args id = some text →
     name = alias ∧ Thread.fits maxTextBytes text = true ∧ validId id = true ∧
-    ∃ body, args = .object [("text", .text body)] ∧ body = text
+    AgentTool.NativeInput.field "text" args = some (.text text)
   noReplay : ∀ t g owned bg, eligible t g owned bg true = false
   freshSerial : ∀ latest serial, serial ≤ latest → serial < nextSerial (some latest)
   exactTicket : ∀ t g owned bg duplicate, eligible t g owned bg duplicate = true →
@@ -80,9 +80,9 @@ theorem verified : Contract := by
   · intro name args id text h
     unfold decode at h
     split at h
-    · rename_i body
+    · rename_i body present
       simp [Bool.and_eq_true, beq_iff_eq] at h
-      exact ⟨h.1.1.1, h.1.1.2 ▸ h.2 ▸ rfl, h.1.2, body, rfl, h.2⟩
+      exact ⟨h.1.1.1, h.2 ▸ h.1.1.2, h.1.2, h.2 ▸ present⟩
     · contradiction
   · intros; simp [eligible]
   · intro latest serial h; exact Nat.lt_succ_of_le h

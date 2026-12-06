@@ -26,13 +26,13 @@ pub(crate) struct Selection {
 
 pub(crate) fn schema() -> Value {
     fn object(field: &str, value: Value) -> Value {
-        json!({"type":"object","properties":{(field):value},"required":[field],"additionalProperties":false})
+        json!({"type":"object","properties":{(field):value},"required":[field],"additionalProperties":true})
     }
     let key = json!({"type":"integer","minimum":0,"maximum":i64::MAX});
     let id = json!({"type":"integer","minimum":1,"maximum":i64::MAX});
     let task = json!({"type":"object","properties":{"core":id,"key":key,
         "children":{"type":"array","maxItems":MAX_DEPTH,"items":key}},
-        "required":["core","key","children"],"additionalProperties":false});
+        "required":["core","key","children"],"additionalProperties":true});
     object(
         "link",
         json!({"oneOf":[object("thread",id.clone()), object("message",id.clone()),
@@ -40,9 +40,8 @@ pub(crate) fn schema() -> Value {
     )
 }
 
-pub(crate) fn parse(args: Value) -> Result<ThreadLink> {
+pub(crate) fn parse(mut args: Value) -> Result<ThreadLink> {
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Args {
         link: Link,
     }
@@ -57,13 +56,15 @@ pub(crate) fn parse(args: Value) -> Result<ThreadLink> {
     }
 
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Task {
         core: crate::Actor,
         key: u64,
         children: Vec<u64>,
     }
 
+    if let Some(link) = args.get_mut("link") {
+        crate::agent_tool::retain_fields(link, &["thread", "message", "worker", "task"])?;
+    }
     let link = match serde_json::from_value::<Args>(args)?.link {
         Link::Thread(id) => ThreadLink::Thread(id),
         Link::Message(id) => ThreadLink::Message(id),

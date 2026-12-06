@@ -11,8 +11,8 @@ def maxTextBytes : Nat := 8192
 def validMessageId (id : Nat) : Bool := 0 < id && id ≤ Thread.maxId
 
 def decode (name : String) (args : AgentTool.Value) (id : String) : Option Thread.MessageId :=
-  match args with
-  | .object [("message_id", .integer n)] =>
+  match AgentTool.NativeInput.field "message_id" args with
+  | some (.integer n) =>
     if name == alias && 0 ≤ n && validMessageId n.toNat && validId id then some n.toNat else none
   | _ => none
 

@@ -450,7 +450,7 @@ theorem findTool_exact : ∀ {ts : List ServerTool} {name t},
 def scope (peer : Connection) (ticket : Ticket) (tool : ServerTool) (reply : Reply) : Scope :=
   { owner := { session := ticket.request.core, worker := ticket.turn.actor }
     server := peer.server, epoch := peer.epoch, revision := peer.catalogRevision
-    name := tool.name, arguments := reply.arguments }
+    name := tool.name, arguments := AgentTool.projectInput 32 tool.input reply.arguments }
 
 /-- `owned` checks the foreground live turn, lineage and Session.
     Only a Worker may call, never the main agent. -/
@@ -459,7 +459,8 @@ def admit (peer : Connection) (ticket : Ticket) (generation : Nat) (owned : Bool
   if owned && ticket.generation == generation && child ticket.request &&
       reply.epoch == peer.epoch && reply.revision == peer.catalogRevision then
     match findTool (offers peer) reply.name with
-    | some tool => if AgentTool.validates 32 tool.input reply.arguments then some (scope peer ticket tool reply) else none
+    | some tool => if AgentTool.validates 32 tool.input (scope peer ticket tool reply).arguments
+      then some (scope peer ticket tool reply) else none
     | none => none
   else none
 
@@ -551,8 +552,10 @@ structure Contract : Prop where
     ok = true ∧ own = true ∧ t.generation = g ∧ child t.request = true ∧
      next.status = .issued ∧ next.scope = send ∧ request = t.request ∧
     send.owner.session = request.core ∧ send.owner.worker = t.turn.actor ∧
-    current p send = true ∧ send.arguments = reply.arguments ∧ send.name = reply.name ∧
-    send.epoch = reply.epoch ∧ send.revision = reply.revision
+     current p send = true ∧ send.name = reply.name ∧
+     send.epoch = reply.epoch ∧ send.revision = reply.revision ∧
+     ∃ tool ∈ p.catalog, tool.name = send.name ∧
+       send.arguments = AgentTool.projectInput 32 tool.input reply.arguments
   rollback : ∀ p t g own n bytes id reply, commitCall p t g own n bytes id reply false = .unchanged
   mainAgentCannotCall : ∀ p t g own n bytes id reply ok,
     child t.request = false → commitCall p t g own n bytes id reply ok = .unchanged
@@ -590,10 +593,10 @@ theorem verified : Contract := by
               have mem : tool ∈ p.catalog := by
                 simpa [offers, ready] using inOffers
               refine ⟨okTrue, own', gen, isChild, rfl, rfl, rfl, rfl, rfl, ?_,
-                rfl, named, epoch.symm, revision.symm⟩
+                named, epoch.symm, revision.symm, ⟨tool, mem, rfl, rfl⟩⟩
               simp only [current, scope, ready, Bool.and_eq_true, beq_iff_eq, and_self, true_and,
                  List.any_eq_true]
-              exact ⟨tool, mem, by simpa using valid⟩
+              exact ⟨tool, mem, by simpa [scope] using valid⟩
             · contradiction
           · contradiction
         · contradiction

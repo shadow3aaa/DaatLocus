@@ -40,9 +40,9 @@ fn valid_title(title: &str) -> bool {
 pub(crate) fn schema() -> Value {
     let text = json!({"type":"string","minLength":1,"description":"Full task instructions."});
     let title = json!({"type":"string","maxLength":MAX_TITLE_CHARS,"description":"Optional one-line display title in the user's language, at most 96 UTF-8 bytes."});
-    let brief = json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{"goal":text,"title":title}});
+    let brief = json!({"type":"object","required":["goal"],"additionalProperties":true,"properties":{"goal":text,"title":title}});
     let item = json!({"anyOf":[text,brief]});
-    json!({"type":"object","required":["goal"],"additionalProperties":false,"properties":{
+    json!({"type":"object","required":["goal"],"additionalProperties":true,"properties":{
         "goal":crate::agent_tool::array_first(None, item, [brief,text]),
         "title":{ "type":"string", "maxLength":MAX_TITLE_CHARS,
                    "description":"Optional display title for a single goal. For multiple goals, title each item separately if needed." }
@@ -54,9 +54,12 @@ pub(crate) fn valid_goals(goals: &[String]) -> bool {
 }
 
 pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> {
-    use crate::agent_tool::{goal_items, native_object};
-    let fields = native_object(args, &["goal", "goals", "title"])?;
-    let items = goal_items(fields)?;
+    // The wire decoder already rejects duplicate keys. Project only goals
+    // and display titles; unknown fields never reach the dispatch plan.
+    let fields = args
+        .as_object()
+        .context("Tool arguments must be an object")?;
+    let items = crate::agent_tool::goal_items(fields)?;
     ensure!(!items.is_empty(), "Expected at least one goal");
     let read_title = |value: Option<&Value>| {
         value
@@ -70,12 +73,17 @@ pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> 
         let (goal, title) = if item.is_string() {
             (item.as_str(), None)
         } else {
-            let brief = native_object(item, &["goal", "title"]).with_context(|| {
+            let brief = item.as_object().with_context(|| {
                 format!(
                     "Goal {} must be text or an object with goal and optional title",
                     index + 1
                 )
             })?;
+            ensure!(
+                !brief.contains_key("goals"),
+                "Goal {} must use goal, not goals",
+                index + 1
+            );
             (
                 brief.get("goal").and_then(Value::as_str),
                 read_title(brief.get("title")),

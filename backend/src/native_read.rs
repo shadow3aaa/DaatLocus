@@ -22,14 +22,11 @@ pub(crate) struct Selection {
 
 pub(crate) fn schema(ids: &[ThreadMessageId]) -> Value {
     json!({"type":"object","properties":{"message_id":{"type":"integer","enum":ids}},
-           "required":["message_id"],"additionalProperties":false})
+           "required":["message_id"],"additionalProperties":true})
 }
 
 pub(crate) fn parse(args: &Value) -> Result<ThreadMessageId> {
-    ensure!(
-        args.as_object().is_some_and(|obj| obj.len() == 1),
-        "Expected only message_id"
-    );
+    crate::agent_tool::native_object(args)?;
     let id = args["message_id"]
         .as_u64()
         .filter(|id| valid(*id))

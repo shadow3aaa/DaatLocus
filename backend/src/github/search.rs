@@ -22,7 +22,6 @@ enum Kind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Query {
     kind: Kind,
     query: String,
@@ -40,7 +39,7 @@ pub(crate) struct Selection {
 }
 
 pub(crate) fn schema() -> Value {
-    json!({"type":"object","required":["kind","query"],"additionalProperties":false,"properties":{
+    json!({"type":"object","required":["kind","query"],"additionalProperties":true,"properties":{
         "kind":{"type":"string","enum":["repositories","code","issues","pull_requests"]},
         "query":{"type":"string","minLength":1,"maxLength":MAX_QUERY_BYTES,
             "description":"GitHub search terms and qualifiers, at most 256 UTF-8 bytes, without control characters."},

@@ -21,7 +21,7 @@ def goalItems (value : AgentTool.Value) : Option (List String) :=
     | _ => none
 
 def readArguments (args : AgentTool.Value) (deviceOffered : Bool) : Option (List String × Option Nat) := do
-  let fields ← AgentTool.NativeInput.object ["goal", "goals", "device_member"] args
+  let fields ← AgentTool.NativeInput.object args
   let value ← AgentTool.NativeInput.target fields
   let goals ← goalItems value
   if !validGoals goals then none else

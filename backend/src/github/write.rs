@@ -91,7 +91,7 @@ pub(crate) fn schema(offer: &Offer) -> Value {
     if offer.repository == 0 {
         operations.push("api");
     }
-    let mut schema = json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{
+    let mut schema = json!({"type":"object","additionalProperties":true,"required":["operation"],"properties":{
         "operation":{"type":"string","enum":operations},
         "number":{"type":"integer","minimum":1,"maximum":i64::MAX},
         "title":{"type":"string","maxLength":MAX_TITLE},"body":{"type":"string","maxLength":MAX_TEXT},
@@ -107,7 +107,7 @@ pub(crate) fn schema(offer: &Offer) -> Value {
 }
 
 pub(crate) fn clone_schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"required":["repository","destination"],"properties":{
+    json!({"type":"object","additionalProperties":true,"required":["repository","destination"],"properties":{
         "repository":{"type":"string","description":"GitHub owner/repo"},
         "destination":{"type":"string","description":"New directory name directly under the workspace"},
         "ref":{"type":"string","description":"Optional branch, tag or exact commit SHA"},
@@ -115,7 +115,31 @@ pub(crate) fn clone_schema() -> Value {
     }})
 }
 
-pub(crate) fn parse(args: Value) -> Result<GithubWriteOperation> {
+pub(crate) fn parse(mut args: Value) -> Result<GithubWriteOperation> {
+    let fields: &[&str] = if args["operation"] == "clone" {
+        &["operation", "repository", "destination", "ref", "pull"]
+    } else {
+        &[
+            "operation",
+            "repository",
+            "number",
+            "title",
+            "body",
+            "state",
+            "head",
+            "base",
+            "draft",
+            "head_sha",
+            "method",
+            "request",
+        ]
+    };
+    crate::agent_tool::retain_fields(&mut args, fields)?;
+    if args["operation"] == "api"
+        && let Some(request) = args.get_mut("request")
+    {
+        super::api::project_arguments(request)?;
+    }
     let action: GithubWriteOperation = serde_json::from_value(args)?;
     ensure!(action.valid(), "Invalid GitHub write arguments");
     Ok(action)

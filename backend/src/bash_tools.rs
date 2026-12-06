@@ -479,7 +479,7 @@ impl Port {
             .context("Unknown or unavailable tool command")?;
         if argv == ["--help"] {
             let help = format!(
-                "Usage: {key} [JSON | -]\n{}\nPass - to read a JSON object from stdin.\n{}",
+                "Usage: {key} [JSON | -]\n{}\nPass - to read a JSON object from stdin. Unknown argument fields are ignored.\n{}",
                 definition.help,
                 serde_json::to_string_pretty(&definition.schema)?
             );

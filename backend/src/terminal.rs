@@ -638,6 +638,7 @@ pub(crate) fn resolve_call(alias: &str, mut arguments: Value) -> Result<Invocati
             }
         }
     }
+    agent_tool::project_parameters(registration.fields, &mut arguments)?;
     registration.validate(&arguments)?;
     Ok(Invocation {
         name: registration.name.into(),

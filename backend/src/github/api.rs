@@ -8,6 +8,15 @@ use ureq::http::{HeaderValue, Method};
 use url::Url;
 
 pub(crate) const READ: &str = "github_api_read";
+const FIELDS: &[&str] = &[
+    "protocol",
+    "method",
+    "endpoint",
+    "parameters",
+    "body",
+    "query",
+    "variables",
+];
 const MAX_INPUT: usize = 16_384;
 const MAX_RESULT: usize = 12_288;
 
@@ -55,7 +64,7 @@ pub enum GithubApiRequest {
 }
 
 pub(crate) fn schema() -> Value {
-    json!({"type":"object","required":["protocol"],"additionalProperties":false,"properties":{
+    json!({"type":"object","required":["protocol"],"additionalProperties":true,"properties":{
         "protocol":{"type":"string","enum":["rest","graphql"]},
         "method":{"type":"string","enum":["GET","HEAD","POST","PUT","PATCH","DELETE"]},
         "endpoint":{"type":"string","description":"Relative GitHub API path, such as repos/owner/name/releases. Put query parameters in parameters."},
@@ -64,6 +73,11 @@ pub(crate) fn schema() -> Value {
         "query":{"type":"string","description":"One GraphQL operation; fragments are permitted"},
         "variables":{"type":"object"}
     }})
+}
+
+pub(crate) fn project_arguments(args: &mut Value) -> Result<()> {
+    // `parameters`, `body`, and `variables` are declared open payloads.
+    crate::agent_tool::retain_fields(args, FIELDS)
 }
 
 pub(super) fn segment(part: &str) -> bool {

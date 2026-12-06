@@ -18,6 +18,31 @@ def unique [BEq α] : List α → Bool
   | [] => true
   | x :: xs => !xs.contains x && unique xs
 
+/-- Project an input to the declared fields before canonical validation. Opaque
+    payloads are not projected. Discovery, results, and non-model wire data
+    retain their existing checks. The JSON codec rejects duplicate keys even
+    inside dropped fields before this projection is applied. -/
+def projectInput : Nat → Schema → Value → Value
+  | fuel+1, .array _ item, .array xs => .array (xs.map (projectInput fuel item))
+  | fuel+1, .object spec, .object fields => .object (fields.filterMap fun (key, value) =>
+      (spec.find? fun field => field.1 == key).map fun field =>
+        (key, projectInput fuel field.2.2 value))
+  | _, _, value => value
+
+theorem projectedFieldDeclared {fuel} {spec : List (String × Bool × Schema)}
+    {fields : List (String × Value)} {key value}
+    (h : (key, value) ∈ (fields.filterMap fun (k, v) =>
+      (spec.find? fun field : String × Bool × Schema => field.1 == k).map fun field =>
+        (k, projectInput fuel field.2.2 v))) :
+    ∃ field ∈ spec, (field : String × Bool × Schema).1 = key := by
+  obtain ⟨⟨k, v⟩, _, projected⟩ := List.mem_filterMap.mp h
+  cases found : spec.find? (fun field => field.1 == k) with
+  | none => simp [found] at projected
+  | some field =>
+    simp [found] at projected
+    have same := List.find?_some (p := fun f : String × Bool × Schema => f.1 == k) found
+    exact ⟨field, List.mem_of_find?_eq_some found, (beq_iff_eq.mp same).trans projected.1⟩
+
 namespace NativeInput
 
 /-- Presentation only: place the batch branch first in the Provider-facing
@@ -46,11 +71,23 @@ def target (fields : List (String × Value)) : Option Value :=
 theorem conflict {fields a b} (ha : fields.lookup "goal" = some a)
     (hb : fields.lookup "goals" = some b) : target fields = none := by simp [target, ha, hb]
 
-def object (allowed : List String) : Value → Option (List (String × Value))
+def object : Value → Option (List (String × Value))
   | .object fields =>
-    if unique (fields.map Prod.fst) && fields.all (fun field => allowed.contains field.1) then
-      some fields else none
+    if unique (fields.map Prod.fst) then some fields else none
   | _ => none
+
+/-- Keep fields known to the tool when selecting a variant, even if they are
+    incompatible with that variant. Unknown fields do not affect admission. -/
+def selectFields (known : List String) (fields : List (String × Value)) :=
+  fields.filter fun field => known.contains field.1
+
+theorem unknownFieldIgnored {known : List String} {key : String} (value : Value) (fields)
+    (unknown : known.contains key = false) :
+    selectFields known ((key, value) :: fields) = selectFields known fields := by
+  simp only [selectFields, List.filter_cons, unknown, Bool.false_eq_true, ite_false]
+
+def field (name : String) (args : Value) : Option Value := do
+  (← object args).lookup name
 
 end NativeInput
 
@@ -67,6 +104,20 @@ def validates : Nat → Schema → Value → Bool
       match fields.lookup name with | none => !required | some v => validates fuel shape v) &&
     fields.all (fun (name, _) => spec.any (fun f => f.1 == name))
   | _, _, _ => false
+
+theorem nestedInputProjection (given metadata : Value) :
+    projectInput 32 (.object [("items", true, .array 8 (.object [("id", true, .integer 1 8)]))])
+      (.object [("items", .array [.object [("id", given), ("label", metadata)]]), ("extra", metadata)]) =
+    .object [("items", .array [.object [("id", given)]])] := rfl
+
+theorem extraDoesNotSupplyRequired (extra : Value) :
+    validates 32 (.object [("id", true, .integer 1 8)])
+      (projectInput 32 (.object [("id", true, .integer 1 8)]) (.object [("extra", extra)])) = false := rfl
+
+theorem extraDoesNotCoerceKnown (text : String) (extra : Value) :
+    validates 32 (.object [("id", true, .integer 1 8)])
+      (projectInput 32 (.object [("id", true, .integer 1 8)])
+        (.object [("id", .text text), ("extra", extra)])) = false := rfl
 
 inductive Origin where
   | core | terminal | github (connection : Nat) | mcp (server : Nat)
@@ -400,12 +451,15 @@ def normalizeTerminalArgs (tool : Terminal.Tool) (args : Value) : Option Value :
   | .writeStdin, .object fields =>
     let has := fun name => (fields.lookup name).isSome
     if (has "output_id" && has "output_cursor" && !(has "session_id" || has "chars" || has "yield_time_ms")) ||
-       (has "session_id" && has "chars" && !(has "output_id" || has "output_cursor")) then some args else none
+       (has "session_id" && has "chars" && !(has "output_id" || has "output_cursor")) then
+       if unique (fields.map Prod.fst) then some (projectInput 32 (terminalInput tool) args) else none
+     else none
   | .writeStdin, _ => none
   | .exec, .object fields => do
     if !unique (fields.map Prod.fst) then none else
       let cmd ← bashCommand (fields.lookup "cmd") (fields.lookup "command")
-      pure (.object (("cmd", cmd) :: fields.filter (fun f => f.1 != "cmd" && f.1 != "command")))
+      pure (projectInput 32 (terminalInput tool)
+         (.object (("cmd", cmd) :: fields.filter (fun f => f.1 != "cmd" && f.1 != "command"))))
   | .exec, _ => none
 
 def terminalArgs (offered : List Terminal.Tool) (alias : Nat) (args : Value) : Option (Terminal.Tool × Value) := do
@@ -418,6 +472,10 @@ def terminalArgs (offered : List Terminal.Tool) (alias : Nat) (args : Value) : O
     revision 1 and are read only for receipt reconciliation. -/
 def terminalDispatchable (tool : Terminal.Tool) (revision : Nat) (args : Value) : Bool :=
   revision == (terminalOffer tool).revision && validates 32 (terminalInput tool) args
+
+theorem unknownWorkdirUsesDefault (cmd : String) (extra : Value) :
+    normalizeTerminalArgs .exec (.object [("cmd", .text cmd), ("work_dir", extra)]) =
+    some (.object [("cmd", .text cmd)]) := rfl
 
 structure Contract : Prop where
   routerTools : ∀ d, visible .router d = true → d.id.origin = .core ∧

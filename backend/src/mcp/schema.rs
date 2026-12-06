@@ -91,3 +91,26 @@ pub(super) fn valid(s: &Value, v: &Value, fuel: u8) -> bool {
         _ => false,
     }
 }
+
+/// Keep only the fields declared by the negotiated input schema. Output
+/// validation still uses `valid` without projection.
+pub(super) fn project_input(schema: &Value, value: &mut Value, fuel: u8) {
+    if fuel == 0 {
+        return;
+    }
+    match (schema["type"].as_str(), value) {
+        (Some("object"), Value::Object(fields)) => fields.retain(|key, value| {
+            let Some(child) = schema["properties"].get(key) else {
+                return false;
+            };
+            project_input(child, value, fuel - 1);
+            true
+        }),
+        (Some("array"), Value::Array(items)) => {
+            for item in items {
+                project_input(&schema["items"], item, fuel - 1);
+            }
+        }
+        _ => {}
+    }
+}

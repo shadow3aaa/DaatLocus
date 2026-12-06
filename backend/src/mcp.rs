@@ -582,7 +582,7 @@ impl Stdio {
         t: Turn,
         offer: &WorkerOffer,
         correlation: &McpCorrelation,
-        arguments: Value,
+        mut arguments: Value,
     ) -> Result<bool> {
         let core = r.core;
         if !Self::worker_turn(s, generation, r, t) {
@@ -601,10 +601,11 @@ impl Stdio {
         let Some(tool) = resolved.cloned() else {
             return Ok(false);
         };
-        let encoded = serde_json::to_string(&arguments)?;
+        schema::project_input(&tool.input_schema, &mut arguments, 32);
         if !schema::valid(&tool.input_schema, &arguments, 32) {
             return Ok(false);
         }
+        let encoded = serde_json::to_string(&arguments)?;
         let request = serde_json::to_string(r)?;
         let rpc = p.rpc()?;
         let tx = s.mcp_db().unchecked_transaction()?;

@@ -193,7 +193,7 @@ pub(crate) fn schema(targets: &[ReadTarget]) -> Value {
         let choices: std::collections::BTreeSet<_> = targets.iter().map(get).collect();
         json!({"type":"integer","enum":choices})
     };
-    json!({"type":"object","additionalProperties":false,
+    json!({"type":"object","additionalProperties":true,
          "required":["connection","instance","repository","operation","revision"],"properties":{
         "connection":field(|s|s.connection),"instance":field(|s|s.instance),"repository":field(|s|s.repository),
          "number":{"type":"integer","minimum":1,"maximum":i64::MAX},
@@ -203,6 +203,26 @@ pub(crate) fn schema(targets: &[ReadTarget]) -> Value {
          "path":{"type":"string","maxLength":MAX_PATH},
          "ref":{"type":"string","minLength":1,"maxLength":MAX_REF},
         "revision":{"type":"integer","enum":[REVISION]}}})
+}
+
+pub(crate) fn read_args(mut args: Value) -> Result<GithubReadScope> {
+    crate::agent_tool::retain_fields(
+        &mut args,
+        &[
+            "connection",
+            "instance",
+            "repository",
+            "operation",
+            "revision",
+            "number",
+            "pull",
+            "page",
+            "state",
+            "path",
+            "ref",
+        ],
+    )?;
+    Ok(serde_json::from_value(args)?)
 }
 
 pub(crate) fn account_schema() -> Value {
@@ -242,7 +262,7 @@ pub(crate) fn account_args(mut args: Value) -> Result<(String, GithubReadScope)>
     ] {
         props.insert(key.into(), json!(value));
     }
-    let scope: GithubReadScope = serde_json::from_value(args)?;
+    let scope = read_args(args)?;
     ensure!(scope.valid(), "Invalid GitHub read arguments");
     Ok((slug, scope))
 }

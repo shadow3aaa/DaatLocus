@@ -35,13 +35,7 @@ pub(crate) struct Selection {
 }
 
 pub(crate) fn parse(args: &Value) -> Result<Args> {
-    let object = args.as_object().context("Expected an object")?;
-    anyhow::ensure!(
-        object
-            .keys()
-            .all(|k| matches!(k.as_str(), "after_minutes" | "every_minutes" | "text")),
-        "Unknown schedule field"
-    );
+    crate::agent_tool::native_object(args)?;
     Ok(Args {
         after_minutes: args["after_minutes"]
             .as_u64()

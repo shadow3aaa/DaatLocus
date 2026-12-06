@@ -3,7 +3,7 @@ import DL.AgentNativeNote
 namespace DL.AgentNativeDelegate
 
 open AgentNativeNote (Ticket Correlation validId)
-open AgentTool.NativeInput (object items target)
+open AgentTool.NativeInput (items target)
 
 def alias : String := "delegate"
 def validGoal (goal : String) : Bool := !goal.isEmpty
@@ -25,20 +25,24 @@ def readTitle : Option AgentTool.Value → Option String
   | some (.text title) => if validTitle title then some title else none
   | _ => none
 
+/-- Delegation reads only the fields it understands, without weakening the
+    duplicate-key check or the closed input rules of other tools. -/
+def dispatchObject := AgentTool.NativeInput.object
+
 def readBrief : AgentTool.Value → Option Brief
   | .text goal => some ⟨none,goal⟩
   | arg => do
-    let fields ← object ["goal", "title"] arg
-    match fields.lookup "goal" with
-    | some (.text goal) => some ⟨readTitle (fields.lookup "title"),goal⟩
-    | _ => none
+    let fields ← dispatchObject arg
+    match fields.lookup "goal", fields.lookup "goals" with
+    | some (.text goal), none => some ⟨readTitle (fields.lookup "title"),goal⟩
+    | _, _ => none
 
 def briefs : List AgentTool.Value → Option (List Brief)
   | [] => some []
   | value :: rest => return (← readBrief value) :: (← briefs rest)
 
 def normalize (args : AgentTool.Value) : Option (List Brief) := do
-  let fields ← object ["goal", "goals", "title"] args
+  let fields ← dispatchObject args
   let value ← target fields
   let tasks ← briefs (items value)
   pure (match tasks with
@@ -75,6 +79,29 @@ theorem outerTitleDoesNotGate (values : AgentTool.Value) (title : AgentTool.Valu
 
 theorem conflictingTargets (goal goals : AgentTool.Value) :
     normalize (.object [("goal", goal), ("goals", goals)]) = none := rfl
+
+theorem conflictingBriefTargets (goal : String) (goals : AgentTool.Value) :
+    readBrief (.object [("goal", .text goal), ("goals", goals)]) = none := rfl
+
+theorem duplicateKeysRefused (fields : List (String × AgentTool.Value))
+    (duplicate : AgentTool.unique (fields.map Prod.fst) = false) :
+    dispatchObject (.object fields) = none := by simp [dispatchObject, AgentTool.NativeInput.object, duplicate]
+
+/-- Once keys are unique, extra fields cannot change either the target or title. -/
+def SameDispatchFields (left right : List (String × AgentTool.Value)) : Prop :=
+  AgentTool.unique (left.map Prod.fst) = true ∧ AgentTool.unique (right.map Prod.fst) = true ∧
+  left.lookup "goal" = right.lookup "goal" ∧ left.lookup "goals" = right.lookup "goals" ∧
+  left.lookup "title" = right.lookup "title"
+
+theorem extraBriefFieldsDoNotGate {left right} (same : SameDispatchFields left right) :
+    readBrief (.object left) = readBrief (.object right) := by
+  obtain ⟨lu, ru, goal, goals, title⟩ := same
+  simp [readBrief, dispatchObject, AgentTool.NativeInput.object, lu, ru, goal, goals, title]
+
+theorem extraFieldsDoNotGate {left right} (same : SameDispatchFields left right) :
+    normalize (.object left) = normalize (.object right) := by
+  obtain ⟨lu, ru, goal, goals, title⟩ := same
+  simp [normalize, dispatchObject, AgentTool.NativeInput.object, lu, ru, target, goal, goals, title]
 
 theorem decodeBound {name expected valid args id tasks} (h : decode name expected valid args id = some tasks) :
     name = expected ∧ valid (tasks.map Brief.goal) = true ∧ validId id = true := by
@@ -134,6 +161,11 @@ def receipt (row : Row) (r : Request) (w : Actor) (child : Request) (phase : Pha
 structure Contract : Prop where
   normalizedInput : ∀ name expected valid args id tasks, decode name expected valid args id = some tasks →
     name = expected ∧ valid (tasks.map Brief.goal) = true ∧ validId id = true
+  extraFieldsIgnored : ∀ left right, SameDispatchFields left right →
+    normalize (.object left) = normalize (.object right) ∧
+    readBrief (.object left) = readBrief (.object right)
+  duplicateKeysRejected : ∀ fields, AgentTool.unique (fields.map Prod.fst) = false →
+    dispatchObject (.object fields) = none
   noUncommittedTitles : ∀ children titles, titleRows children titles false = []
   exactTitles : ∀ children titles, children.length = titles.length →
     titleRows children titles true = titlePairs children titles
@@ -160,6 +192,9 @@ theorem verified : Contract := by
   constructor
   · intro name expected valid args id tasks h
     exact decodeBound h
+  · intro left right same
+    exact ⟨extraFieldsDoNotGate same, extraBriefFieldsDoNotGate same⟩
+  · exact duplicateKeysRefused
   · intros; rfl
   · intro children titles count
     simp [titleRows, count]

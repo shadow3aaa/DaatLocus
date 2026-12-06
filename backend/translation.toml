@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "c9d990ee752b4d143eba9c7c177279b0efe4413392d5611cf592bd1bdf6e0474"
+source_sha256 = "5dcdb00f692a26e746388abbd95e52ea727fd52944ec99b20561287fad944960"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -56,7 +56,7 @@ contract = "DL.Runtime.verified"
 # transitions; none is a conditional write against the remote resource.
 # agent_tool.rs normalizes single and ordered batch goals with optional titles. store.rs
 # commits the guarded Actor facts, titles and durable Provider association together.
-"src/native_delegate.rs" = ["AgentNativeDelegate.alias", "AgentNativeDelegate.validGoal", "AgentNativeDelegate.Brief", "AgentNativeDelegate.maxTitleBytes", "AgentNativeDelegate.maxTitleChars", "AgentNativeDelegate.validTitle", "AgentNativeDelegate.readTitle", "AgentNativeDelegate.readBrief", "AgentNativeDelegate.normalize", "AgentNativeDelegate.outerTitleDoesNotGate", "AgentNativeDelegate.decode", "AgentNativeDelegate.titleRows", "AgentNativeDelegate.eligible", "AgentNativeDelegate.facts", "AgentNativeDelegate.duplicate", "AgentNativeDelegate.Commit", "AgentNativeDelegate.receipt", "AgentNativeParallel.minGoals", "AgentNativeParallel.valid", "AgentNativeParallel.arrayOrder", "AgentNativeParallel.singletonGoal", "AgentNativeParallel.conflictingGoalsNeverDecode", "AgentNativeParallel.decode", "AgentNativeParallel.children", "AgentNativeParallel.facts", "AgentNativeParallel.Commit", "AgentNativeParallel.join", "AgentNativeParallel.receipt"]
+"src/native_delegate.rs" = ["AgentNativeDelegate.alias", "AgentNativeDelegate.validGoal", "AgentNativeDelegate.Brief", "AgentNativeDelegate.maxTitleBytes", "AgentNativeDelegate.maxTitleChars", "AgentNativeDelegate.validTitle", "AgentNativeDelegate.readTitle", "AgentNativeDelegate.dispatchObject", "AgentNativeDelegate.readBrief", "AgentNativeDelegate.normalize", "AgentNativeDelegate.outerTitleDoesNotGate", "AgentNativeDelegate.extraBriefFieldsDoNotGate", "AgentNativeDelegate.extraFieldsDoNotGate", "AgentNativeDelegate.duplicateKeysRefused", "AgentNativeDelegate.conflictingBriefTargets", "AgentNativeDelegate.decode", "AgentNativeDelegate.titleRows", "AgentNativeDelegate.eligible", "AgentNativeDelegate.facts", "AgentNativeDelegate.duplicate", "AgentNativeDelegate.Commit", "AgentNativeDelegate.receipt", "AgentNativeParallel.minGoals", "AgentNativeParallel.valid", "AgentNativeParallel.arrayOrder", "AgentNativeParallel.singletonGoal", "AgentNativeParallel.conflictingGoalsNeverDecode", "AgentNativeParallel.decode", "AgentNativeParallel.children", "AgentNativeParallel.facts", "AgentNativeParallel.Commit", "AgentNativeParallel.join", "AgentNativeParallel.receipt"]
 # agent_tool.rs captures the offered alias and Provider call ID; store.rs
 # commits the ticket before invoking the terminal and fences late settlement.
 "src/native_terminal.rs" = ["AgentNativeTerminal.Ticket", "AgentNativeTerminal.issueFacts", "AgentNativeTerminal.IssueCommit", "AgentNativeTerminal.current", "AgentNativeTerminal.settle", "AgentNativeTerminal.receiptFacts", "AgentNativeTerminal.receiptError", "AgentNativeTerminal.SettleCommit", "AgentNativeTerminal.resume", "Native.recoveredTool", "AgentMcp.WorkerNative.nativeHistory"]
@@ -247,8 +247,10 @@ contract = "DL.Runtime.verified"
 # Both ordinary Provider replies and Codex SSE events use StrictValue. The
 # runner binds the resolved POST target before serializing native history,
 # and sends using the same route without redirects. JSON-RPC IDs stay in MCP.
-"src/agent_tool.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.NativeInput.object", "AgentTool.NativeInput.target", "AgentTool.NativeInput.items", "AgentTool.NativeInput.arrayFirst", "AgentTool.resolveCall", "AgentTool.terminalArgs", "Native.rejectionContext", "Native.rejectionPairBound", "AgentMcp.WorkerNative.alias", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.ProviderBinding", "AgentMcp.WorkerNative.bindEndpoint", "AgentMcp.WorkerNative.EndpointAssumptions", "AgentMcp.WorkerNative.nativeHistory", "AgentMcp.WorkerNative.continuationAllowed", "AgentMcp.WorkerNative.disclose", "AgentDeviceDaemon.Scheduling.toolName"]
-"src/mcp/schema.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentMcp.PlatformAssumptions.schemaProfileOnly"]
+# Model-input projection does not weaken catalog discovery, results, or the
+# executor's canonical validation. Unknown keys never enter downstream calls.
+"src/agent_tool.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.projectInput", "AgentTool.NativeInput.object", "AgentTool.NativeInput.field", "AgentTool.NativeInput.selectFields", "AgentTool.NativeInput.unknownFieldIgnored", "AgentTool.NativeInput.target", "AgentTool.NativeInput.items", "AgentTool.NativeInput.arrayFirst", "AgentTool.resolveCall", "AgentTool.terminalArgs", "AgentTool.unknownWorkdirUsesDefault", "Native.rejectionContext", "Native.rejectionPairBound", "AgentMcp.WorkerNative.alias", "AgentMcp.WorkerNative.admit", "AgentMcp.WorkerNative.ProviderBinding", "AgentMcp.WorkerNative.bindEndpoint", "AgentMcp.WorkerNative.EndpointAssumptions", "AgentMcp.WorkerNative.nativeHistory", "AgentMcp.WorkerNative.continuationAllowed", "AgentMcp.WorkerNative.disclose", "AgentDeviceDaemon.Scheduling.toolName"]
+"src/mcp/schema.rs" = ["AgentTool.Schema", "AgentTool.validates", "AgentTool.projectInput", "AgentTool.projectedFieldDeclared", "AgentTool.nestedInputProjection", "AgentTool.extraDoesNotSupplyRequired", "AgentTool.extraDoesNotCoerceKnown", "AgentMcp.PlatformAssumptions.schemaProfileOnly"]
 # Provider login: provider_auth.rs/lib.rs implement ProviderAuth.deviceKind and bindLogin;
 # Copilot: provider_auth.rs reuses main's copilotDeviceClient/Issuer and copilotExchange;
 # provider_auth.rs, model_discovery.rs, provider_probe.rs and runner.rs apply copilotBase

@@ -15,6 +15,7 @@ const MAX_CHANNELS: usize = 32;
 const MAX_NAME: usize = 96;
 const MAX_POST: usize = 4096;
 const PAGE: u32 = 8;
+const FIELDS: &[&str] = &["action", "name", "channel_id", "text", "after"];
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_channel_calls(
  id INTEGER PRIMARY KEY, core INTEGER NOT NULL, request TEXT NOT NULL, actor INTEGER NOT NULL,
@@ -39,7 +40,7 @@ pub struct Selection {
 }
 
 pub(crate) fn schema() -> Value {
-    json!({"type":"object","required":["action"],"additionalProperties":false,"properties":{
+    json!({"type":"object","required":["action"],"additionalProperties":true,"properties":{
         "action":{"type":"string","enum":["list","create","subscribe","unsubscribe","post","read"]},
         "name":{"type":"string","maxLength":MAX_NAME,"description":"For create: a new channel name."},
         "channel_id":{"type":"integer","minimum":1,"description":"For subscribe, unsubscribe, post and read: a channel ID returned by thread."},
@@ -60,7 +61,13 @@ pub(crate) fn parse(args: &Value) -> Result<Operation> {
         "read" => &["action", "channel_id", "after"],
         _ => anyhow::bail!("Unknown thread action"),
     };
-    let args = native_object(args, fields)?;
+    let args = native_object(args)?;
+    ensure!(
+        FIELDS
+            .iter()
+            .all(|key| !args.contains_key(*key) || fields.contains(key)),
+        "Incompatible arguments for thread action {action}"
+    );
     let natural = |key: &str| {
         args.get(key)
             .and_then(Value::as_u64)
