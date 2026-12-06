@@ -27,12 +27,15 @@ pub fn run() -> EntryPoint {
     let updates = host.subscribe();
     let mut config = res::application();
     config.window = config.window.with_app_titlebar();
-    EntryPoint::new(move || app(updates.clone()))
-        .config(config)
-        .module(ambient::AmbientModule)
-        .module(tessera_markdown::MarkdownModule)
-        .package(tessera_components::ComponentsPackage)
-        .package(fonts::NotoFonts)
-        .package(res::i18n())
-        .plugin(host)
+    EntryPoint::new(move || {
+        let updates = updates.clone();
+        fonts::with_text_font(move || app(updates.clone()));
+    })
+    .config(config)
+    .module(ambient::AmbientModule)
+    .module(tessera_markdown::MarkdownModule)
+    .package(tessera_components::ComponentsPackage)
+    .package(fonts::NotoFonts)
+    .package(res::i18n())
+    .plugin(host)
 }

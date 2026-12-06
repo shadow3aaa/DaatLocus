@@ -7,7 +7,17 @@ icon = "icon.svg"
 
 [assets]
 dir = "assets"
-embed = ["fonts/*.ttf", "avatars/*.svg", "provider_marks/*.svg", "model_marks/*.svg", "model_marks/*.png"]
+embed = [
+    "fonts/*.ttf",
+    "avatars/*.svg",
+    "provider_marks/*.svg",
+    "provider_marks/*.png",
+    "provider_marks/*.jpg",
+    "model_marks/*.svg",
+    "model_marks/*.png",
+    "reasoning-budget/*.svg",
+    "terminal-modes/*.svg",
+]
 keep = ["fonts/*-OFL.txt", "provider_marks/octicons-license.txt"]
 
 [i18n]

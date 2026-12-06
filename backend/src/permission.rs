@@ -280,26 +280,80 @@ fn write_review(tx: &Connection, a: &PermissionApplication, approved: bool) -> R
 }
 
 pub(crate) fn auto_review_enabled(db: &Connection, core: Actor) -> Result<bool> {
-    Ok(db.query_row(
+    Ok(terminal_mode(db, core)? == crate::TerminalMode::Automatic)
+}
+
+pub(crate) fn terminal_mode(db: &Connection, core: Actor) -> Result<crate::TerminalMode> {
+    use crate::TerminalMode::*;
+    Ok(match db.query_row(
         "SELECT COALESCE((SELECT enabled FROM worker_permission_auto_policy WHERE core=?1 AND operation='write'), 1)",
         [core as i64],
-        |r| r.get(0),
-    )?)
+        |r| r.get::<_, u8>(0),
+    )? {
+        0 => Manual,
+        1 => Automatic,
+        2 => FullAccess,
+        _ => anyhow::bail!("Invalid saved terminal mode"),
+    })
 }
 
 pub(crate) fn set_auto_rule(db: &mut Connection, core: Actor, enabled: bool) -> Result<()> {
+    use crate::TerminalMode::*;
+    set_terminal_mode(db, core, if enabled { Automatic } else { Manual })
+}
+
+pub(crate) fn save_terminal_mode(
+    db: &Connection,
+    core: Actor,
+    mode: crate::TerminalMode,
+) -> Result<()> {
+    let value = match mode {
+        crate::TerminalMode::Manual => 0,
+        crate::TerminalMode::Automatic => 1,
+        crate::TerminalMode::FullAccess => 2,
+    };
+    db.execute(
+        "INSERT INTO worker_permission_auto_policy(core,operation,enabled) VALUES (?1,'write',?2)
+         ON CONFLICT(core,operation) DO UPDATE SET enabled=excluded.enabled",
+        params![core, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_terminal_mode(
+    db: &mut Connection,
+    core: Actor,
+    mode: crate::TerminalMode,
+) -> Result<()> {
     let tx = db.transaction()?;
-    if auto_review_enabled(&tx, core)? != enabled {
-        tx.execute(
-            "INSERT INTO worker_permission_auto_policy(core,operation,enabled) VALUES (?1,'write',?2)
-            ON CONFLICT(core,operation) DO UPDATE SET enabled=excluded.enabled",
-            params![core as i64, enabled],
-        )?;
+    if terminal_mode(&tx, core)? != mode {
+        save_terminal_mode(&tx, core, mode)?;
         tx.execute("DELETE FROM worker_permission_auto_attempts WHERE core=?1 AND deferred=0 AND application IN
             (SELECT id FROM worker_permission_reviews WHERE core=?1 AND operation='write' AND approved IS NULL)", [core as i64])?;
+        if mode == crate::TerminalMode::FullAccess {
+            close_pending_in(&tx, Some(core))?;
+        }
     }
     tx.commit()?;
     Ok(())
+}
+
+/// End pending reviews without minting grants when their sandbox is disabled.
+pub(crate) fn close_pending(db: &mut Connection, core: Option<Actor>) -> Result<bool> {
+    let tx = db.transaction()?;
+    let changed = close_pending_in(&tx, core)?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+fn close_pending_in(db: &Connection, core: Option<Actor>) -> Result<bool> {
+    db.execute("DELETE FROM worker_permission_auto_attempts WHERE application IN
+        (SELECT id FROM worker_permission_reviews WHERE operation='write' AND approved IS NULL AND (?1 IS NULL OR core=?1))", [core])?;
+    Ok(db.execute(
+        "UPDATE worker_permission_reviews SET approved=0
+        WHERE operation='write' AND approved IS NULL AND (?1 IS NULL OR core=?1)",
+        [core],
+    )? != 0)
 }
 
 pub(crate) fn next_auto(
@@ -308,7 +362,7 @@ pub(crate) fn next_auto(
 ) -> Result<Option<(Actor, u64)>> {
     let mut stmt = db.prepare_cached("SELECT a.core,a.id FROM worker_permission_reviews a
         WHERE a.operation='write' AND a.approved IS NULL
-        AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_policy p WHERE p.core=a.core AND p.operation='write' AND p.enabled=0)
+        AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_policy p WHERE p.core=a.core AND p.operation='write' AND p.enabled<>1)
         AND NOT EXISTS(SELECT 1 FROM worker_permission_auto_attempts c WHERE c.core=a.core AND c.application=a.id)
         ORDER BY a.id")?;
     for row in stmt.query_map([], |r| {

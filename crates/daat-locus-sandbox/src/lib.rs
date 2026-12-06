@@ -214,31 +214,7 @@ impl Plan {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     fn command_env(&self) -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
-        // DL.Sandbox.commandEnv. Nothing from this environment grants access.
-        #[cfg(windows)]
-        let names = [
-            "PATH",
-            "PATHEXT",
-            "HOME",
-            "SystemRoot",
-            "WINDIR",
-            "COMSPEC",
-            "USERPROFILE",
-            "HOMEDRIVE",
-            "HOMEPATH",
-            "APPDATA",
-            "LOCALAPPDATA",
-            "PROGRAMDATA",
-            "TEMP",
-            "TMP",
-        ];
-        #[cfg(unix)]
-        let names = ["PATH", "HOME"];
-        let host_reads = self.host_reads;
-        names
-            .into_iter()
-            .filter(move |_| host_reads)
-            .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+        command_env().filter(|_| self.host_reads)
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -248,6 +224,32 @@ impl Plan {
             .map(Rule::Grant)
             .chain(self.exclusions.iter().map(Rule::Deny))
     }
+}
+
+fn command_env() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    // DL.Sandbox.commandEnv. Nothing from this environment grants access.
+    #[cfg(windows)]
+    let names = [
+        "PATH",
+        "PATHEXT",
+        "HOME",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "TEMP",
+        "TMP",
+    ];
+    #[cfg(not(windows))]
+    let names = ["PATH", "HOME"];
+    names
+        .into_iter()
+        .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -320,6 +322,16 @@ impl Child {
     ) -> io::Result<Self> {
         let plan = Plan::compile(policy, invocation)?;
         let process = native::launch(&plan, transport)?;
+        Ok(Self {
+            process,
+            state: State::Owned,
+        })
+    }
+
+    /// Separate transport entry for an explicitly authorized full-access launch.
+    /// Never called by the sandbox compiler or as a fallback from `spawn`.
+    pub fn spawn_direct(invocation: Invocation, transport: Transport) -> io::Result<Self> {
+        let process = native::direct(invocation, transport)?;
         Ok(Self {
             process,
             state: State::Owned,

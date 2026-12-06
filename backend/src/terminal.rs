@@ -2,6 +2,7 @@
 mod archive;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod native_tests;
+mod probe;
 
 use crate::agent_tool::{self, Field, Shape};
 use crate::{
@@ -44,6 +45,29 @@ pub struct TerminalOptions {
     pub general_root: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalMode {
+    #[default]
+    Automatic,
+    Manual,
+    FullAccess,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SandboxStatus {
+    #[default]
+    RuntimeUnavailable,
+    Unverified(String),
+    Available,
+    Unavailable(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Launch {
+    Sandboxed,
+    Direct,
+}
+
 /// DL.Terminal.workspace: each active Session has one writable root.
 /// Reviewed extra writes belong only to the requesting Worker.
 pub(crate) struct Host {
@@ -51,6 +75,7 @@ pub(crate) struct Host {
     runtime_reads: Vec<PathBuf>,
     general_root: PathBuf,
     private: Option<PathBuf>,
+    probe: probe::Probe,
 }
 
 impl Host {
@@ -64,15 +89,49 @@ impl Host {
         let private = private.map(Path::canonicalize).transpose()?;
         let bundle = Arc::new(CommandPath::publish(options.bash_image)?);
         let runtime_reads = canonical_reads(options.runtime_reads)?;
-        let mut fixed = vec![general_root.clone(), bundle.directory().canonicalize()?];
-        fixed.extend(runtime_reads.iter().cloned());
-        disjoint(&fixed, private.as_deref())?;
+        let probe = probe::Probe::start(
+            bundle.clone(),
+            general_root.clone(),
+            runtime_reads.clone(),
+            private.clone(),
+        );
         Ok(Self {
             bundle,
             runtime_reads,
             general_root,
             private,
+            probe,
         })
+    }
+
+    pub(crate) fn sandbox(&self) -> &SandboxStatus {
+        self.probe.status()
+    }
+
+    pub(crate) fn probe_pending(&self) -> bool {
+        self.probe.pending()
+    }
+
+    pub(crate) fn poll_probe(&mut self) -> bool {
+        self.probe.poll()
+    }
+
+    pub(crate) fn effective_mode(&self, saved: TerminalMode) -> TerminalMode {
+        if matches!(self.sandbox(), SandboxStatus::Unavailable(_)) {
+            TerminalMode::FullAccess
+        } else {
+            saved
+        }
+    }
+
+    pub(crate) fn launch(&self, mode: TerminalMode) -> Option<Launch> {
+        if self.effective_mode(mode) == TerminalMode::FullAccess {
+            Some(Launch::Direct)
+        } else if *self.sandbox() == SandboxStatus::Available {
+            Some(Launch::Sandboxed)
+        } else {
+            None
+        }
     }
 
     fn binding(kernel: &Kernel, core: Actor) -> Option<SessionBinding> {
@@ -198,7 +257,20 @@ impl Host {
         core: Actor,
         extra: &[crate::PermissionScope],
     ) -> Result<Access> {
+        let launch = self
+            .launch(crate::permission::terminal_mode(db, core)?)
+            .context(
+                "Terminal is disabled until sandbox access is verified or full access is enabled",
+            )?;
         let root = self.prepare_workspace(db, kernel, core)?;
+        if launch == Launch::Direct {
+            return Ok(Access {
+                workspace: root,
+                bundle: self.bundle.clone(),
+                policy: None,
+                recheck: None,
+            });
+        }
         let extra = extra
             .iter()
             .map(|scope| {
@@ -209,14 +281,16 @@ impl Host {
                 }
             })
             .collect();
-        Access::build(
+        let mut access = Access::build(
             self.bundle.clone(),
             root,
             &self.runtime_reads,
             extra,
             self.private.as_deref(),
             true,
-        )
+        )?;
+        access.recheck = Some(self.probe.recheck());
+        Ok(access)
     }
 }
 
@@ -252,20 +326,23 @@ fn disjoint(paths: &[PathBuf], private: Option<&Path>) -> Result<()> {
 pub(crate) struct Access {
     workspace: PathBuf,
     bundle: Arc<CommandPath>,
-    policy: sandbox::Policy,
+    policy: Option<sandbox::Policy>,
+    recheck: Option<Arc<AtomicBool>>,
 }
 
 impl Access {
     pub(crate) fn with_tool_port(mut self, port: &crate::bash_tools::Port) -> Result<Self> {
         self.bundle = Arc::new(self.bundle.scoped(&port.names())?);
-        self.policy.grants.push(sandbox::Grant {
-            path: self.bundle.directory().canonicalize()?,
-            access: sandbox::Access::Read,
-        });
-        self.policy.grants.push(sandbox::Grant {
-            path: port.input_path(),
-            access: sandbox::Access::Write,
-        });
+        if let Some(policy) = &mut self.policy {
+            policy.grants.push(sandbox::Grant {
+                path: self.bundle.directory().canonicalize()?,
+                access: sandbox::Access::Read,
+            });
+            policy.grants.push(sandbox::Grant {
+                path: port.input_path(),
+                access: sandbox::Access::Write,
+            });
+        }
         Ok(self)
     }
     /// The device daemon's host-configured profile stays read-only.
@@ -319,12 +396,13 @@ impl Access {
         Ok(Self {
             workspace,
             bundle,
-            policy: sandbox::Policy {
+            policy: Some(sandbox::Policy {
                 grants,
                 exclusions: vec![],
                 read_only: !writable,
                 host_reads: writable,
-            },
+            }),
+            recheck: None,
         })
     }
 
@@ -358,10 +436,11 @@ impl Access {
             directory.is_dir(),
             "Terminal working directory is not a directory"
         );
+        let host_path = self.policy.as_ref().is_none_or(|policy| policy.host_reads);
         let argv = if cfg!(windows) && args.tty {
-            CommandPath::pty_args(args.cmd, self.policy.host_reads)
+            CommandPath::pty_args(args.cmd, host_path)
         } else {
-            CommandPath::command_args(args.cmd, self.policy.host_reads)
+            CommandPath::command_args(args.cmd, host_path)
         };
         Ok(sandbox::Invocation {
             executable: self.bundle.shell(),
@@ -477,7 +556,7 @@ impl Registration {
 const TOOLS: &[Registration] = &[
     Registration {
         name: "bash",
-        description: "Bash 5.3-compatible (Rubash). Each call starts a new sandboxed shell. Set tty=true for a PTY. If a session_id is returned, poll it with write_stdin and empty chars.",
+        description: "Bash 5.3-compatible (Rubash). Each call starts a new shell in the current terminal mode. Set tty=true for a PTY. If a session_id is returned, poll it with write_stdin and empty chars.",
         fields: &[
             Field("cmd", true, Shape::Text(8192)),
             Field("workdir", false, Shape::Text(16384)),
@@ -518,7 +597,7 @@ pub(crate) fn catalog() -> Vec<(&'static str, String, Value)> {
             let mut schema = agent_tool::parameters(tool.fields);
             if tool.name == "bash" {
                 schema["properties"]["workdir"]["description"] = json!(
-                    "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory accessible under the current sandbox policy. This does not change write permissions."
+                    "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory. This does not change write permissions."
                 );
             } else if tool.name == "write_stdin" {
                 schema["anyOf"] = json!([
@@ -750,6 +829,7 @@ impl Shared {
 }
 
 struct Entry {
+    launch: Launch,
     owner: Owner,
     serial: u64,
     launched_by: Request,
@@ -822,7 +902,10 @@ impl Terminal {
         invocation: &Invocation,
     ) -> Result<Wait> {
         ensure!(
-            access.policy.read_only
+            access
+                .policy
+                .as_ref()
+                .is_some_and(|policy| policy.read_only)
                 && invocation.name == "bash"
                 && invocation.arguments["tty"] == false,
             "Device profile requires a read-only pipe invocation"
@@ -971,12 +1054,18 @@ impl Terminal {
         let child_state = shared.clone();
         let bundle = access.bundle.clone();
         let policy = access.policy.clone();
+        let recheck = access.recheck.clone();
         thread::Builder::new()
             .name("dl-terminal".into())
             .spawn(move || {
-                if let Err(error) =
-                    supervise(child_state.clone(), &policy, invocation, bundle, receiver)
-                {
+                if let Err(error) = supervise(
+                    child_state.clone(),
+                    policy.as_ref(),
+                    invocation,
+                    bundle,
+                    receiver,
+                    recheck.as_deref(),
+                ) {
                     let mut log = child_state.log();
                     log.status = TerminalStatus::Failed;
                     log.error = Some(format!("{error:#}"));
@@ -994,6 +1083,11 @@ impl Terminal {
             );
         }
         let mut entry = Entry {
+            launch: if access.policy.is_some() {
+                Launch::Sandboxed
+            } else {
+                Launch::Direct
+            },
             owner,
             serial: self.next,
             launched_by: request.clone(),
@@ -1071,9 +1165,16 @@ impl Terminal {
 
     /// `keep` sees the root each handle was launched in, so moving a Session
     /// to another root fences its earlier processes.
-    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path) -> bool) {
+    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path, Launch) -> bool) {
         self.handles.retain(|_, entry| {
-            if !entry.revoked && !keep(entry.owner, &entry.launched_by, &entry.workspace) {
+            if !entry.revoked
+                && !keep(
+                    entry.owner,
+                    &entry.launched_by,
+                    &entry.workspace,
+                    entry.launch,
+                )
+            {
                 entry.revoked = true;
                 entry.input = None;
                 entry.shared.stop.store(true, Ordering::Release);
@@ -1083,7 +1184,11 @@ impl Terminal {
     }
 
     pub fn stop_all(&mut self) {
-        self.fence(|_, _, _| false);
+        self.fence(|_, _, _, _| false);
+    }
+
+    pub(crate) fn stop_session(&mut self, core: Actor) {
+        self.fence(|owner, _, _, _| owner.core != core);
     }
 
     pub(crate) fn stop_device(&mut self) {
@@ -1345,10 +1450,11 @@ fn writer(
 
 fn supervise(
     shared: Arc<Shared>,
-    policy: &sandbox::Policy,
+    policy: Option<&sandbox::Policy>,
     invocation: sandbox::Invocation,
     bundle: Arc<CommandPath>,
     input: Option<mpsc::Receiver<Vec<u8>>>,
+    recheck: Option<&AtomicBool>,
 ) -> Result<()> {
     ensure!(
         !shared.stop.load(Ordering::Acquire),
@@ -1360,8 +1466,17 @@ fn supervise(
         (false, _) => sandbox::Transport::Pipes,
     };
     let bridged = transport == sandbox::Transport::BrokerPipes;
-    let mut child = sandbox::Child::spawn_with_transport(policy, invocation, transport)
-        .context("Native sandbox refused terminal startup")?;
+    let mut child = match policy {
+        Some(policy) => sandbox::Child::spawn_with_transport(policy, invocation, transport)
+            .inspect_err(|_| {
+                if let Some(recheck) = recheck {
+                    recheck.store(true, Ordering::Release);
+                }
+            })
+            .context("Native sandbox refused terminal startup")?,
+        None => sandbox::Child::spawn_direct(invocation, transport)
+            .context("Direct terminal startup failed")?,
+    };
     let mut readers = vec![drain(
         child.take_stdout().context("Sandbox stdout unavailable")?,
         shared.clone(),
@@ -1398,6 +1513,15 @@ fn supervise(
         }
         thread::sleep(Duration::from_millis(20));
     };
+    // On Linux the launcher can exit during sandbox setup instead of returning
+    // an error from spawn. A fixed probe distinguishes that from a shell exit.
+    if cfg!(target_os = "linux")
+        && !exit.success()
+        && !shared.stop.load(Ordering::Acquire)
+        && let Some(recheck) = recheck
+    {
+        recheck.store(true, Ordering::Release);
+    }
     {
         let mut log = shared.log();
         log.status = TerminalStatus::Draining;
@@ -1424,9 +1548,9 @@ fn supervise(
         log.status = TerminalStatus::Failed;
         log.error = Some(
             if broker.started.load(Ordering::Acquire) {
-                "The sandboxed ConPTY broker did not report shell exit"
+                "The ConPTY broker did not report shell exit"
             } else {
-                "Sandboxed ConPTY startup was not confirmed"
+                "ConPTY startup was not confirmed"
             }
             .into(),
         );

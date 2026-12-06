@@ -299,6 +299,9 @@ def connectedCommandGuidance : String :=
 def workerTerminalGuidance (bashOffered connectedOffered : Bool) : String :=
   if bashOffered then bashGuidance ++ (if connectedOffered then connectedCommandGuidance else "") else ""
 
+def fullAccessGuidance : String :=
+  " Bash runs without a sandbox, as the app's OS account. This changes technical access, not the task or user intent."
+
 /-- All limits are in tokens; zero denotes unknown. An explicit input limit
     and context window jointly constrain the request. -/
 def inputWindow (context input : Nat) : Nat :=

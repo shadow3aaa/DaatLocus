@@ -1,6 +1,6 @@
 use crate::{
     host::with_backend,
-    res::I18N,
+    res::{I18N, provider_marks},
     settings::{SETTINGS_TOOLBAR_SCROLL_TAIL, settings_group_rows, settings_panel},
 };
 use dl_backend::{
@@ -1836,23 +1836,18 @@ const AUTH_COVER_HEIGHT: Dp = Dp(152.0);
 #[tessera]
 pub(crate) fn github_auth_cover() {
     // The unmodified white lockup from https://github.com/logos.
-    let mark = remember(|| {
-        Painter::from(include_bytes!("../assets/provider_marks/github-lockup-white.png").as_slice())
-    })
-    .get();
     surface()
         .modifier(Modifier::new().fill_max_width().height(AUTH_COVER_HEIGHT))
         .shape(Shape::RECTANGLE)
         .style(Color::from_rgb_u8(13, 17, 23).into())
         .block_input(false)
         .child(move || {
-            let mark = mark.clone();
             boxed()
                 .modifier(Modifier::new().fill_max_size())
                 .alignment(Alignment::Center)
                 .children(move || {
                     image()
-                        .painter(mark.clone())
+                        .painter(provider_marks::GITHUB_LOCKUP_WHITE_PNG)
                         .modifier(Modifier::new().size(Dp(208.0), Dp(47.5)));
                 });
         });
@@ -1860,16 +1855,12 @@ pub(crate) fn github_auth_cover() {
 
 #[tessera]
 fn raster_auth_cover(kind: Kind) {
-    let art = remember(|| {
-        let bytes: &[u8] = if kind == Kind::Copilot {
-            include_bytes!("../assets/provider_marks/copilot-auth-cover.jpg")
-        } else {
-            include_bytes!("../assets/provider_marks/codex-auth-cover.jpg")
-        };
-        Painter::from(bytes)
-    })
-    .get();
-    authorization_cover(art);
+    let art = if kind == Kind::Copilot {
+        provider_marks::COPILOT_AUTH_COVER_JPG
+    } else {
+        provider_marks::CODEX_AUTH_COVER_JPG
+    };
+    authorization_cover(art.into());
 }
 
 #[tessera]
@@ -1892,29 +1883,20 @@ fn authorization_cover(art: Painter) {
 
 #[tessera]
 fn opencode_cover() {
-    let (art, wordmark) = remember(|| {
-        (
-            Painter::from(
-                include_bytes!("../assets/provider_marks/opencode-console-cover.svg").as_slice(),
-            ),
-            Painter::from(
-                include_bytes!("../assets/provider_marks/opencode-wordmark-dark.svg").as_slice(),
-            ),
-        )
-    })
-    .get();
     boxed()
         .modifier(Modifier::new().fill_max_width().height(AUTH_COVER_HEIGHT))
         .alignment(Alignment::CenterStart)
         .children(move || {
             image()
-                .painter(art.clone())
+                .painter(provider_marks::OPENCODE_CONSOLE_COVER_SVG)
                 .modifier(Modifier::new().fill_max_size());
-            image().painter(wordmark.clone()).modifier(
-                Modifier::new()
-                    .padding(Padding::new(Dp(24.0), Dp(0.0), Dp(0.0), Dp(0.0)))
-                    .size(Dp(156.0), Dp(28.0)),
-            );
+            image()
+                .painter(provider_marks::OPENCODE_WORDMARK_DARK_SVG)
+                .modifier(
+                    Modifier::new()
+                        .padding(Padding::new(Dp(24.0), Dp(0.0), Dp(0.0), Dp(0.0)))
+                        .size(Dp(156.0), Dp(28.0)),
+                );
         });
 }
 

@@ -1,7 +1,10 @@
 use super::{settings_dialog, settings_group_rows, settings_icon};
-use crate::{host::with_backend, providers::models::brand, res::I18N};
+use crate::{
+    host::with_backend,
+    providers::models::brand,
+    res::{I18N, reasoning_budget},
+};
 use dl_backend::{ModelDefaultUpdate, PromptKind, PromptSettings, ReasoningBudget};
-use std::fmt::Write as _;
 use std::sync::Arc;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -574,10 +577,22 @@ pub(crate) fn menu_choice(
     choose: Callback,
     supporting_text: Option<String>,
     art: Option<(Asset, bool)>,
+    leading_icon: Option<Painter>,
+    enabled: Option<bool>,
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
-    let ink = theme.color_scheme.on_surface;
-    let secondary = theme.color_scheme.on_surface_variant;
+    let enabled = enabled.unwrap_or(true);
+    let disabled = theme.color_scheme.on_surface.with_alpha(0.38);
+    let ink = if enabled {
+        theme.color_scheme.on_surface
+    } else {
+        disabled
+    };
+    let secondary = if enabled {
+        theme.color_scheme.on_surface_variant
+    } else {
+        disabled
+    };
     let mark_size = Dp(16.0);
     // The stock selected menu item draws a leading mark. Keep the radio state
     // on the whole row and place a smaller mark in a fixed trailing slot.
@@ -600,6 +615,7 @@ pub(crate) fn menu_choice(
         .accessibility_label(label.clone())
         .accessibility_description_optional(supporting_text.clone())
         .block_input(true)
+        .enabled(enabled)
         .on_click(move || {
             choose.call();
             menu.with_mut(MenuController::close);
@@ -607,6 +623,7 @@ pub(crate) fn menu_choice(
         .child(move || {
             let label = label.clone();
             let supporting_text = supporting_text.clone();
+            let leading_icon = leading_icon.clone();
             row()
                 .modifier(
                     Modifier::new()
@@ -617,7 +634,13 @@ pub(crate) fn menu_choice(
                 .children(move || {
                     let label = label.clone();
                     let supporting_text = supporting_text.clone();
-                    if let Some((asset, colored)) = art {
+                    if let Some(painter) = &leading_icon {
+                        icon()
+                            .painter(painter.clone())
+                            .size(Dp(20.0))
+                            .tint(secondary);
+                        spacer().modifier(Modifier::new().width(Dp(12.0)));
+                    } else if let Some((asset, colored)) = art {
                         model_art(asset, colored);
                         spacer().modifier(Modifier::new().width(Dp(12.0)));
                     }
@@ -762,7 +785,6 @@ fn budget_index(budget: ReasoningBudget) -> usize {
         .unwrap_or_default()
 }
 
-const BUDGET_BULB: &str = include_str!("../assets/reasoning-budget/bulb.svg");
 // Ray anchors and tips in the bulb's 24×24 viewport, ordered by tier.
 const BUDGET_RAYS: [(f64, f64, f64, f64); 5] = [
     (12.0, 3.0, 12.0, 1.0),
@@ -774,23 +796,16 @@ const BUDGET_RAYS: [(f64, f64, f64, f64); 5] = [
 
 /// The same bulb at a settled tier, as a single painter for the MD3 icon button.
 pub(crate) fn budget_icon(budget: Option<ReasoningBudget>) -> Painter {
-    let count = budget.map_or(0, budget_index);
-    if count == 0 {
-        return Painter::from(BUDGET_BULB.as_bytes());
+    use reasoning_budget::*;
+    match budget.unwrap_or(ReasoningBudget::Off) {
+        ReasoningBudget::Off => BULB_SVG,
+        ReasoningBudget::Low => BULB_LOW_SVG,
+        ReasoningBudget::Mid => BULB_MID_SVG,
+        ReasoningBudget::High => BULB_HIGH_SVG,
+        ReasoningBudget::Xhigh => BULB_XHIGH_SVG,
+        ReasoningBudget::Max => BULB_MAX_SVG,
     }
-    let mut svg = BUDGET_BULB
-        .trim_end()
-        .strip_suffix("</svg>")
-        .unwrap()
-        .to_owned();
-    svg.push_str(
-        r##"<path fill="none" stroke="#000" stroke-width="1.55" stroke-linecap="round" d=""##,
-    );
-    for &(x, y, tip_x, tip_y) in &BUDGET_RAYS[..count] {
-        write!(svg, "M{x} {y}L{tip_x} {tip_y} ").unwrap();
-    }
-    svg.push_str("\"/></svg>");
-    Painter::from(svg.into_bytes())
+    .into()
 }
 
 async fn animate_budget_level(level: State<f32>, target: f32) {
@@ -852,25 +867,20 @@ fn budget_mark(budget: ReasoningBudget, available: bool, size: Dp) {
 
 #[tessera]
 fn budget_bulb(level: f32, size: Dp, tint: Color) {
-    let (bulb, ray) = remember(|| {
-        (
-            Painter::from(BUDGET_BULB.as_bytes()),
-            Painter::from(include_bytes!("../assets/reasoning-budget/ray.svg").as_slice()),
-        )
-    })
-    .get();
     boxed()
         .modifier(Modifier::new().size(size, size))
         .alignment(Alignment::Center)
         .children(move || {
-            icon().painter(bulb.clone()).size(size).tint(tint);
+            icon()
+                .painter(reasoning_budget::BULB_SVG)
+                .size(size)
+                .tint(tint);
             let unit = size.0 / 24.0;
             for (step, (x, y, tip_x, tip_y)) in BUDGET_RAYS.into_iter().enumerate() {
                 let fraction = f64::from((level - step as f32).clamp(0.0, 1.0));
                 let dx = tip_x - x;
                 let dy = tip_y - y;
                 if fraction > 0.0 {
-                    let ray = ray.clone();
                     boxed()
                         .modifier(Modifier::new().offset(
                             Dp((x + dx * fraction / 2.0 - 12.0) * unit),
@@ -878,7 +888,7 @@ fn budget_bulb(level: f32, size: Dp, tint: Color) {
                         ))
                         .children(move || {
                             icon()
-                                .painter(ray.clone())
+                                .painter(reasoning_budget::RAY_SVG)
                                 .size(Dp(dx.hypot(dy) * fraction * 2.0 * unit))
                                 .tint(tint)
                                 .rotation(dy.atan2(dx).to_degrees() as f32);

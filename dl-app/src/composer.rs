@@ -4,7 +4,7 @@ use crate::{
     res::I18N,
     settings::default_models,
 };
-use dl_backend::{Actor, Body, FrontendSettings};
+use dl_backend::{Actor, Body, FrontendSettings, SandboxStatus, TerminalMode};
 use std::collections::BTreeMap;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -22,6 +22,7 @@ use tessera_components::{
         text_field::{TextFieldDefaults, TextFieldLineLimit, text_field},
         theme::MaterialTheme,
     },
+    painter::Painter,
     row::row,
 };
 use tessera_foundation::modifier::ModifierExt as _;
@@ -489,14 +490,53 @@ fn constraint_field(model: Model<ComposerModel>, core: Actor, revision: u64) {
         });
 }
 
-/// Who reviews this session's GitHub writes and extra sandbox write permissions.
+/// Select the terminal mode for this session.
 #[tessera]
 fn permission_menu(model: Model<ComposerModel>, core: Actor) {
-    let revision = remember(|| 0_u64);
-    let _ = revision.get();
+    let status = remember(|| read_terminal_mode(core));
+    let updates = remember(crate::host::conversation_updates);
+    tessera_ui::launch_once(async move {
+        let Some((backend, mut updates)) = updates.get() else {
+            return;
+        };
+        let mut last_messages = None;
+        loop {
+            let messages = updates.borrow_and_update().messages;
+            if last_messages != Some(messages)
+                && let Some(backend) = backend.upgrade()
+                && let Ok(backend) = backend.lock()
+                && let Ok(mode) = backend.terminal_mode(core)
+            {
+                last_messages = Some(messages);
+                status.set_if_changed((mode, backend.sandbox_status()));
+            }
+            if updates.changed().await.is_err() {
+                break;
+            }
+        }
+    });
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
-    let auto = with_backend(|b| b.worker_auto_review(core)).unwrap_or(false);
+    let (active, sandbox) = status.get();
+    let available = sandbox == SandboxStatus::Available;
+    let runtime = sandbox != SandboxStatus::RuntimeUnavailable;
+    let can_launch = runtime && (available || active == TerminalMode::FullAccess);
+    let warning = match sandbox {
+        SandboxStatus::Available => None,
+        SandboxStatus::RuntimeUnavailable => Some(("sandbox-runtime-unavailable", None)),
+        SandboxStatus::Unverified(error) => Some(("sandbox-unverified", Some(error))),
+        SandboxStatus::Unavailable(error) => Some(("sandbox-unavailable", Some(error))),
+    };
+    let choose =
+        CallbackWith::new(
+            move |next| match with_backend(|b| b.set_terminal_mode(core, next)) {
+                Ok(()) => {
+                    status.set_if_changed(read_terminal_mode(core));
+                    edit(model, core, |d| d.error = None);
+                }
+                Err(error) => edit(model, core, |d| d.error = Some(error.to_string())),
+            },
+        );
     menu_anchor()
         .controller(menu)
         .window_anchor(anchor)
@@ -505,36 +545,69 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             icon_button()
                 .standard()
                 .round()
-                .icon(if auto {
-                    tessera_components::md3::material_icons::outlined::VERIFIED_USER_SVG
+                .icon(if can_launch {
+                    terminal_mode_icon(active)
                 } else {
-                    tessera_components::md3::material_icons::outlined::SHIELD_SVG
+                    tessera_components::md3::material_icons::outlined::WARNING_SVG.into()
                 })
                 .modifier(Modifier::new().on_layout_coordinates(move |c| {
                     anchor.set_if_changed(c);
                 }))
                 .accessibility_label(I18N.text("sandbox-title"))
-                .accessibility_description(I18N.text(if auto {
-                    "sandbox-auto"
+                .accessibility_description(I18N.text(if !can_launch {
+                    "sandbox-disabled"
                 } else {
-                    "sandbox-manual"
+                    match active {
+                        TerminalMode::Automatic => "sandbox-auto",
+                        TerminalMode::Manual => "sandbox-manual",
+                        TerminalMode::FullAccess => "sandbox-full",
+                    }
                 }))
                 .on_click(move || menu.with_mut(MenuController::toggle));
         })
-        .menu_content(move |_| {
-            for (enabled, label, description) in [
-                (true, "sandbox-auto", "sandbox-auto-help"),
-                (false, "sandbox-manual", "sandbox-manual-help"),
+        .menu_content(move |scope| {
+            if let Some((label, detail)) = &warning {
+                menu_item()
+                    .menu(scope)
+                    .label(I18N.text(label))
+                    .supporting_text_optional(detail.clone())
+                    .enabled(false);
+            }
+            for (mode, label, description) in [
+                (TerminalMode::Automatic, "sandbox-auto", "sandbox-auto-help"),
+                (
+                    TerminalMode::Manual,
+                    "sandbox-manual",
+                    "sandbox-manual-help",
+                ),
+                (
+                    TerminalMode::FullAccess,
+                    "sandbox-full",
+                    "sandbox-full-help",
+                ),
             ] {
-                default_models::menu_choice(menu, I18N.text(label), auto == enabled, move || {
-                    if auto != enabled {
-                        match with_backend(|b| b.set_worker_auto_review(core, enabled)) {
-                            Ok(()) => revision.with_mut(|n| *n = n.wrapping_add(1)),
-                            Err(e) => edit(model, core, |d| d.error = Some(e.to_string())),
-                        }
+                default_models::menu_choice(menu, I18N.text(label), active == mode, move || {
+                    if mode != active {
+                        choose.call(mode);
                     }
                 })
-                .supporting_text(I18N.text(description));
+                .supporting_text(I18N.text(description))
+                .leading_icon(terminal_mode_icon(mode))
+                .enabled(available || (runtime && mode == TerminalMode::FullAccess));
             }
         });
+}
+
+fn terminal_mode_icon(mode: TerminalMode) -> Painter {
+    use crate::res::terminal_modes::{AUTOMATIC_SVG, FULL_ACCESS_SVG, MANUAL_SVG};
+    match mode {
+        TerminalMode::Automatic => AUTOMATIC_SVG,
+        TerminalMode::Manual => MANUAL_SVG,
+        TerminalMode::FullAccess => FULL_ACCESS_SVG,
+    }
+    .into()
+}
+
+fn read_terminal_mode(core: Actor) -> (TerminalMode, SandboxStatus) {
+    with_backend(|b| Ok((b.terminal_mode(core)?, b.sandbox_status()))).unwrap_or_default()
 }

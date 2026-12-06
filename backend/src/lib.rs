@@ -83,7 +83,8 @@ pub use runner::{TitleCompletion, TitleRequest};
 use std::{collections::BTreeMap, path::Path};
 use store::Store;
 pub use terminal::{
-    TerminalOptions, TerminalOutput, TerminalOutputPage, TerminalRevision, TerminalStatus,
+    SandboxStatus, TerminalMode, TerminalOptions, TerminalOutput, TerminalOutputPage,
+    TerminalRevision, TerminalStatus,
 };
 pub use threads::{
     ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,
@@ -313,7 +314,7 @@ impl Backend {
     }
 
     /// Install the trusted command runtime. Every active Session then gets its
-    /// own sandboxed workspace (DL.Terminal.workspace); there is no mode.
+    /// own workspace. Initial native sandbox verification is bounded.
     pub fn configure_terminal(&mut self, options: TerminalOptions) -> Result<()> {
         self.store.configure_terminal(options)?;
         self.runner.stop_terminals();
@@ -348,6 +349,26 @@ impl Backend {
         self.store.set_auto_review(core, enabled)
     }
 
+    pub fn sandbox_status(&self) -> SandboxStatus {
+        self.store
+            .terminal
+            .as_ref()
+            .map(|host| host.sandbox().clone())
+            .unwrap_or_default()
+    }
+
+    pub fn terminal_mode(&self, core: Actor) -> Result<TerminalMode> {
+        self.store.terminal_mode(core)
+    }
+
+    /// Save this Session's terminal mode through a trusted local owner action.
+    pub fn set_terminal_mode(&mut self, core: Actor, mode: TerminalMode) -> Result<()> {
+        if self.store.set_terminal_mode(core, mode)? {
+            self.runner.stop_session_terminals(core);
+        }
+        Ok(())
+    }
+
     /// Retire a Worker in this Session. Existing effects are not rolled back;
     /// native processes receive a stop request only after durability succeeds.
     pub fn delete_worker(&mut self, core: Actor, worker: Actor) -> Result<bool> {
@@ -365,7 +386,7 @@ impl Backend {
                 .store
                 .terminal
                 .as_ref()
-                .is_some_and(|a| a.allows(&self.store.kernel, core))
+                .is_some_and(|_| terminal::Host::active(&self.store.kernel, core))
         {
             self.runner.terminal_output(core)
         } else {
@@ -1185,6 +1206,8 @@ impl Backend {
         let s = &self.store;
         s.foreground
             && (self.runner.terminals_need_fence()
+                || s.terminal_mode_changed
+                || s.terminal.as_ref().is_some_and(|host| host.probe_pending())
                 || (s.kernel.online() && s.device_expiry_due())
                 || s.timer_due()
                 || self.mcp_stdio.needs_pump()
@@ -1223,6 +1246,7 @@ impl Backend {
             return Ok((false, vec![]));
         }
         let n = self.store.kernel.length;
+        self.store.poll_sandbox()?;
         let start = self.cursor;
         if self.store.kernel.online()
             && let Some(r) = self
@@ -1255,8 +1279,10 @@ impl Backend {
             }
             self.cursor += 1;
         }
+        let terminal_mode_changed = std::mem::take(&mut self.store.terminal_mode_changed);
         Ok((
             mcp_changed
+                || terminal_mode_changed
                 || timeline_changed
                 || github_changed
                 || calendar_changed

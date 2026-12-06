@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "43f63b372f8cfff8a33ad036400fb4e7b0110651655a9232ab8821968f4b981d"
+source_sha256 = "c9d990ee752b4d143eba9c7c177279b0efe4413392d5611cf592bd1bdf6e0474"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -142,8 +142,11 @@ contract = "DL.Runtime.verified"
 "src/bin/dl-authority.rs" = ["AgentDeployment.RemoteAuthority.provisioned"]
 "src/notice.rs" = ["AgentIdle.noticeAllowed", "AgentNoticeOutbox.stageIssue", "AgentNoticeOutbox.issueCommit", "AgentNoticeOutbox.deliverLocal"]
 # F19: a note call needs only the host notes switch (Native.authorized). A
-# terminal call needs only an assigned Worker in an active Session
-# (Terminal.authorized). terminal::Host resolves its writable root
+# terminal call needs an assigned Worker in an active Session and a current
+# launch kind. The sandbox probe uses only temporary markers. Confirmed
+# unavailability selects direct access without overwriting the saved mode;
+# a failed sandbox command is never replayed as a direct command.
+# terminal::Host resolves its writable root
 # (Terminal.workspace) using a local SQLite UUID binding (Terminal.assignWorkspace),
 # omitted from portable exports; it adds the launching Worker's own reviewed scopes that
 # still pass the host ceiling (AgentPermission.launchScopes); the runner fences
@@ -158,8 +161,11 @@ contract = "DL.Runtime.verified"
 # and cannot change scope or execute. Legacy write policy rows mean enabled;
 # store init and portable projection preserve them as such. Non-write rows
 # are retired rather than translated into write policies.
-"src/terminal.rs" = ["Terminal.authorized", "Terminal.Binding", "Terminal.WorkspaceId", "Terminal.workspace", "Terminal.assignWorkspace", "Terminal.selectWorkdir", "Terminal.workdirDescription", "Terminal.FeatureSpec.workdirKeepsPolicy", "Terminal.launchPolicy", "Terminal.effect", "Terminal.usable", "Terminal.canInteract", "Terminal.waitMillis", "Terminal.waitDescription", "Terminal.replyReady", "Terminal.canWrite", "Terminal.resultFailed", "Terminal.readWindow", "Terminal.pageBytes", "Terminal.archivePageNoSkip", "Terminal.nextTextCursor", "Terminal.ownerRead", "Terminal.archiveRead", "Terminal.explicitRead", "Terminal.launchArgs", "Terminal.brokerChildArgs", "Terminal.commandPathArgs", "AgentTool.terminalInput", "AgentTool.normalizeTerminalArgs", "AgentTool.terminalArgs", "AgentTool.terminalDispatchable"]
+"src/terminal.rs" = ["Terminal.authorized", "Terminal.Mode", "Terminal.effectiveMode", "Terminal.launchMode", "Terminal.Binding", "Terminal.WorkspaceId", "Terminal.workspace", "Terminal.assignWorkspace", "Terminal.selectWorkdir", "Terminal.workdirDescription", "Terminal.FeatureSpec.workdirKeepsPolicy", "Terminal.launchPolicy", "Terminal.effect", "Terminal.usable", "Terminal.canInteract", "Terminal.waitMillis", "Terminal.waitDescription", "Terminal.replyReady", "Terminal.canWrite", "Terminal.resultFailed", "Terminal.readWindow", "Terminal.pageBytes", "Terminal.archivePageNoSkip", "Terminal.nextTextCursor", "Terminal.ownerRead", "Terminal.archiveRead", "Terminal.explicitRead", "Terminal.launchArgs", "Terminal.brokerChildArgs", "Terminal.commandPathArgs", "AgentTool.terminalInput", "AgentTool.normalizeTerminalArgs", "AgentTool.terminalArgs", "AgentTool.terminalDispatchable"]
 "src/terminal/archive.rs" = ["Terminal.captured", "Terminal.gapNeverExtendsPrefix", "Terminal.ArchiveAssumptions"]
+"src/terminal/probe.rs" = ["Terminal.sandboxAvailable", "Terminal.ModePortAssumptions.fixedProbeDistinguishesWrites"]
+"src/terminal/native_tests.rs" = ["Terminal.ModePortAssumptions.fixedProbeDistinguishesWrites", "Terminal.ModePortAssumptions.directBundleAndTransport", "Terminal.HostWorkdirAssumption", "Terminal.HostCommandAssumption"]
+"../crates/daat-locus-sandbox/src/native.rs" = ["Terminal.Launch", "Terminal.launchMode", "Terminal.ModePortAssumptions.directBundleAndTransport", "Terminal.NativeIo", "Terminal.PlatformAssumptions"]
 "../crates/daat-locus-sandbox/src/lib.rs" = ["Sandbox.Policy", "Sandbox.Plan", "Sandbox.permits", "Sandbox.validInvocation", "Sandbox.compile", "Sandbox.commandEnv"]
 "../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
 "../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
@@ -286,6 +292,6 @@ contract = "DL.Runtime.verified"
 # dispatch. Inference retries use monotonic deadlines on the owned turn; capture
 # abandonment leaves the Router page unconsumed. Neither path retries a tool.
 "src/runner.rs" = ["Adapter.priorTurns", "Adapter.emptyFanOutResult", "Adapter.FanOut", "Invocation.emit", "Runtime.ReactivationSpec", "Native.finalText", "Native.chatStreamEnded", "Native.Completion.after", "Native.resolvedInbox", "Native.correctTool", "Native.maxToolCorrections", "Native.inferenceRetry", "Native.recoveredTool", "AgentNativePermission.afterReview", "AgentNativePermission.latestReview", "AgentRouting.interrupt", "Editing.prompt", "Editing.supersededExcluded", "Editing.noLateActions", "Fork.priorContext", "HeaderTemplate.expand", "ProviderAuth.clientIdentity", "ProviderAuth.inferenceSession", "AgentWatchdog.Recovery.Attempt", "ProviderModels.conversationBudget", "ProviderModels.inputWindow", "ProviderModels.promptWatermark", "ProviderModels.compactionDue", "ProviderModels.overflowRetry", "StreamPreview.interactiveAttempt", "AgentTrace.tracesAttempt"]
-"src/prompts.rs" = ["ProviderModels.defaultPrompt", "ProviderModels.normalizePrompt", "ProviderModels.updatePrompt", "ProviderModels.editablePrompt", "ProviderModels.conversationPromptKind", "ProviderModels.promptProtocol", "ProviderModels.systemPrompt", "ProviderModels.workerCoordination", "ProviderModels.noUnofferedCoordination", "ProviderModels.teamExplanationDoesNotRequireDelegation", "ProviderModels.workerTerminalGuidance", "ProviderModels.bashGuidance", "ProviderModels.connectedCommandGuidance"]
+"src/prompts.rs" = ["ProviderModels.defaultPrompt", "ProviderModels.normalizePrompt", "ProviderModels.updatePrompt", "ProviderModels.editablePrompt", "ProviderModels.conversationPromptKind", "ProviderModels.promptProtocol", "ProviderModels.systemPrompt", "ProviderModels.workerCoordination", "ProviderModels.noUnofferedCoordination", "ProviderModels.teamExplanationDoesNotRequireDelegation", "ProviderModels.workerTerminalGuidance", "ProviderModels.bashGuidance", "ProviderModels.connectedCommandGuidance", "ProviderModels.fullAccessGuidance"]
 "src/config.rs" = ["Adapter.resolveMain", "Native.PlatformAssumptions", "Native.ProviderKind", "ProviderModels.Defaults", "ProviderModels.valid", "ProviderModels.candidate", "ProviderModels.insert", "ProviderModels.add", "ProviderModels.Platform", "ProviderModels.migrateRequestDefaults", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
 "src/lib.rs" = ["Storage.Contract", "SessionModel.Contract", "ActiveSession.obtainCore", "ActiveSession.Contract", "Runtime.sessionFolder", "Runtime.nextSessionId", "Runtime.nextProjectId", "App.Step", "Runtime.View", "Native.previewAttachment", "CollaborationSpec.followRoute", "Editing.Contract", "Editing.activeRequests", "Editing.inputs", "Fork.Contract", "FrontendSettings.read", "FrontendSettings.update", "UserProfile.read", "UserProfile.update", "ProviderAuth.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderProbe.savedAuth", "ProviderProbe.Contract", "ProviderModels.commit", "ProviderModels.setChatBudget", "ProviderModels.Contract"]

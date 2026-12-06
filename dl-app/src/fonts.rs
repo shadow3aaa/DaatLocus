@@ -6,13 +6,15 @@ use tessera_components::{
     md3::text::write_font_system,
     md3::theme::MaterialTheme,
 };
-use tessera_ui::{Color, EntryRegistry, TesseraPackage};
+use tessera_ui::{
+    Color, EntryRegistry, LoadState, RenderSlot, Resource, TesseraPackage, asset::Bytes, remember,
+    tessera,
+};
 use unicode_script::Script;
 
-use crate::res::fonts::NOTOCOLOREMOJI_TTF;
+use crate::res::fonts::{NOTOCOLOREMOJI_TTF, NOTOSANSSC_TTF};
 
 const TEXT: &str = "Noto Sans SC";
-const TEXT_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSansSC.ttf");
 const EMOJI: &str = "Noto Color Emoji";
 
 // Load the emoji asset on emoji/symbol text (including selectors and keycaps),
@@ -46,32 +48,47 @@ impl TesseraPackage for NotoFonts {
             fallback: EMOJI_RANGES,
         }])
         .register(registry);
-
-        // FontAsset::fallback controls *loading*, not family match order. Prefer
-        // the bundled emoji over platform fallbacks such as Segoe UI Emoji.
-        let mut fonts = write_font_system();
-        let locale = fonts.locale().to_owned();
-        let mut db = std::mem::take(fonts.db_mut());
-        // Markdown shapes glyphs directly, without the native text component's
-        // lazy font loader. Install the theme face before any layout can cache a fallback.
-        let installed = db.load_font_source(fontdb::Source::Binary(Arc::new(TEXT_BYTES)));
-        assert!(
-            !installed.is_empty(),
-            "bundled {TEXT} has no supported faces"
-        );
-        let older: Vec<_> = db
-            .faces()
-            .filter(|face| {
-                !installed.contains(&face.id) && face.families.iter().any(|(name, _)| name == TEXT)
-            })
-            .map(|face| face.id)
-            .collect();
-        for id in older {
-            db.remove_face(id);
-        }
-        db.set_sans_serif_family(TEXT);
-        *fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, NotoFallback);
     }
+}
+
+/// Markdown shapes directly, so install the theme face before composing it.
+#[tessera]
+pub(crate) fn with_text_font(child: RenderSlot) {
+    let resource = remember(|| Resource::load(NOTOSANSSC_TTF, Ok));
+    let installed = remember(|| false);
+    if !installed.get() {
+        match resource.with(Resource::get) {
+            LoadState::Loading => return,
+            LoadState::Ready(bytes) => install_text_font(bytes),
+            LoadState::Failed(error) => eprintln!("Could not load bundled {TEXT}: {error}"),
+        }
+        installed.set(true);
+    }
+    child.render();
+}
+
+fn install_text_font(bytes: Bytes) {
+    // FontAsset::fallback controls loading, not family match order.
+    let mut fonts = write_font_system();
+    let locale = fonts.locale().to_owned();
+    let mut db = std::mem::take(fonts.db_mut());
+    let installed = db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));
+    assert!(
+        !installed.is_empty(),
+        "bundled {TEXT} has no supported faces"
+    );
+    let older: Vec<_> = db
+        .faces()
+        .filter(|face| {
+            !installed.contains(&face.id) && face.families.iter().any(|(name, _)| name == TEXT)
+        })
+        .map(|face| face.id)
+        .collect();
+    for id in older {
+        db.remove_face(id);
+    }
+    db.set_sans_serif_family(TEXT);
+    *fonts = FontSystem::new_with_locale_and_db_and_fallback(locale, db, NotoFallback);
 }
 
 struct NotoFallback;

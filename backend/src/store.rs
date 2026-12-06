@@ -64,6 +64,8 @@ pub struct Store {
     config_dir: Option<PathBuf>,
     private_dir: Option<PathBuf>,
     pub terminal: Option<crate::terminal::Host>,
+    pub(crate) terminal_mode_changed: bool,
+    sandbox_reviews_dirty: bool,
     pub config: AppConfig,
     pub(crate) session_reasoning: BTreeMap<Actor, Option<crate::ReasoningBudget>>,
     memory_oauth: BTreeMap<String, OAuthBinding>,
@@ -145,6 +147,11 @@ impl Resources for Boundary<'_> {
     }
 }
 impl Boundary<'_> {
+    fn terminal_launch(&self, core: Actor) -> Option<crate::terminal::Launch> {
+        self.terminal?
+            .launch(crate::permission::terminal_mode(self.db, core).ok()?)
+    }
+
     fn active_worker(&self, core: Actor, worker: Actor) -> bool {
         self.k.workers.get(&worker) == Some(&core)
             && self
@@ -159,7 +166,10 @@ impl Boundary<'_> {
     fn host_permission(&self, core: Actor, worker: Actor, scope: &crate::PermissionScope) -> bool {
         scope.valid()
             && self.active_worker(core, worker)
-            && self.terminal.is_some_and(|host| host.admits(scope))
+            && self.terminal.is_some_and(|host| {
+                self.terminal_launch(core) == Some(crate::terminal::Launch::Sandboxed)
+                    && host.admits(scope)
+            })
     }
 
     /// DL.Native.authorized: the host notes switch, no Worker grant.
@@ -185,7 +195,8 @@ impl Boundary<'_> {
                     {
                         crate::terminal::Host::active(self.k, call.request.core)
                     } else {
-                        host.allows(self.k, call.request.core)
+                        self.terminal_launch(call.request.core).is_some()
+                            && host.allows(self.k, call.request.core)
                     }
                 })),
             _ => Ok(false),
@@ -467,6 +478,8 @@ impl Store {
             config_dir,
             private_dir,
             terminal: None,
+            terminal_mode_changed: false,
+            sandbox_reviews_dirty: false,
             config,
             memory_oauth: BTreeMap::new(),
             frontend_settings,
@@ -484,6 +497,10 @@ impl Store {
             k: &self.kernel,
             terminal: self.terminal.as_ref(),
         }
+    }
+
+    pub(crate) fn terminal_launch(&self, core: Actor) -> Option<crate::terminal::Launch> {
+        self.boundary().terminal_launch(core)
     }
 
     pub(crate) fn can_request_permission(
@@ -566,12 +583,13 @@ impl Store {
         if !self.foreground || !self.active_session(core) {
             return Ok(None);
         }
+        let sandboxed = self.terminal_launch(core) == Some(crate::terminal::Launch::Sandboxed);
         crate::permission::review(
             &mut self.db,
             core,
             id,
             allow,
-            Self::review_ceiling(&self.kernel, self.terminal.as_ref()),
+            Self::review_ceiling(&self.kernel, self.terminal.as_ref().filter(|_| sandboxed)),
         )
     }
 
@@ -608,11 +626,75 @@ impl Store {
             self.foreground && self.kernel.session_records.contains_key(&core),
             "Automatic review policy is unavailable"
         );
-        crate::permission::set_auto_rule(&mut self.db, core, enabled)
+        ensure!(
+            self.terminal
+                .as_ref()
+                .is_none_or(|host| *host.sandbox() == crate::SandboxStatus::Available),
+            "The native sandbox is not available"
+        );
+        crate::permission::set_auto_rule(&mut self.db, core, enabled)?;
+        self.terminal_mode_changed = true;
+        Ok(())
+    }
+
+    pub(crate) fn terminal_mode(&self, core: Actor) -> Result<crate::TerminalMode> {
+        let saved = crate::permission::terminal_mode(&self.db, core)?;
+        Ok(self
+            .terminal
+            .as_ref()
+            .map_or(saved, |host| host.effective_mode(saved)))
+    }
+
+    pub(crate) fn set_terminal_mode(
+        &mut self,
+        core: Actor,
+        mode: crate::TerminalMode,
+    ) -> Result<bool> {
+        use crate::{SandboxStatus, TerminalMode::*};
+        ensure!(
+            self.foreground
+                && self.active_session(core)
+                && matches!(
+                    self.execution_controller(),
+                    crate::ExecutionController::Local(_)
+                ),
+            "Terminal mode can only be changed by the local owner of an active Session"
+        );
+        let host = self
+            .terminal
+            .as_ref()
+            .context("Terminal runtime is unavailable")?;
+        ensure!(
+            mode == FullAccess || *host.sandbox() == SandboxStatus::Available,
+            "The native sandbox is not available"
+        );
+        let old = self.terminal_launch(core);
+        crate::permission::set_terminal_mode(&mut self.db, core, mode)?;
+        self.terminal_mode_changed = true;
+        Ok(old != self.terminal_launch(core))
+    }
+
+    pub(crate) fn poll_sandbox(&mut self) -> Result<()> {
+        if let Some(host) = &mut self.terminal
+            && host.poll_probe()
+        {
+            self.sandbox_reviews_dirty = *host.sandbox() != crate::SandboxStatus::Available;
+            self.terminal_mode_changed = true;
+        }
+        if self.sandbox_reviews_dirty {
+            crate::permission::close_pending(&mut self.db, None)?;
+            self.sandbox_reviews_dirty = false;
+        }
+        Ok(())
     }
 
     pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {
-        if !self.idle_writer() {
+        if !self.idle_writer()
+            || !self
+                .terminal
+                .as_ref()
+                .is_some_and(|host| *host.sandbox() == crate::SandboxStatus::Available)
+        {
             return Ok(None);
         }
         crate::permission::next_auto(&self.db, |core| self.active_session(core))
@@ -623,14 +705,20 @@ impl Store {
         core: Actor,
         id: u64,
     ) -> Result<Option<crate::permission::AutoTicket>> {
-        if !self.idle_writer() || !self.active_session(core) {
+        if !self.idle_writer()
+            || !self.active_session(core)
+            || self.terminal_launch(core) != Some(crate::terminal::Launch::Sandboxed)
+        {
             return Ok(None);
         }
         crate::permission::claim_auto(&mut self.db, core, id, self.generation)
     }
 
     pub(crate) fn can_offer_auto_review(&self, app: &crate::PermissionApplication) -> bool {
-        app.current_tool() && Self::review_ceiling(&self.kernel, self.terminal.as_ref())(app)
+        app.current_tool()
+            && self
+                .boundary()
+                .host_permission(app.session, app.worker, &app.scope)
     }
 
     pub(crate) fn settle_auto_review(
@@ -642,7 +730,10 @@ impl Store {
             return Ok(());
         }
         let online = self.kernel.online();
-        let host_allows = Self::review_ceiling(&self.kernel, self.terminal.as_ref());
+        let sandboxed = self.terminal_launch(ticket.original.session)
+            == Some(crate::terminal::Launch::Sandboxed);
+        let host_allows =
+            Self::review_ceiling(&self.kernel, self.terminal.as_ref().filter(|_| sandboxed));
         crate::permission::settle_auto(&mut self.db, ticket, advice, |app| {
             online && host_allows(app)
         })
@@ -1559,10 +1650,10 @@ impl Store {
     }
 
     pub fn configure_terminal(&mut self, options: crate::TerminalOptions) -> Result<()> {
-        self.terminal = Some(crate::terminal::Host::new(
-            options,
-            self.private_dir.as_deref(),
-        )?);
+        let host = crate::terminal::Host::new(options, self.private_dir.as_deref())?;
+        self.sandbox_reviews_dirty = *host.sandbox() != crate::SandboxStatus::Available;
+        self.terminal_mode_changed = true;
+        self.terminal = Some(host);
         Ok(())
     }
     pub fn save_config(&mut self, mut config: AppConfig) -> Result<()> {

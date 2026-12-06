@@ -69,10 +69,82 @@ def canWrite (phase : Phase) (tty outstanding : Bool) : Bool :=
   tty && !outstanding && (phase == .starting || phase == .running)
 
 /-- Captured `owner` is supplied by the local executor, never by model text.
-    `active` means the conversation is active. There is no enable switch,
-    mode or grant: the per-Session sandbox workspace is the boundary. Only
-    assigned workers may use tools. -/
+    Only assigned workers in an active Session may use tools. -/
 def authorized (worker active : Bool) : Bool := worker && active
+
+inductive Mode where | automatic | manual | fullAccess
+  deriving DecidableEq
+
+inductive Launch where | sandboxed | direct
+  deriving DecidableEq
+
+/-- Probe only fixed, application-owned temporary objects. The outside
+    marker must be writable by the host and readable by the workload, which
+    must write the inside marker, reject the outside write and exit normally.
+    The host also verifies both marker contents after exit. -/
+def sandboxAvailable (hostWrite outsideRead insideWrite outsideDenied unchanged exited : Bool) : Bool :=
+  hostWrite && outsideRead && insideWrite && outsideDenied && unchanged && exited
+
+/-- All three modes use the same Session preference. Confirmed absence of a
+    usable sandbox overrides the effective mode, not the saved preference.
+    An inconclusive probe is not confirmed unavailability. -/
+def effectiveMode (confirmedUnavailable : Bool) (saved : Option Mode) : Mode :=
+  if confirmedUnavailable then .fullAccess else saved.getD .automatic
+
+def launchMode (runtime sandboxReady : Bool) (mode : Mode) : Option Launch :=
+  if !runtime then none else
+  match mode with
+  | .fullAccess => some .direct
+  | .automatic | .manual => if sandboxReady then some .sandboxed else none
+
+def permissionReview (runtime sandboxReady : Bool) (mode : Mode) : Bool :=
+  launchMode runtime sandboxReady mode == some .sandboxed
+
+def automaticReview (runtime sandboxReady : Bool) (mode : Mode) : Bool :=
+  permissionReview runtime sandboxReady mode && mode == .automatic
+
+def settingAllowed (localOwner runtime sandboxReady : Bool) (mode : Mode) : Bool :=
+  localOwner && (launchMode runtime sandboxReady mode).isSome
+
+/-- Recheck the offered launch kind before issue. A native error never changes
+    the dispatch for this call. A potentially systemic startup error triggers
+    a fresh fixed sandbox probe, not a replay; revoke affected live handles
+    on a launch-kind change (or confirmed sandbox failure). Archived reads are
+    still scoped to the same owner and do not dispatch a process. Pending extra
+    write reviews stop without a grant when their sandbox is disabled. -/
+def offeredLaunch (offered current : Option Launch) : Option Launch :=
+  if offered == current then current else none
+
+structure ModeFeatures : Prop where
+  sandboxEvidence : ∀ host read inside denied unchanged exited,
+    sandboxAvailable host read inside denied unchanged exited = true → denied = true ∧ unchanged = true
+  directRequiresModeOrConfirmed : ∀ saved runtime ready,
+    launchMode runtime ready (effectiveMode false saved) = some .direct → saved = some .fullAccess
+  noUnverifiedFallback : ∀ mode runtime,
+    mode ≠ .fullAccess → launchMode runtime false mode = none
+  defaultAutomatic : effectiveMode false none = .automatic
+  allSessionsWithoutSandbox : ∀ saved, effectiveMode true saved = .fullAccess
+  fullNeverReviews : ∀ runtime ready, permissionReview runtime ready .fullAccess = false
+  onlyLocalCanSelect : ∀ runtime ready mode, settingAllowed false runtime ready mode = false
+  changedOfferRefuses : ∀ offered current, offered ≠ current → offeredLaunch offered current = none
+
+theorem modesVerified : ModeFeatures := by
+  constructor
+  · intro host read inside denied unchanged exited ok
+    cases denied <;> cases unchanged <;> simp_all [sandboxAvailable]
+  · intro saved runtime ready
+    cases saved with
+    | none => cases runtime <;> cases ready <;> decide
+    | some mode => cases mode <;> cases runtime <;> cases ready <;> decide
+  · intro mode runtime restricted
+    cases mode <;> cases runtime <;> simp_all [launchMode]
+  · rfl
+  · intro saved; rfl
+  · intro runtime ready
+    cases runtime <;> rfl
+  · intros; rfl
+  · intro offered current changed
+    simp [offeredLaunch, changed]
 
 /-- Each active Session has one writable workspace root: its project folder,
     or else a directory reserved for that Session under the host's general
@@ -120,7 +192,7 @@ def selectWorkdir (root : String) (join : String → String → String) : Option
   | some .ambiguous => none
 
 def workdirDescription : String :=
-  "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory accessible under the current sandbox policy. This does not change write permissions."
+  "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory. This does not change write permissions."
 
 def withinLiveLineage (cancelled : List Bool) : Bool := !cancelled.any id
 
@@ -232,7 +304,10 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
     the shell prepends its own bundle
    to the forwarded PATH in native search order. Scoped device launches still
    use only the bundle initially. Source is a single operand, never an option.
-   No plain or alternate executable launch is tried.
+    Only the effective full-access mode launches the same bundle as the app's
+    OS user, without changing connector or device privileges or inheriting
+    additional environment variables. A failed sandbox launch is never retried
+    as a direct launch. Full access is not a security boundary.
 
    Each successful Issue is allowed one dispatch, outside the single writer.
     Output is written as bytes in observed stdout/stderr order, in a private
@@ -253,8 +328,8 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
     not expose an interactive archive ID. Old IDs are never rebound. Suspend, changes
    to the admitted conversation and cancellation of any job in the launch's
    ancestry fence the handle and request stop. Missing owner jobs fail closed.
-   Ordinary pipe launches have closed stdin; PTY launches require native
-   terminal transport under the same sandbox and never downgrade. Empty input
+    Ordinary pipe launches have closed stdin; PTY launches require native
+    terminal transport under the selected launch mode and never downgrade. Empty input
    polls without writing. Nonempty input is bounded (8 KiB) and submitted
    at most once, serialized per process, and a write is not a new spawn.
    A busy interaction is refused. A per-process writer accepts at most one
@@ -279,6 +354,7 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    No replay of a registered call. -/
 
 structure FeatureSpec (port : Sandbox.NativePort) : Prop where
+  modes : ModeFeatures
   isolatedLaunch : ∀ host p cmd handle, Sandbox.Open port host p cmd handle →
     ∃ e, Sandbox.engineFor host = some e
   nativeFailureStops : ∀ host p cmd plan handle, Sandbox.compile host p cmd = .ok plan →
@@ -379,9 +455,21 @@ structure HostWorkdirAssumption where
   observed : Bool → Prop
   readOnlyStartup : ∀ tty, observed tty
 
+/-- Native host probes can distinguish a working write boundary from a shell
+    that runs but can also modify a host-writable sibling marker. Direct mode
+    uses the same bundled shell and terminal transport with no sandbox policy. -/
+structure ModePort where
+  probePassed : Prop
+  fixedWriteBoundary : Prop
+  directObserved : Bool → Prop
+
+structure ModePortAssumptions (port : ModePort) : Prop where
+  fixedProbeDistinguishesWrites : port.probePassed ↔ port.fixedWriteBoundary
+  directBundleAndTransport : ∀ tty, port.directObserved tty
+
 theorem verified (port : Sandbox.NativePort) (sandbox : Sandbox.FeatureSpec port)
     (commands : CommandRuntime.FeatureSpec) : FeatureSpec port := by
-  refine ⟨sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
+  refine ⟨modesVerified, sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
     fun s o => sandbox.stopNotExit .cancel o (by decide) s, ?_, fun _ => rfl, rfl,
     ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_,
     exitIsObservation, failedSubmissionIsError, fun _ _ _ _ _ _ => Sandbox.samePolicy,

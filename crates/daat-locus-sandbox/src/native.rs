@@ -1,5 +1,5 @@
-use crate::{Plan, Process, Transport};
-use std::{io, path::PathBuf};
+use crate::{Invocation, Plan, Process, Transport};
+use std::{io, path::PathBuf, process::Command};
 
 #[cfg(target_os = "linux")]
 #[path = "namespace.rs"]
@@ -36,14 +36,54 @@ pub(crate) fn launch(plan: &Plan, transport: Transport) -> io::Result<Box<dyn Pr
     }
 }
 
+pub(crate) fn direct(invocation: Invocation, transport: Transport) -> io::Result<Box<dyn Process>> {
+    if !invocation.executable.is_absolute() || !invocation.directory.is_absolute() {
+        return Err(crate::invalid(
+            "Direct terminal requires absolute launch paths",
+        ));
+    }
+    let mut command = Command::new(invocation.executable);
+    command
+        .current_dir(invocation.directory)
+        .args(invocation.args)
+        .env_clear()
+        .envs(crate::command_env());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: the bundled broker creates the pseudoconsole itself.
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if transport != Transport::Pty {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let process = start(command, transport)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let process = {
+        let mut process = process;
+        process.3 = true;
+        process
+    };
+    Ok(Box::new(process))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn supervised(
-    mut helper: std::process::Command,
-    transport: Transport,
-) -> io::Result<Box<dyn Process>> {
+pub(crate) fn supervised(helper: Command, transport: Transport) -> io::Result<Box<dyn Process>> {
+    Ok(Box::new(start(helper, transport)?))
+}
+
+fn start(mut helper: std::process::Command, transport: Transport) -> io::Result<Supervisor> {
     use std::process::Stdio;
     if transport == Transport::Pty {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         return unix_pty(helper);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Native PTY unavailable",
+        ));
     }
     let child = helper
         .stdin(if transport == Transport::BrokerPipes {
@@ -54,18 +94,24 @@ pub(crate) fn supervised(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    Ok(Box::new(UnixSupervisor(child, None, None)))
+    Ok(Supervisor(
+        child,
+        None,
+        None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        false,
+    ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct UnixSupervisor(
+struct Supervisor(
     std::process::Child,
     Option<crate::Output>,
     Option<crate::Input>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] bool,
 );
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unix_pty(mut command: std::process::Command) -> io::Result<Box<dyn Process>> {
+fn unix_pty(mut command: std::process::Command) -> io::Result<Supervisor> {
     use std::{os::unix::process::CommandExt, process::Stdio};
     let (master, slave) = pty_endpoints()?;
     let input = master.try_clone()?;
@@ -82,11 +128,12 @@ fn unix_pty(mut command: std::process::Command) -> io::Result<Box<dyn Process>> 
         });
     }
     let child = command.spawn()?;
-    Ok(Box::new(UnixSupervisor(
+    Ok(Supervisor(
         child,
         Some(Box::new(PtyReader(master))),
         Some(Box::new(input)),
-    )))
+        false,
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -149,24 +196,33 @@ impl io::Read for PtyReader {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Process for UnixSupervisor {
+impl Process for Supervisor {
     fn poll(&mut self) -> io::Result<Option<crate::Exit>> {
-        use std::os::unix::process::ExitStatusExt;
         self.0
             .try_wait()?
             .map(|s| {
                 if let Some(code) = s.code() {
                     return Ok(crate::Exit::Code(code));
                 }
-                s.signal().map(crate::Exit::Signal).ok_or_else(|| {
-                    io::Error::other("Native supervisor did not report an exit code or signal")
-                })
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(signal) = s.signal() {
+                        return Ok(crate::Exit::Signal(signal));
+                    }
+                }
+                Err(io::Error::other(
+                    "Native supervisor did not report an exit code or signal",
+                ))
             })
             .transpose()
     }
 
     fn stop(&mut self) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.3 && unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
         self.0.kill()
     }
 
@@ -187,8 +243,7 @@ impl Process for UnixSupervisor {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl Drop for UnixSupervisor {
+impl Drop for Supervisor {
     fn drop(&mut self) {
         // Reap independently of the caller only if an exit was not observed.
         if !matches!(self.0.try_wait(), Ok(Some(_))) {

@@ -210,6 +210,29 @@ impl Fixture {
     }
 }
 
+#[test]
+#[ignore = "requires native terminal transport and a built DL_TEST_BASH_IMAGE"]
+fn startup_probe_and_full_access_use_native_terminal() {
+    // DL.Terminal.ModePortAssumptions: the production probe must classify a
+    // working native write boundary; direct pipes/PTY must run the same bundle.
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.store.terminal.as_ref().unwrap().sandbox(),
+        &SandboxStatus::Available
+    );
+    fixture
+        .store
+        .set_terminal_mode(CORE, TerminalMode::FullAccess)
+        .unwrap();
+    let sibling = fixture._root.path().join("outside.txt");
+    for tty in [false, true] {
+        fs::write(&sibling, "original").unwrap();
+        let reply = fixture.call("bash", json!({"cmd":"printf 'direct-fixture' > ../outside.txt && printf 'direct-ok'", "tty":tty, "yield_time_ms":5000}));
+        assert_eq!(reply["exit_code"], 0, "{reply}");
+        assert_eq!(fs::read_to_string(&sibling).unwrap(), "direct-fixture");
+    }
+}
+
 fn observe<T>(mut poll: impl FnMut() -> Option<T>) -> T {
     let until = Instant::now() + OBSERVATION_TIMEOUT;
     loop {

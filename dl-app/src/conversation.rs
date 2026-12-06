@@ -798,13 +798,18 @@ mod tests {
     #[tessera_ui::entry]
     fn italic_heading_entry() -> EntryPoint {
         EntryPoint::new(|| {
-            material_theme()
-                .theme(|| {
-                    crate::fonts::theme(dl_backend::FrontendSettings::default().monet_seed, false)
-                })
-                .child(|| {
-                    core_message("# Foo *bar*\n\n# Foo *bar*\u{3000}X".into());
-                });
+            crate::fonts::with_text_font(|| {
+                material_theme()
+                    .theme(|| {
+                        crate::fonts::theme(
+                            dl_backend::FrontendSettings::default().monet_seed,
+                            false,
+                        )
+                    })
+                    .child(|| {
+                        core_message("# Foo *bar*\n\n# Foo *bar*\u{3000}X".into());
+                    });
+            });
         })
         .package(ComponentsPackage)
         .package(crate::fonts::NotoFonts)
