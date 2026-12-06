@@ -313,6 +313,7 @@ fn confined_pty_relays_native_input_and_bundle_output() {
         test "$word" = relay-fixture || exit 41
         command tty -s || exit 42
         command cat input.txt | command rg -F inside-fixture || exit 43
+        printf 'skip\nGREPlive\n' | grep -iEn 'greplive|other' | command head -n 1 || exit 47
         command cat ../../outside.txt || exit 44
         (printf changed > ../../outside.txt) && exit 45
         printf written > created.txt || exit 46
@@ -333,6 +334,7 @@ fn confined_pty_relays_native_input_and_bundle_output() {
     let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
     assert!(
         out.output.contains("inside-fixture")
+            && out.output.contains("2:GREPlive")
             && out.output.contains("native-input:relay-fixture")
             && out.output.contains("outside-fixture"),
         "{out:?}"

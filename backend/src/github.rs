@@ -19,7 +19,6 @@ use ureq::http::HeaderValue;
 
 pub(crate) mod api;
 pub(crate) mod automation;
-pub(crate) mod comment;
 pub(crate) mod login;
 pub(crate) mod read;
 pub(crate) mod search;
@@ -121,7 +120,7 @@ impl Binding {
                 },
                 source_id: "github-object".into(),
                 thread: None,
-                channel: Channel::PullComment,
+                channel: Channel::Conversation,
                 content: serde_json::to_string(&row.body)?,
                 links: Vec::new(),
                 changes_goal: false,
@@ -154,8 +153,6 @@ pub(super) struct Route {
 #[derive(Default)]
 pub(crate) struct Github {
     pub(super) routes: BTreeMap<(Actor, u64), Route>,
-    comments: comment::Runner,
-    writes: write::Runner,
     account: Option<Account>,
     automations: automation::Runner,
 }
@@ -393,12 +390,9 @@ impl Github {
     }
 
     pub(crate) fn needs_pump(&self) -> bool {
-        self.comments.needs_pump()
-            || self.writes.busy()
-            || self
-                .routes
-                .values()
-                .any(|route| matches!(route.status, GithubPollStatus::Running))
+        self.routes
+            .values()
+            .any(|route| matches!(route.status, GithubPollStatus::Running))
     }
 
     pub(crate) fn automations_due(&self, s: &Store) -> bool {
@@ -441,9 +435,8 @@ impl Github {
 
     pub(crate) fn pump(&mut self, s: &mut Store) -> Result<bool> {
         let changed = self.pump_polls(s)?;
-        let comments = self.comments.pump(s, &self.routes)?;
         let automations = self.automations.pump(s, self.account.as_ref())?;
-        Ok(self.writes.pump(s)? || comments || changed || automations)
+        Ok(changed || automations)
     }
 }
 

@@ -1,15 +1,11 @@
 //! Lease-authenticated control plane. Only the authority host owns the SQLite
 //! file and execution adapters; the wire never accepts raw facts or receipts.
-use crate::agent_routing::{
-    ActionKey, ActionStage, Channel, ConversationNotice, Decision, Notice, NoticeDelivery,
-    notice_cursor_allowed,
-};
+use crate::agent_routing::{ActionKey, ConversationNotice, notice_cursor_allowed};
 use crate::device_daemon as device;
 use crate::watchdog;
 use crate::{
-    Actor, AppConfig, Backend, ExecutionController, ExecutionLease, GithubCommentProgress,
-    GithubCommentTarget, PermissionApplication, Phase, Request, Session, SessionBinding,
-    store::Store,
+    Actor, AppConfig, Backend, ExecutionController, ExecutionLease, PermissionApplication, Phase,
+    Request, Session, SessionBinding, store::Store,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -91,27 +87,6 @@ pub enum Command {
     GithubPollStatus {
         core: Actor,
         connection: u64,
-    },
-    GithubCommentHead {
-        core: Actor,
-    },
-    ApproveGithubComment {
-        core: Actor,
-        key: ActionKey,
-        target: GithubCommentTarget,
-        text: String,
-    },
-    StartGithubComment {
-        core: Actor,
-        key: ActionKey,
-    },
-    AdvanceGithubComment {
-        core: Actor,
-        key: ActionKey,
-    },
-    GithubCommentStatus {
-        core: Actor,
-        key: ActionKey,
     },
     /// A byte-limited page can be short. For positive limits, continue from
     /// the last returned key until an empty page or an explicit oversized row.
@@ -224,22 +199,6 @@ pub enum Reply {
     GithubPollStatus {
         status: Option<crate::GithubPollStatus>,
     },
-    GithubCommentHead {
-        draft: Option<GithubCommentDraft>,
-    },
-    GithubCommentApproved {
-        approved: bool,
-    },
-    GithubCommentStarted {
-        started: bool,
-    },
-    GithubCommentAdvanced {
-        changed: bool,
-    },
-    GithubCommentStatus {
-        delivery: Option<NoticeDelivery>,
-        progress: Option<GithubCommentProgress>,
-    },
     ConversationNotices {
         rows: Vec<ConversationNotice>,
     },
@@ -291,13 +250,6 @@ pub enum Reply {
     WatchdogAlerts {
         actions: Vec<watchdog::Action>,
     },
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct GithubCommentDraft {
-    pub key: ActionKey,
-    pub kind: Notice,
-    pub text: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -724,16 +676,12 @@ fn apply(backend: &mut Backend, request: WireRequest) -> Result<Reply> {
     // Called only inside the request's verified durable lease scope. Keep
     // reads and reviews out of the fallback that can activate the writer.
     let owner_scope = match &request.command {
-        WorkerPermissionReviews { core, .. }
-        | GithubCommentHead { core }
-        | ConversationNotices { core, .. } => Some((*core, *core, false)),
+        WorkerPermissionReviews { core, .. } | ConversationNotices { core, .. } => {
+            Some((*core, *core, false))
+        }
         ReviewWorkerPermission { core, .. }
         | SetWorkerAutoReview { core, .. }
         | DeleteWorker { core, .. } => Some((*core, *core, true)),
-        GithubCommentStatus { core, key } => Some((*core, key.core, false)),
-        ApproveGithubComment { core, key, .. }
-        | StartGithubComment { core, key }
-        | AdvanceGithubComment { core, key } => Some((*core, key.core, true)),
         _ => None,
     };
     if let Some((core, target, needs_writer)) = owner_scope {
@@ -768,53 +716,6 @@ fn apply(backend: &mut Backend, request: WireRequest) -> Result<Reply> {
         DeleteWorker { core, worker } => Reply::WorkerDeleted {
             deleted: backend.delete_worker(core, worker)?,
         },
-        GithubCommentHead { core } => Reply::GithubCommentHead {
-            draft: backend
-                .agent_router(core)
-                .head_action()?
-                .and_then(|row| match row.decision {
-                    Decision::Tell {
-                        kind,
-                        channel: Channel::PullComment,
-                        text,
-                    } if row.key.core == core
-                        && row.stage == ActionStage::Pending
-                        && row.issued_at.is_none()
-                        && kind != Notice::Progress
-                        && (1..=4096).contains(&text.len()) =>
-                    {
-                        Some(GithubCommentDraft {
-                            key: row.key,
-                            kind,
-                            text,
-                        })
-                    }
-                    _ => None,
-                }),
-        },
-        ApproveGithubComment {
-            core,
-            key,
-            target,
-            text,
-        } => Reply::GithubCommentApproved {
-            approved: backend.approve_github_comment(core, key, target, &text)?,
-        },
-        StartGithubComment { core, key } => Reply::GithubCommentStarted {
-            started: backend.start_github_comment(core, key)?,
-        },
-        AdvanceGithubComment { core, key } => Reply::GithubCommentAdvanced {
-            changed: backend
-                .github
-                .advance_comment(&mut backend.store, core, key)?,
-        },
-        GithubCommentStatus { core, key } => {
-            let delivery = backend.agent_router(core).pull_comment_delivery(key)?;
-            let progress = delivery
-                .as_ref()
-                .and_then(|_| backend.github_comment_progress(core, key));
-            Reply::GithubCommentStatus { delivery, progress }
-        }
         GithubPollStatus { core, connection } => {
             backend.github.pump_polls(&mut backend.store)?;
             Reply::GithubPollStatus {

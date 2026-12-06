@@ -77,10 +77,6 @@ enum RowKey {
     Core(u64, usize),
     Notice(u64, u32),
     Request(u64),
-    Comment(u64, u32),
-    GithubWrite(u64),
-    GithubWriteControls,
-    GithubWriteNavigation,
     Status(u64),
     End,
 }
@@ -282,22 +278,10 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         with_backend(|backend| Ok(crate::agent_activity::activity(backend, core)))
             .unwrap_or_default()
     });
-    let github = remember(|| {
-        let mut pager = crate::agent_activity::GithubPager::default();
-        let _ = with_backend(|backend| {
-            pager.refresh(backend, core);
-            Ok(())
-        });
-        pager
-    });
     let activity_changed = Callback::new(move || {
-        let mut pager = github.get();
-        if let Ok(next) = with_backend(|backend| {
-            pager.refresh(backend, core);
-            Ok(crate::agent_activity::activity(backend, core))
-        }) {
+        if let Ok(next) = with_backend(|backend| Ok(crate::agent_activity::activity(backend, core)))
+        {
             activity.set(next);
-            github.set(pager);
         }
     });
     let updates = remember(conversation_updates);
@@ -312,7 +296,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                 let Some(backend) = backend.upgrade() else {
                     break;
                 };
-                let Ok(mut backend) = backend.lock() else {
+                let Ok(backend) = backend.lock() else {
                     break;
                 };
                 if previous.is_none_or(|old: crate::host::ConversationRevision| {
@@ -334,8 +318,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                         fresh.set(Arc::new(added));
                     }
                     history.set(next);
-                    activity.set(crate::agent_activity::activity(&mut backend, core));
-                    github.with_mut(|pager| pager.refresh(&backend, core));
+                    activity.set(crate::agent_activity::activity(&backend, core));
                 }
                 if previous.is_none_or(|old| {
                     old.preview != revision.preview || old.messages != revision.messages
@@ -438,8 +421,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
             let streamed =
                 previews.with(|p| p.values().map(|(a, t)| a.len() + t.len()).sum::<usize>());
-            let extra = activity
-                .with(|a| a.notices.len() + a.requests.len() + usize::from(a.comment.is_some()));
+            let extra = activity.with(|a| a.notices.len() + a.requests.len());
             let signature = (rows, streamed, extra);
             if shown.get() != signature {
                 shown.set(signature);
@@ -565,47 +547,6 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     });
                 },
             );
-            if let Some(draft) = current.comment.clone() {
-                list.item_with_key(
-                    RowKey::Comment(draft.key.batch, draft.key.index),
-                    move || {
-                        let draft = draft.clone();
-                        conversation_content(move || {
-                            crate::agent_activity::comment_row(
-                                core,
-                                draft.clone(),
-                                activity_changed,
-                            );
-                        });
-                    },
-                );
-            }
-            list.item_with_key(RowKey::GithubWriteControls, move || {
-                conversation_content(move || {
-                    crate::agent_activity::github_page_controls(core, github)
-                });
-            });
-            let writes = github.with(|p| p.page.clone());
-            let keys = writes.clone();
-            list.items_with_key(
-                writes.drafts.len(),
-                move |i| RowKey::GithubWrite(keys.drafts[i].id),
-                move |i| {
-                    let draft = writes.drafts[i].clone();
-                    conversation_content(move || {
-                        crate::agent_activity::github_write_row(
-                            core,
-                            draft.clone(),
-                            activity_changed,
-                        );
-                    });
-                },
-            );
-            list.item_with_key(RowKey::GithubWriteNavigation, move || {
-                conversation_content(move || {
-                    crate::agent_activity::github_page_navigation(core, github)
-                });
-            });
             list.item_with_key(RowKey::End, move || {
                 bottom_sentinel(scroll, viewport, footer_height, follow);
             });

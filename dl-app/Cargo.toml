@@ -26,6 +26,7 @@ tessera-ui.workspace = true
 tessera-components.workspace = true
 cosmic-text.workspace = true
 unicode-script = "0.5"
+unicode-segmentation = "1"
 tessera-foundation.workspace = true
 tessera-i18n.workspace = true
 sys-locale = "0.3"

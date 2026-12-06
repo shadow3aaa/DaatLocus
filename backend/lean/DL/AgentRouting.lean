@@ -11,7 +11,7 @@ inductive Source where
   | timer (schedule : Nat) | worker (actor : Actor)
   deriving DecidableEq
 
-inductive Channel where | conversation | im | email | pullComment
+inductive Channel where | conversation | im | email
   deriving DecidableEq
 
 inductive Notice where | progress | ready | decision | blocked
@@ -245,7 +245,7 @@ def begin (s : Router) : Option (Router × Batch) :=
 def proactive (n : Notice) : Bool := n != .progress
 
 def Channel.deliverable : Channel → Bool
-  | .conversation | .pullComment => true
+  | .conversation => true
   | .im | .email => false
 
 def allowedDecision (d : Thread.Directory) (ts : Thread.State) (core : Actor) (reactive : Bool) : Decision → Bool
@@ -405,12 +405,11 @@ def teamCall (s : Team) (member : Nat) (c : AgentTool.Call) : Option AgentTool.C
 def stopAllowed (p : Policy) (e : Trigger) (target : Request) : Bool :=
   priority e && accepted p e && e.core == target.core
 
-inductive Style where | concise | conversational | technical
+inductive Style where | concise | conversational
   deriving DecidableEq
 
 def style : Channel → Style
   | .im => .concise
-  | .pullComment => .technical
   | _ => .conversational
 
 /-- Optimistic conflict check only for resources with a trustworthy revision

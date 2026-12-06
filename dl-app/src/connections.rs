@@ -74,13 +74,6 @@ pub(crate) fn load() -> Result<BTreeMap<Actor, SessionConnections>> {
     }
 }
 
-pub(crate) fn session(core: Actor) -> SessionConnections {
-    load()
-        .ok()
-        .and_then(|mut all| all.remove(&core))
-        .unwrap_or_default()
-}
-
 fn account(_core: Actor, kind: Secret) -> String {
     format!("global-{}", kind.name())
 }
@@ -339,37 +332,6 @@ fn connect_github(backend: &mut Backend, core: Actor, route: &GithubRoute) -> Re
             webhook_secret: None,
         },
     )
-}
-
-/// The numeric ID of PR `number` in the Session's repository. Blocking.
-pub(crate) fn resolve_pull(route: &GithubRoute, number: u64) -> Result<u64> {
-    let token = github_token()?;
-    let mut request = github_client()
-        .get(&format!(
-            "{GITHUB_API}/repos/{}/{}/pulls/{number}",
-            route.owner, route.repo
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "DaatLocus");
-    if let Some(token) = token {
-        request = request.header("Authorization", &format!("Bearer {token}"));
-    }
-    let body: serde_json::Value = request.call()?.body_mut().read_json()?;
-    body["id"].as_u64().context("GitHub did not return a PR ID")
-}
-
-pub(crate) fn comment_target(
-    route: &GithubRoute,
-    pull: u64,
-    object: u64,
-) -> dl_backend::GithubCommentTarget {
-    dl_backend::GithubCommentTarget {
-        connection: GITHUB_CONNECTION,
-        instance: GITHUB_INSTANCE,
-        repository: route.repository,
-        pull,
-        object,
-    }
 }
 
 fn unix_seconds() -> u64 {

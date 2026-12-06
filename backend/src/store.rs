@@ -66,7 +66,6 @@ pub struct Store {
     pub terminal: Option<crate::terminal::Host>,
     pub config: AppConfig,
     pub(crate) session_reasoning: BTreeMap<Actor, Option<crate::ReasoningBudget>>,
-    review_revisions: BTreeMap<Actor, u64>,
     memory_oauth: BTreeMap<String, OAuthBinding>,
     pub frontend_settings: FrontendSettings,
     pub user_profile: UserProfile,
@@ -378,8 +377,6 @@ impl Store {
         tx.execute_batch(crate::github::automation::SCHEMA)?;
         tx.execute_batch(crate::github::read::SCHEMA)?;
         crate::github::login::init(&tx)?;
-        tx.execute_batch(crate::github::comment::SCHEMA)?;
-        tx.execute_batch(crate::github::write::SCHEMA)?;
         tx.execute_batch(crate::device_daemon::SCHEMA)?;
         tx.execute_batch(crate::watchdog::SCHEMA)?;
         crate::team::init(&tx)?;
@@ -479,7 +476,6 @@ impl Store {
             foreground: false,
             volatile: Vec::new(),
             session_reasoning: BTreeMap::new(),
-            review_revisions: BTreeMap::new(),
         })
     }
     pub fn boundary(&self) -> Boundary<'_> {
@@ -612,60 +608,7 @@ impl Store {
             self.foreground && self.kernel.session_records.contains_key(&core),
             "Automatic review policy is unavailable"
         );
-        let changed = crate::permission::auto_review_enabled(&self.db, core)? != enabled;
-        crate::permission::set_auto_rule(&mut self.db, core, enabled)?;
-        if changed {
-            let revision = self.review_revisions.entry(core).or_default();
-            *revision = revision.wrapping_add(1);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn review_revision(&self, core: Actor) -> u64 {
-        self.review_revisions
-            .get(&core)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Only a submitted Owner message, not timer or connector text, can authorize an auto-review.
-    pub(crate) fn github_review_input(
-        &self,
-        request: &Request,
-    ) -> Result<Option<Vec<crate::Body>>> {
-        let root = Request::root(request.core, request.key);
-        let Some(fact) = root
-            .key
-            .checked_add(1)
-            .and_then(|id| i64::try_from(id).ok())
-        else {
-            return Ok(None);
-        };
-        let raw: Option<String> = self
-            .db
-            .query_row("SELECT body FROM facts WHERE id=?1", [fact], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if let Some(raw) = raw
-            && matches!(serde_json::from_str::<Event>(&raw)?, Event::Accept(core, key, _, request)
-                if core == root.core && key == root.key && request == root)
-            && let Some(job) = self.kernel.jobs.get(&root)
-        {
-            let mut captured = Vec::new();
-            let mut bytes = 0usize;
-            for input in self.kernel.inputs(&root, job) {
-                bytes = bytes.saturating_add(input.text.len());
-                if bytes > 16_384 {
-                    return Ok(None);
-                }
-                let mut input = input.into_owned();
-                input.attachments.clear();
-                captured.push(input);
-            }
-            return Ok(Some(captured));
-        }
-        Ok(None)
+        crate::permission::set_auto_rule(&mut self.db, core, enabled)
     }
 
     pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {

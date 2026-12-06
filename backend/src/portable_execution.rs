@@ -81,7 +81,6 @@ const EXECUTION_TABLES: &[&str] = &[
     "github_event_tasks",
     "github_worker_reads",
     "github_login_receipts",
-    "github_comment_grants",
     "device_tasks",
     "device_worker_runs",
     "watchdog_alerts",

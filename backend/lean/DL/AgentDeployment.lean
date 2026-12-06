@@ -368,7 +368,6 @@ inductive Operation where
   | status | sessions | newSession | submit | cancelTask | advance | task | prepare | handoff
   | configureGithub | pollGithub | githubPollStatus
   | activate | workerPermissionReviews | reviewWorkerPermission | setWorkerAutoReview | deleteWorker
-  | githubCommentHead | approveGithubComment | startGithubComment | advanceGithubComment | githubCommentStatus
   | conversationNotices
   deriving DecidableEq
 
@@ -441,7 +440,7 @@ def acceptsStop (scopeCurrent active : Bool) (core : Actor) (r : Request) : Bool
 
 def ownerNeedsWriter : Operation → Bool
   | .reviewWorkerPermission | .setWorkerAutoReview | .deleteWorker
-  | .approveGithubComment | .startGithubComment | .advanceGithubComment => true
+    => true
   | _ => false
 
 /-- These controls never activate the writer implicitly. An explicit lease
@@ -545,26 +544,6 @@ private theorem noticePrefix_bound (size : ConversationNotice → Nat) (budget :
       cases same
       simpa [noticePrefix, fits, noticeCosts] using Nat.lt_of_not_ge fits
 
-def commentHead (row : AgentRouting.ActionRow) :
-    Option (AgentRouting.ActionKey × AgentRouting.Notice × String) :=
-  match row.decision with
-  | .tell kind .pullComment text =>
-    if row.state == .pending && row.issuedAt.isNone && AgentRouting.proactive kind && Thread.fits 4096 text then
-      some (row.key, kind, text) else none
-  | _ => none
-
-/-- Durable status is an observation of the exact key and channel, not a
-    receipt supplied by the controller or inferred from volatile progress. -/
-def commentStatusVisible (key : AgentRouting.ActionKey) (row : AgentRouting.ActionRow) : Bool :=
-  key == row.key && (match row.decision with | .tell _ .pullComment _ => true | _ => false)
-
-inductive CommentProgress where | preflight | notIssued | sending | finished
-  deriving DecidableEq
-
-def mayAdvanceComment : Option CommentProgress → Bool
-  | some .preflight | some .sending => true
-  | _ => false
-
 structure Contract : Prop where
   peerBound : ∀ configured h pub priv, acceptsPeer configured h pub priv = true →
     h = true ∧ (if configured then priv = true else pub = true)
@@ -589,13 +568,6 @@ structure Contract : Prop where
   ownerControlScoped : ∀ op current active foreground core target,
     ownerControlAllowed op current active foreground core target = true →
     current = true ∧ active = true ∧ core = target ∧ (ownerNeedsWriter op = true → foreground = true)
-  commentHeadExact : ∀ row k kind text, commentHead row = some (k, kind, text) →
-    row.key = k ∧ row.decision = .tell kind .pullComment text ∧ row.state = .pending ∧
-    row.issuedAt = none ∧ AgentRouting.proactive kind = true ∧ Thread.fits 4096 text = true
-  commentStatusExact : ∀ k row, commentStatusVisible k row = true →
-    k = row.key ∧ ∃ kind text, row.decision = .tell kind .pullComment text
-  noAdvanceFinishedComment : mayAdvanceComment none = false ∧
-    mayAdvanceComment (some .notIssued) = false ∧ mayAdvanceComment (some .finished) = false
   noticePageScoped : ∀ s scope active core cursor limit inbox page,
     conversationNotices s scope active core cursor limit inbox = some page →
     accepts s scope = true ∧ active = true ∧ noticeCursorAllowed core cursor = true ∧
@@ -672,20 +644,6 @@ theorem verified : Contract := by
   · intro op curr active fg core target h
     simp only [ownerControlAllowed, Bool.and_eq_true, beq_iff_eq] at h
     exact ⟨h.1.1.1, h.1.1.2, h.1.2, fun writer => by simpa [writer] using h.2⟩
-  · intro row k kind text h
-    unfold commentHead at h
-    split at h <;> try contradiction
-    rename_i actualKind actualText eq
-    split at h <;> try contradiction
-    rename_i guard
-    simp only [Bool.and_eq_true, beq_iff_eq, Option.isNone_iff_eq_none] at guard
-    cases h
-    exact ⟨rfl, eq, guard.1.1.1, guard.1.1.2, guard.1.2, guard.2⟩
-  · intro k row h
-    simp only [commentStatusVisible, Bool.and_eq_true, beq_iff_eq] at h
-    refine ⟨h.1, ?_⟩
-    split at h <;> simp_all
-  · exact ⟨rfl, rfl, rfl⟩
   · intro s scope active core cursor limit inbox page h
     unfold conversationNotices at h
     split at h <;> try contradiction

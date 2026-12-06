@@ -38,14 +38,14 @@ const GITHUB: &[(&str, &str, &str)] = &[
     ),
     ("api", github::api::READ, "Read with REST or GraphQL"),
     (
-        "draft",
+        "write",
         github::write::ALIAS,
-        "Stage a GitHub write for review",
+        "Write issues, comments, pull requests or GitHub API resources",
     ),
     (
         "clone",
-        github::write::ALIAS,
-        "Stage a repository clone for review",
+        github::write::CLONE,
+        "Clone a GitHub repository into the workspace",
     ),
 ];
 
@@ -117,20 +117,8 @@ fn definitions(offers: &mut Catalog) -> BTreeMap<String, Definition> {
             continue;
         }
         if offers.github_login || definition.is_some() {
-            let mut schema = definition
+            let schema = definition
                 .map_or_else(|| json!({"type":"object"}), |(_, _, schema)| schema.clone());
-            if op == "clone" && definition.is_some() {
-                schema["properties"].as_object_mut().map(|fields| {
-                    fields.retain(|name, _| {
-                        matches!(name.as_str(), "repository" | "destination" | "ref" | "pull")
-                    })
-                });
-                schema["required"] = json!(["repository", "destination"]);
-            } else if op == "draft"
-                && let Some(ops) = schema["properties"]["operation"]["enum"].as_array_mut()
-            {
-                ops.retain(|op| op != "clone");
-            }
             all.insert(
                 format!("github {op}"),
                 Definition {
@@ -138,10 +126,10 @@ fn definitions(offers: &mut Catalog) -> BTreeMap<String, Definition> {
                     description: summary.into(),
                     help: if offers.github_login {
                         github::login::MESSAGE.into()
-                    } else if op == "clone" {
-                        "Stage a clone to a new directory in the workspace. Set at most one of ref (branch, tag or full commit SHA) and pull (PR number). No files are written until approval.".into()
                     } else {
-                        definition.map(|(_, text, _)| text.clone()).unwrap_or_default()
+                        definition
+                            .map(|(_, text, _)| text.clone())
+                            .unwrap_or_default()
                     },
                     schema,
                     mcp: None,
@@ -191,11 +179,11 @@ pub(crate) struct Port {
     slots: BTreeMap<u64, usize>,
     pipes: PipeEnds,
     pending: BTreeMap<u64, Pending>,
-    audits: Vec<runner::GithubReview>,
 }
 
 enum Pending {
     Github(github::read::Pending),
+    GithubWrite(mpsc::Receiver<(Value, bool)>),
     Mcp(McpCorrelation),
 }
 
@@ -235,7 +223,6 @@ impl Port {
             slots: BTreeMap::new(),
             pipes: PipeEnds::default(),
             pending: BTreeMap::new(),
-            audits: Vec::new(),
         })
     }
 
@@ -380,7 +367,12 @@ impl Port {
                                 &json!({"cmd":key.chars().take(128).collect::<String>()}),
                             )?;
                         }
-                        self.result(s, id, json!({"error":error.to_string()}), true)?;
+                        self.result(
+                            s,
+                            id,
+                            json!({"executed":false,"error":error.to_string()}),
+                            true,
+                        )?;
                     }
                 }
                 Operation::Start { name, argv } if !self.slots.contains_key(&id) => {
@@ -426,6 +418,11 @@ impl Port {
                 Pending::Mcp(correlation) => {
                     mcp::command_receipt(s, &self.request, self.turn.actor, correlation)?
                 }
+                Pending::GithubWrite(rx) => match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(github::write::unknown(None)),
+                },
             };
             if let Some((value, error)) = outcome {
                 self.pending.remove(&id);
@@ -433,22 +430,15 @@ impl Port {
                 changed = true;
             }
         }
-        let mut audits = Vec::new();
-        for mut audit in self.audits.drain(..) {
-            if !audit.command_review(s, github, &self.request, self.turn)? {
-                audits.push(audit);
-            }
-        }
-        self.audits = audits;
         Ok(changed)
     }
 
     pub(crate) fn awaiting(&self) -> bool {
-        self.full_visit || !self.pending.is_empty() || !self.audits.is_empty()
+        self.full_visit || !self.pending.is_empty()
     }
 
     pub(crate) fn blocks_inference(&self, request: &Request, running: bool) -> bool {
-        self.request == *request && (!self.audits.is_empty() || (!running && self.awaiting()))
+        self.request == *request && !running && self.awaiting()
     }
 
     fn invoke(
@@ -503,7 +493,7 @@ impl Port {
             [word] => word,
             _ => anyhow::bail!("Expected one JSON object or -; run --help"),
         };
-        let mut args = serde_json::from_str::<agent_tool::StrictValue>(raw)?.0;
+        let args = serde_json::from_str::<agent_tool::StrictValue>(raw)?.0;
         ensure!(args.is_object(), "Tool input must be a JSON object");
         let alias = definition.alias.clone();
         let correlation = self.child(id);
@@ -525,15 +515,6 @@ impl Port {
             self.pending.insert(id, Pending::Mcp(correlation));
             return Ok(());
         }
-        if key == "github clone" {
-            ensure!(
-                args.get("operation").is_none(),
-                "Clone does not take an operation argument"
-            );
-            args["operation"] = json!("clone");
-        } else if key == "github draft" {
-            ensure!(args["operation"] != "clone", "Use github clone");
-        }
         self.begin(s, id, &alias, None, &args)?;
         if self.offers.github_login {
             ensure!(
@@ -550,19 +531,20 @@ impl Port {
             GithubCommand::Search(selection) => github.begin_search(s, r, t, g, &selection)?,
             GithubCommand::Login(selection) => {
                 let _ = github.record_login_required(s, r, t, g, &selection)?;
-                return self.result(s, id, json!({"code":"github_login_required","message":github::login::MESSAGE}), true);
+                return self.result(
+                    s,
+                    id,
+                    json!({"code":"github_login_required","message":github::login::MESSAGE}),
+                    true,
+                );
             }
-            GithubCommand::Draft(selection) => {
-                let draft = github.stage_write(s, r, t, g, &selection)?
-                    .context("GitHub draft could not be staged")?;
-                match runner::GithubReview::start(s, r, draft.clone()) {
-                    Ok(Some(review)) => self.audits.push(review),
-                    Ok(None) => (),
-                    Err(error) => eprintln!("DL GitHub automatic review deferred: {error:#}"),
-                }
-                return self.result(s, id, json!({"draft":draft.id,"state":"pending","message":"Staged for review; not executed."}), false);
+            GithubCommand::Write(selection) => {
+                let pending = github.begin_write(s, r, t, g, selection)?;
+                self.pending.insert(id, Pending::GithubWrite(pending));
+                return Ok(());
             }
-        }.context("GitHub tool is unavailable for this request")?;
+        }
+        .context("GitHub tool is unavailable for this request")?;
         self.pending.insert(id, Pending::Github(pending));
         Ok(())
     }

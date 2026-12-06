@@ -119,14 +119,15 @@ structure Platform (Hit : Type) (reported effective : Hit → Option String)
 
 end Search
 
-inductive LoginTool where | read | apiRead | search | draft
+inductive LoginTool where | read | apiRead | search | write | clone
   deriving DecidableEq
 
 def LoginTool.alias : LoginTool → String
   | .read => AgentGithubRead.alias
   | .apiRead => "github_api_read"
   | .search => Search.alias
-  | .draft => "github_write_draft"
+  | .write => "github_write"
+  | .clone => "github_clone"
 
 def loginRequired (onDevice signedIn sessionRoute : Bool) : Bool :=
   onDevice && !signedIn && !sessionRoute
@@ -134,7 +135,7 @@ def loginRequired (onDevice signedIn sessionRoute : Bool) : Bool :=
 def loginRequiredCode : String := "github_login_required"
 
 def loginRequiredMessage : String :=
-  "Ask the user to sign in to GitHub in Settings → User → Connections, then ask them to retry. No GitHub operation was performed."
+  "GitHub sign-in required. Sign in under Settings → User → Connections."
 
 /-- A local, settled error receipt only. It never issues a read or a write. -/
 def loginReceipt (tool : LoginTool) (needed current duplicate : Bool) : Option LoginTool :=
@@ -146,8 +147,7 @@ def filePageBytes : Nat := 6000
 def listTextBytes : Nat := 240
 def listSmallTextBytes : Nat := 96
 
-/-- All operations in the Worker catalog are observations. Publishing uses a
-    separate Owner-approved operation. -/
+/-- This catalog contains the read operations. Mutation uses a separate command. -/
 inductive Operation where
   | readPull | readDiff | readReviews | readChecks | readIssue | listIssues | repository
   | listPulls | issueComments | pullComments | pullFiles | contents | branches

@@ -6,7 +6,7 @@ inductive Host where | windows | unix
 inductive Applet where
   | shell (posix : Bool)
   | utility (name : String)
-  | find | xargs | search
+  | find | xargs | search | grep
   deriving DecidableEq
 
 /-- The portable uutils set. `[` shares the `test` implementation but keeps
@@ -24,7 +24,7 @@ def utilities : List String := [
 
 def catalog : List (String × Applet) :=
   [("dl-bash", .shell false), ("bash", .shell false), ("sh", .shell true),
-   ("rg", .search), ("grep", .search), ("find", .find), ("xargs", .xargs)] ++
+   ("rg", .search), ("grep", .grep), ("find", .find), ("xargs", .xargs)] ++
   utilities.map fun name => (name, .utility name)
 
 def lookup (name : String) : Option Applet :=
@@ -51,10 +51,11 @@ def commandPath (bundle : String) (inherited : List String) : List String := bun
 
 /-- A bundled invocation or a child from the same bundle installs aliases
     after reading shell options and before reading user code. In particular,
-    plain `grep` must not select Rubash's separate inline pipeline filter. The
-    native `grep` entry remains for callers not using shell alias expansion. -/
+    plain `grep` must not select Rubash's separate inline pipeline filter.
+    Alias targets are absolute paths to the named bundle applet, not a new
+    occurrence of the alias in the shell source. -/
 def shellAliases (bundled sameBundleChild toolPort : Bool) : List (String × String) :=
-  (if bundled || sameBundleChild then [("grep", "rg")] else []) ++
+  (if bundled || sameBundleChild then [("grep", "grep")] else []) ++
   (if bundled && toolPort then [("head", "head"), ("cat", "cat"), ("wc", "wc")] else [])
 
 inductive ShellSource where | command | script | stdin
@@ -114,6 +115,82 @@ def searchFlags : List String := ["-e", "--regexp", "-F", "--fixed-strings", "-i
 def searchExit (failed matched : Bool) : Nat :=
   if failed then 2 else if matched then 0 else 1
 
+namespace Grep
+
+inductive Dialect where | basic | extended | fixed
+  deriving DecidableEq
+
+def dialect : Char → Option Dialect
+  | 'G' => some .basic
+  | 'E' => some .extended
+  | 'F' => some .fixed
+  | _ => none
+
+def selectDialect (current : Option Dialect) (next : Dialect) : Option Dialect :=
+  if current = none ∨ current = some next then some next else none
+
+/-- A bare invocation reads stdin, not cwd; recursion explicitly changes
+    that default. A lone dash still names stdin even with recursion enabled. -/
+def inputs (recursive : Bool) (paths : List String) : List String :=
+  if paths.isEmpty then [if recursive then "." else "-"] else paths
+
+def withFilename (flag : Option Bool) (walksDirectory : Bool) (count : Nat) : Bool :=
+  flag.getD (walksDirectory || count > 1)
+
+inductive Output where | quiet | files (withMatch : Bool) | count | lines
+  deriving DecidableEq
+
+def output (quiet : Bool) (files : Option Bool) (count : Bool) : Output :=
+  if quiet then .quiet else match files with
+  | some withMatch => .files withMatch
+  | none => if count then .count else .lines
+
+def exit (quiet failed selected : Bool) : Nat :=
+  if quiet && selected then 0 else searchExit failed selected
+
+def accepts (invert matched : Bool) : Bool := invert != matched
+
+/-- BRE treats bare grouping, alternation, intervals, plus and question as
+    literal. The escaped forms are operators (GNU BRE extensions included). -/
+def breSpecial : Char → Bool
+  | '(' | ')' | '+' | '?' | '|' | '{' | '}' => true
+  | _ => false
+
+def regexToken (mode : Dialect) (escaped : Bool) (c : Char) : String :=
+  if mode = .basic ∧ breSpecial c = true then
+    (if escaped then "" else "\\") ++ String.singleton c
+  else (if escaped then "\\" else "") ++ String.singleton c
+
+theorem modeConflict {a b : Dialect} (h : a ≠ b) : selectDialect (some a) b = none := by
+  simp [selectDialect, h]
+
+theorem normalError (selected : Bool) : exit false true selected = 2 := by
+  simp [exit, searchExit]
+
+theorem quietSelection (failed : Bool) : exit true failed true = 0 := rfl
+
+theorem quietOutput (files : Option Bool) (count : Bool) : output true files count = .quiet := rfl
+
+theorem basicAlternation : regexToken .basic false '|' = "\\|" ∧ regexToken .basic true '|' = "|" := by
+  simp only [regexToken, breSpecial, and_self, ite_eq_left, Bool.false_eq_true, ite_false]
+  decide +kernel
+
+/- The applet has its own CLI: clustered short options, argument-taking
+   options terminate a cluster, `--` terminates flags, and `-e`/`-f` supply
+   newline-delimited pattern alternatives (an empty pattern file selects
+   nothing). The default is BRE; ERE and fixed mode are explicit. The
+   ripgrep library supplies the matcher/searcher, not the rg CLI or GNU regex
+   engine: no PCRE, backreferences, or locale-specific collation. Binary
+   inputs can be treated as text or skipped; no flag grants filesystem access.
+   Recursive walking ignores neither dotfiles nor ignore files, filters paths
+   by explicit globs only, and follows descendant symlinks only with `-R`.
+   Quiet takes precedence over file listing, which takes precedence over
+   counts and line output. `-L` still uses selected lines for the exit status,
+   not whether a filename was printed. Each unreadable data input is reported (unless `-s`)
+   without preventing later inputs from being searched. -/
+
+end Grep
+
 /-- Nontrivial boundaries: on each deployed desktop OS, Rubash's external
     command lookup selects the executable PATH entries, including child shell
     invocations and pipelines. The shell and applets preserve distinct stdio
@@ -132,6 +209,10 @@ structure PlatformAssumptions (host : Host) where
       rather than running a same-named in-process filter. -/
   expandsPipelineAliases : Prop
   pipelineAliases : expandsPipelineAliases
+  /-- A real aliased grep stage receives its clustered flags and pipe input
+      intact and emits selected lines to the next native stage. -/
+  relaysGrepPipeline : Prop
+  grepPipeline : relaysGrepPipeline
 
 structure FeatureSpec : Prop where
   publishedDispatch : ∀ host entry, entry ∈ catalog →
@@ -144,9 +225,13 @@ structure FeatureSpec : Prop where
     port.observed (filename host entry.1) entry.2
   preservesNativeStreams : ∀ host (port : PlatformAssumptions host),
     port.sharesStdinCursor ∧ port.preservesChildArgv
-  grepRoutesToSearch : ∀ host args, route host (filename host "grep") args = .applet .search args
+  grepRoutesIndependently : ∀ host args, route host (filename host "grep") args = .applet .grep args
   grepAlias : ∀ bundled child toolPort, bundled || child →
-    (shellAliases bundled child toolPort).lookup "grep" = some "rg"
+    (shellAliases bundled child toolPort).lookup "grep" = some "grep"
+  grepNativePipeline : ∀ host (port : PlatformAssumptions host), port.relaysGrepPipeline
+  grepModesExclusive : ∀ a b, a ≠ b → Grep.selectDialect (some a) b = none
+  grepStdinDefault : Grep.inputs false [] = ["-"]
+  grepQuietWins : ∀ failed, Grep.exit true failed true = 0
   failedSearchStatus : ∀ matched, searchExit true matched = 2
 
 theorem verified : FeatureSpec := by
@@ -166,12 +251,16 @@ theorem verified : FeatureSpec := by
   · intro host port entry member; exact port.resolvesBundleFirst entry member
   · intro host port; exact ⟨port.sharedStdin, port.childArgv⟩
   · intro host args
-    have win : dispatch .windows "grep.exe" = some .search := by decide +kernel
+    have win : dispatch .windows "grep.exe" = some .grep := by decide +kernel
     cases host
     · simp [route, filename, win]
     · rfl
   · intro bundled child toolPort h
     simp [shellAliases, h]
+  · intro host port; exact port.grepPipeline
+  · intro a b h; exact Grep.modeConflict h
+  · rfl
+  · exact Grep.quietSelection
   · intros; rfl
 
 end DL.CommandRuntime

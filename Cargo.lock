@@ -1507,6 +1507,7 @@ version = "0.1.0"
 dependencies = [
  "findutils",
  "getrandom 0.3.4",
+ "globset",
  "grep",
  "ignore",
  "libc",
@@ -1850,6 +1851,7 @@ dependencies = [
  "tessera-ui",
  "tokio",
  "unicode-script",
+ "unicode-segmentation",
  "ureq",
 ]
 

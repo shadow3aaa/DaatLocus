@@ -502,7 +502,7 @@ theorem verified : Contract :=
     AgentTimer.verified, AgentGroupChat.verified, AgentCalendar.verified,
     AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
      AgentAssessment.verified AgentRouting.verified, AgentMailbox.verified, Thread.Channel.verified, AgentDispatchOutbox.verified,
-    AgentNoticeOutbox.verified, AgentPullComment.verified, AgentPermission.verified,
+    AgentNoticeOutbox.verified, AgentPermission.verified,
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
     AgentTool.verified, AgentTool.Bash.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
      AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,

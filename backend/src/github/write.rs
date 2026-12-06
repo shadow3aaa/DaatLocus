@@ -1,38 +1,20 @@
-//! DL.AgentGithubWrite. Model calls can only stage immutable local drafts.
+//! DL.AgentGithubWrite: direct Bash commands over the configured GitHub connection.
 use super::{Github, Route, decode, live, positive};
-use crate::{
-    Actor, ExecutionController, Request, agent_tool::McpCorrelation, kernel::Turn,
-    mcp::WorkerReceipt, store::Store,
-};
+use crate::{Actor, Request, kernel::Turn, store::Store};
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, sync::mpsc, time::Duration};
+use std::{io::Read, sync::mpsc, time::Duration};
 use ureq::http::HeaderValue;
 use url::Url;
 
 mod checkout;
 
-pub(crate) const ALIAS: &str = "github_write_draft";
-const PAGE_SIZE: usize = 32;
+pub(crate) const ALIAS: &str = "github_write";
+pub(crate) const CLONE: &str = "github_clone";
 const MAX_TEXT: usize = 4096;
 const MAX_TITLE: usize = 256;
 const MAX_BRANCH: usize = 240;
-
-// Local only: execution handoff does not transfer mutation authority.
-pub(crate) const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS github_write_drafts(
- id INTEGER PRIMARY KEY, core INTEGER NOT NULL, request TEXT NOT NULL, worker INTEGER NOT NULL,
- correlation TEXT NOT NULL, scope TEXT NOT NULL, route_epoch TEXT NOT NULL,
- status TEXT NOT NULL, result TEXT,
- UNIQUE(core,request,worker,correlation));
-CREATE INDEX IF NOT EXISTS github_write_recent ON github_write_drafts(core,id);
-CREATE INDEX IF NOT EXISTS github_write_pending ON github_write_drafts(core,status,route_epoch);
-CREATE INDEX IF NOT EXISTS github_write_review_page ON github_write_drafts(core,(status='pending'),id);
-UPDATE github_write_drafts SET status='unknown' WHERE status='issued';
-UPDATE github_write_drafts SET status='not_sent' WHERE status='pending'
- AND json_extract(scope,'$.operation.operation') IN ('push_branch','clone_gist','upload_asset','download');";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,9 +90,6 @@ pub(crate) fn schema(offer: &Offer) -> Value {
     ];
     if offer.repository == 0 {
         operations.push("api");
-        if offer.clone_root.is_some() {
-            operations.push("clone");
-        }
     }
     let mut schema = json!({"type":"object","additionalProperties":false,"required":["operation"],"properties":{
         "operation":{"type":"string","enum":operations},
@@ -123,19 +102,22 @@ pub(crate) fn schema(offer: &Offer) -> Value {
     if offer.repository == 0 {
         schema["properties"]["repository"] = json!({"type":"string","description":"GitHub owner/repo, required except for operation=api"});
         schema["properties"]["request"] = super::api::schema();
-        if offer.clone_root.is_some() {
-            schema["properties"]["destination"] = json!({"type":"string","description":"New directory name directly under the session workspace"});
-            schema["properties"]["ref"] =
-                json!({"type":"string","description":"Optional branch, tag or exact commit SHA"});
-            schema["properties"]["pull"] = json!({"type":"integer","minimum":1,"maximum":i64::MAX,"description":"Optional PR to check out into the new clone instead of ref"});
-        }
     }
     schema
 }
 
+pub(crate) fn clone_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"required":["repository","destination"],"properties":{
+        "repository":{"type":"string","description":"GitHub owner/repo"},
+        "destination":{"type":"string","description":"New directory name directly under the workspace"},
+        "ref":{"type":"string","description":"Optional branch, tag or exact commit SHA"},
+        "pull":{"type":"integer","minimum":1,"maximum":i64::MAX,"description":"Optional PR number"}
+    }})
+}
+
 pub(crate) fn parse(args: Value) -> Result<GithubWriteOperation> {
     let action: GithubWriteOperation = serde_json::from_value(args)?;
-    ensure!(action.valid(), "Invalid GitHub draft arguments");
+    ensure!(action.valid(), "Invalid GitHub write arguments");
     Ok(action)
 }
 
@@ -238,7 +220,6 @@ pub(crate) struct Selection {
     pub offered: Offer,
     pub operation: GithubWriteOperation,
     pub slug: Option<String>,
-    pub correlation: McpCorrelation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,52 +229,11 @@ pub(crate) struct Offer {
     pub clone_root: Option<std::path::PathBuf>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Scope {
-    connection: u64,
-    instance: u64,
     repository: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     slug: Option<String>,
     operation: GithubWriteOperation,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace: Option<std::path::PathBuf>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GithubWriteStatus {
-    Pending,
-    Stale,
-    Rejected,
-    Issued,
-    NotSent,
-    Confirmed,
-    Unknown,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GithubWriteDraft {
-    pub id: u64,
-    pub repository: u64,
-    pub slug: Option<String>,
-    pub operation: GithubWriteOperation,
-    pub workspace: Option<std::path::PathBuf>,
-    pub status: GithubWriteStatus,
-    /// The Issue/PR or comment ID in a confirmed GitHub response, when applicable.
-    pub result: Option<GithubWriteReceipt>,
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub enum GithubWriteView {
-    #[default]
-    Pending,
-    History,
-}
-
-#[derive(Clone, Default, Debug)]
-pub struct GithubWritePage {
-    pub drafts: Vec<GithubWriteDraft>,
-    pub next_before: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,83 +247,18 @@ pub struct GithubWriteReceipt {
     pub checkout: Option<String>,
 }
 
-struct Row {
-    id: u64,
-    request: String,
-    encoded: String,
-    epoch: String,
-    status: String,
-    result: Option<String>,
-}
-
-impl Row {
-    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
-            id: row.get(0)?,
-            request: row.get(1)?,
-            encoded: row.get(2)?,
-            epoch: row.get(3)?,
-            status: row.get(4)?,
-            result: row.get(5)?,
-        })
-    }
-
-    fn route<'a>(
-        &self,
-        github: &'a Github,
-        s: &Store,
-        core: Actor,
-        scope: &Scope,
-    ) -> Result<Option<(Url, &'a HeaderValue)>> {
-        let r: Request = serde_json::from_str(&self.request)?;
-        if !on_device(s, core)
-            || r.core != core
-            || s.kernel.superseded(&r)
-            || !crate::runner::terminal_lineage(&s.kernel, &r)
-        {
-            return Ok(None);
-        }
-        if scope.operation.uses_workspace()
-            && (scope.workspace.is_none() || scope.workspace != s.github_workspace(core))
-        {
-            return Ok(None);
-        }
-        if scope.slug.is_some() || !scope.operation.needs_repository() {
-            let Some(account) = github
-                .account
-                .as_ref()
-                .filter(|account| account.epoch == self.epoch)
-            else {
-                return Ok(None);
-            };
-            return Ok(Some((Url::parse(super::PUBLIC_API)?, &account.token)));
-        }
-        Ok(github
-            .routes
-            .get(&(core, scope.connection))
-            .filter(|route| {
-                route.write_epoch == self.epoch
-                    && route.binding.instance == scope.instance
-                    && route.binding.repository == scope.repository
-                    && route.token.is_some()
-            })
-            .and_then(|route| Some((route.binding.api.clone(), route.token.as_ref()?))))
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Runner {
-    current: BTreeMap<u64, mpsc::Receiver<Completion>>,
-}
-
 enum Completion {
-    NotSent,
+    NotSent(String),
+    Rejected(Value),
     Confirmed(GithubWriteReceipt),
-    Unknown,
+    Unknown(Option<Value>),
 }
 
-fn on_device(s: &Store, core: Actor) -> bool {
-    live(s, core) && matches!(s.execution_controller(), ExecutionController::Local(_))
+pub(crate) fn unknown(response: Option<Value>) -> (Value, bool) {
+    (
+        json!({"state":"unknown","error":"GitHub outcome is unconfirmed","response":response}),
+        true,
+    )
 }
 
 impl Github {
@@ -395,10 +270,10 @@ impl Github {
     }
 
     pub(crate) fn write_offer(&self, s: &Store, r: &Request, t: Turn) -> Result<Option<Offer>> {
-        if !on_device(s, r.core)
+        if !live(s, r.core)
             || !s.kernel.owns(r, t)
             || !crate::team::live(&s.kernel, r, t.actor)
-            || s.idle_task_source(r)?.is_some()
+            || !crate::runner::terminal_lineage(&s.kernel, r)
         {
             return Ok(None);
         }
@@ -419,289 +294,85 @@ impl Github {
         }))
     }
 
-    pub(crate) fn stage_write(
+    pub(crate) fn begin_write(
         &self,
         s: &Store,
         r: &Request,
-        t: Turn,
+        turn: Turn,
         generation: u64,
-        selection: &Selection,
-    ) -> Result<Option<GithubWriteDraft>> {
-        if generation != s.generation
-            || !selection.operation.valid()
-            || self.write_offer(s, r, t)?.as_ref() != Some(&selection.offered)
-        {
-            return Ok(None);
-        }
-        let (connection, instance, repository) = if selection.offered.repository == 0 {
-            if selection.operation.needs_repository()
-                && !selection.slug.as_deref().is_some_and(super::valid_slug)
-            {
-                return Ok(None);
-            }
-            (0, 0, 0)
-        } else {
-            if selection.operation.account_only() {
-                return Ok(None);
-            }
-            let Some(route) = self.write_route(r.core) else {
-                return Ok(None);
-            };
-            (
-                route.binding.connection,
-                route.binding.instance,
-                route.binding.repository,
+        selection: Selection,
+    ) -> Result<mpsc::Receiver<(Value, bool)>> {
+        ensure!(
+            generation == s.generation
+                && !s.kernel.superseded(r)
+                && self.write_offer(s, r, turn)?.as_ref() == Some(&selection.offered),
+            "GitHub connection or workspace changed"
+        );
+        let Selection {
+            offered,
+            operation,
+            slug,
+        } = selection;
+        ensure!(operation.valid(), "Invalid GitHub write arguments");
+        let workspace = if operation.uses_workspace() {
+            Some(
+                offered
+                    .clone_root
+                    .context("Session workspace is unavailable")?,
             )
-        };
-        let workspace = selection
-            .operation
-            .uses_workspace()
-            .then(|| selection.offered.clone_root.clone())
-            .flatten();
-        if selection.operation.uses_workspace() && workspace.is_none() {
-            return Ok(None);
-        }
-        let scope = Scope {
-            connection,
-            instance,
-            repository,
-            slug: selection.slug.clone(),
-            operation: selection.operation.clone(),
-            workspace,
-        };
-        let tx = s.mcp_db().unchecked_transaction()?;
-        let inserted = tx.execute("INSERT INTO github_write_drafts(core,request,worker,correlation,scope,route_epoch,status)
-            VALUES (?1,?2,?3,?4,?5,?6,'pending') ON CONFLICT DO NOTHING",
-            params![r.core,serde_json::to_string(r)?,t.actor,serde_json::to_string(&selection.correlation)?,serde_json::to_string(&scope)?,selection.offered.epoch])?;
-        let id = tx.last_insert_rowid() as u64;
-        tx.commit()?;
-        Ok((inserted == 1).then_some(GithubWriteDraft {
-            id,
-            repository: scope.repository,
-            slug: scope.slug,
-            operation: scope.operation,
-            workspace: scope.workspace,
-            status: GithubWriteStatus::Pending,
-            result: None,
-        }))
-    }
-
-    pub(crate) fn write_status(s: &Store, id: u64) -> Result<Option<String>> {
-        Ok(s.mcp_db()
-            .query_row(
-                "SELECT status FROM github_write_drafts WHERE id=?1",
-                [id],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
-    pub(crate) fn write_drafts(
-        &self,
-        s: &Store,
-        core: Actor,
-        view: GithubWriteView,
-        before: Option<u64>,
-    ) -> Result<GithubWritePage> {
-        if !s.foreground || !s.active_session(core) {
-            return Ok(GithubWritePage::default());
-        }
-        let db = s.mcp_db();
-        let sql = "SELECT id,request,scope,route_epoch,status,result FROM github_write_drafts
-            WHERE core=?1 AND (status='pending')=?2 AND id <= ?3
-            AND json_extract(scope,'$.operation.operation') NOT IN ('push_branch','clone_gist','upload_asset','download')
-            ORDER BY id DESC LIMIT ?4";
-        let before = match before {
-            Some(0) => return Ok(GithubWritePage::default()),
-            Some(id) => i64::try_from(id - 1)?,
-            None => i64::MAX,
-        };
-        let mut q = db.prepare_cached(sql)?;
-        let mut out = GithubWritePage::default();
-        let mut rows = q.query(params![
-            core,
-            view == GithubWriteView::Pending,
-            before,
-            PAGE_SIZE + 1
-        ])?;
-        while let Some(row) = rows.next()? {
-            if out.drafts.len() == PAGE_SIZE {
-                out.next_before = out.drafts.last().map(|d| d.id);
-                break;
-            }
-            let row = Row::read(row)?;
-            let scope: Scope = serde_json::from_str(&row.encoded)?;
-            let status = match row.status.as_str() {
-                "pending" if row.route(self, s, core, &scope)?.is_some() => {
-                    GithubWriteStatus::Pending
-                }
-                "pending" => GithubWriteStatus::Stale,
-                "rejected" => GithubWriteStatus::Rejected,
-                "issued" => GithubWriteStatus::Issued,
-                "confirmed" => GithubWriteStatus::Confirmed,
-                "not_sent" => GithubWriteStatus::NotSent,
-                _ => GithubWriteStatus::Unknown,
-            };
-            out.drafts.push(GithubWriteDraft {
-                id: row.id,
-                repository: scope.repository,
-                slug: scope.slug,
-                operation: scope.operation,
-                workspace: scope.workspace,
-                status,
-                result: row
-                    .result
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?,
-            });
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn review_write(
-        &mut self,
-        s: &Store,
-        core: Actor,
-        reviewed: &GithubWriteDraft,
-        approve: bool,
-    ) -> Result<bool> {
-        if !on_device(s, core) {
-            return Ok(false);
-        }
-        let tx = s.mcp_db().unchecked_transaction()?;
-        let row = tx
-            .query_row(
-                "SELECT id,request,scope,route_epoch,status,result FROM github_write_drafts
-            WHERE id=?1 AND core=?2",
-                params![reviewed.id, core],
-                Row::read,
-            )
-            .optional()?;
-        let Some(row) = row else { return Ok(false) };
-        if row.status != "pending" {
-            return Ok(false);
-        }
-        let scope: Scope = serde_json::from_str(&row.encoded)?;
-        if reviewed.repository != scope.repository
-            || reviewed.slug != scope.slug
-            || reviewed.operation != scope.operation
-            || reviewed.workspace != scope.workspace
-        {
-            return Ok(false);
-        }
-        let prepared = if approve {
-            let Some((api, token)) = row.route(self, s, core, &scope)? else {
-                return Ok(false);
-            };
-            Some((api, token.clone()))
         } else {
             None
         };
-        let next = if approve { "issued" } else { "rejected" };
-        ensure!(
-            tx.execute(
-                "UPDATE github_write_drafts SET status=?1 WHERE id=?2 AND status='pending'",
-                params![next, row.id]
-            )? == 1,
-            "GitHub draft is no longer pending"
-        );
-        tx.commit()?;
-
-        if let Some((api, token)) = prepared {
-            let (send, recv) = mpsc::channel();
-            match std::thread::Builder::new()
-                .name("dl-github-write".into())
-                .spawn(move || {
-                    let _ = send.send(execute(api, token, scope));
-                }) {
-                Ok(_) => {
-                    self.writes.current.insert(row.id, recv);
-                }
-                Err(_) => settle(s.mcp_db(), row.id, Completion::NotSent)?,
-            }
-        }
-        Ok(true)
-    }
-}
-
-impl Runner {
-    pub(super) fn busy(&self) -> bool {
-        !self.current.is_empty()
-    }
-
-    pub(super) fn pump(&mut self, s: &Store) -> Result<bool> {
-        let mut changed = false;
-        let mut done = Vec::new();
-        for (&id, rx) in &self.current {
-            match rx.try_recv() {
-                Ok(result) => done.push((id, result)),
-                Err(mpsc::TryRecvError::Disconnected) => done.push((id, Completion::Unknown)),
-                Err(mpsc::TryRecvError::Empty) => (),
-            }
-        }
-        for (id, result) in done {
-            // Already crossed the issue boundary. If the authority left this
-            // host, do not mutate its state or dispatch a replacement attempt.
-            if s.foreground && matches!(s.execution_controller(), ExecutionController::Local(_)) {
-                settle(s.mcp_db(), id, result)?;
-                changed = true;
-            }
-            self.current.remove(&id);
-        }
-        Ok(changed)
-    }
-}
-
-fn settle(db: &Connection, id: u64, result: Completion) -> Result<()> {
-    let (status, data) = match result {
-        Completion::NotSent => ("not_sent", None),
-        Completion::Confirmed(receipt) => ("confirmed", Some(serde_json::to_string(&receipt)?)),
-        Completion::Unknown => ("unknown", None),
-    };
-    db.execute(
-        "UPDATE github_write_drafts SET status=?1,result=?2 WHERE id=?3 AND status='issued'",
-        params![status, data, id],
-    )?;
-    Ok(())
-}
-
-pub(crate) fn receipts(db: &Connection, r: &Request, actor: Actor) -> Result<Vec<WorkerReceipt>> {
-    let mut q = db.prepare_cached("SELECT id,scope,correlation,status,result FROM github_write_drafts WHERE core=?1 AND request=?2 AND worker=?3 ORDER BY id")?;
-    let mut rows = q.query(params![r.core, serde_json::to_string(r)?, actor])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        // Replay retired tools without decoding their old operation into an executable draft.
-        let mut scope: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let mut arguments = scope["operation"].take();
-        let repository = if let Some(slug) = scope["slug"].as_str() {
-            arguments["repository"] = json!(slug);
-            json!(slug)
+        let (api, auth) = if offered.repository == 0 {
+            let account = self
+                .account
+                .as_ref()
+                .context("GitHub sign-in is unavailable")?;
+            ensure!(
+                !operation.needs_repository() || slug.as_deref().is_some_and(super::valid_slug),
+                "Expected GitHub owner/repo"
+            );
+            (Url::parse(super::PUBLIC_API)?, account.token.clone())
         } else {
-            scope["repository"].take()
+            ensure!(
+                !operation.account_only() && slug.is_none(),
+                "Operation is not available for this GitHub connection"
+            );
+            let route = self
+                .write_route(r.core)
+                .context("GitHub repository connection is unavailable")?;
+            (
+                route.binding.api.clone(),
+                route
+                    .token
+                    .clone()
+                    .context("GitHub connection has no token")?,
+            )
         };
-        let state: String = row.get(3)?;
-        let message = match state.as_str() {
-            "pending" => {
-                "Only a draft was staged. Do not report this as published; the session owner must review it."
-            }
-            "confirmed" => "GitHub confirmed this exact operation.",
-            "rejected" => "The proposed operation was denied. Do not resubmit it.",
-            "not_sent" => {
-                "The approved request was not sent. Do not resubmit it unless the user asks."
-            }
-            _ => "No confirmed result is available. Do not report success or resend the operation.",
+        let scope = Scope {
+            repository: offered.repository,
+            slug,
+            operation,
+            workspace,
         };
-        let receipt = row
-            .get::<_, Option<String>>(4)?
-            .as_deref()
-            .map(serde_json::from_str::<Value>)
-            .transpose()?;
-        out.push(WorkerReceipt {alias:ALIAS.into(),correlation:serde_json::from_str(&row.get::<_,String>(2)?)?,
-            arguments,
-            result:json!({"draft":row.get::<_,u64>(0)?,"repository":repository,"state":state,"message":message,"receipt":receipt}),error:matches!(state.as_str(), "rejected" | "not_sent" | "unknown")});
+        let (send, recv) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("dl-github-write".into())
+            .spawn(move || {
+                let result = match execute(api, auth, scope) {
+                    Completion::NotSent(error) => (json!({"executed":false,"error":error}), true),
+                    Completion::Rejected(response) => {
+                        (json!({"state":"rejected","response":response}), true)
+                    }
+                    Completion::Confirmed(receipt) => {
+                        (json!({"state":"confirmed","receipt":receipt}), false)
+                    }
+                    Completion::Unknown(response) => unknown(response),
+                };
+                let _ = send.send(result);
+            })?;
+        Ok(recv)
     }
-    Ok(out)
 }
 
 struct Client {
@@ -749,7 +420,7 @@ fn repo_anchor(client: &Client, repo: u64, root: &str) -> Result<Url> {
     let row = client.get(root)?;
     ensure!(
         positive(&row["id"])? == repo,
-        "GitHub repository does not match the draft"
+        "GitHub repository identity mismatch"
     );
     let name = row["full_name"]
         .as_str()
@@ -791,7 +462,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
                     *number,
                     matches!(scope.operation, PullComment { .. })
                 ),
-                "GitHub issue or PR does not match the draft"
+                "GitHub issue or PR identity mismatch"
             );
             evidence
                 .path_segments_mut()
@@ -820,7 +491,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
             let row = client.get(&path)?;
             ensure!(
                 issue_identity(&row, &repository, *number, false),
-                "GitHub issue does not match the draft"
+                "GitHub issue identity mismatch"
             );
             object_id = Some(positive(&row["id"])?);
             let mut data = json!({});
@@ -859,7 +530,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
                     && pr["head"]["sha"]
                         .as_str()
                         .is_some_and(|s| s.eq_ignore_ascii_case(head_sha)),
-                "GitHub PR head does not match the draft"
+                "GitHub PR head SHA mismatch"
             );
             (
                 Method::PUT,
@@ -970,6 +641,21 @@ fn receipt(scope: &Scope, exchange: &Exchange, row: &Value) -> Result<GithubWrit
 fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
     if let GithubWriteOperation::Api { request } = &scope.operation {
         return match request.execute(&auth, false) {
+            Ok(Some(result))
+                if result["status"]
+                    .as_u64()
+                    .is_some_and(|status| (400..500).contains(&status)) =>
+            {
+                Completion::Rejected(result)
+            }
+            Ok(Some(result))
+                if result["status"]
+                    .as_u64()
+                    .is_none_or(|status| !(200..300).contains(&status))
+                    || result["graphql_unconfirmed"] == true =>
+            {
+                Completion::Unknown(Some(result))
+            }
             Ok(Some(result)) => Completion::Confirmed(GithubWriteReceipt {
                 number: None,
                 comment_id: None,
@@ -977,15 +663,15 @@ fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
                 api_result: Some(result),
                 checkout: None,
             }),
-            Ok(None) => Completion::Unknown,
-            Err(_) => Completion::Unknown,
+            Ok(None) => Completion::Unknown(None),
+            Err(error) => Completion::NotSent(error.to_string()),
         };
     }
     if let Some(slug) = &scope.slug {
-        let Ok(repository) = super::resolve_slug(&auth, slug) else {
-            return Completion::NotSent;
+        scope.repository = match super::resolve_slug(&auth, slug) {
+            Ok(repository) => repository,
+            Err(error) => return Completion::NotSent(error.to_string()),
         };
-        scope.repository = repository;
     }
     if let GithubWriteOperation::Clone {
         destination,
@@ -995,7 +681,7 @@ fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
     {
         let (Some(slug), Some(workspace)) = (scope.slug.as_deref(), scope.workspace.as_deref())
         else {
-            return Completion::NotSent;
+            return Completion::NotSent("Missing repository or workspace for checkout".into());
         };
         return checkout::execute(
             &auth,
@@ -1012,30 +698,40 @@ fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
         agent: ureq::Agent::config_builder()
             .https_only(true)
             .max_redirects(0)
+            .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
             .into(),
     };
-    let Ok(exchange) = prepare(&client, &scope) else {
-        return Completion::NotSent;
+    let exchange = match prepare(&client, &scope) {
+        Ok(exchange) => exchange,
+        Err(error) => return Completion::NotSent(error.to_string()),
     };
     let request = match exchange.verb {
         ureq::http::Method::POST => client.agent.post(exchange.url.as_str()),
         ureq::http::Method::PATCH => client.agent.patch(exchange.url.as_str()),
         ureq::http::Method::PUT => client.agent.put(exchange.url.as_str()),
-        _ => return Completion::NotSent,
+        _ => return Completion::NotSent("Unsupported GitHub write method".into()),
     };
     let response = request
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "Daat-Locus-GitHub-Write")
         .header("authorization", &client.auth)
         .send_json(&exchange.body);
-    match response
-        .map_err(anyhow::Error::from)
-        .and_then(|r| body(r, exchange.status))
-        .and_then(|r| receipt(&scope, &exchange, &r))
-    {
+    let Ok(response) = response else {
+        return Completion::Unknown(None);
+    };
+    let status = response.status().as_u16();
+    if status != exchange.status {
+        let response = json!({"status":status,"body":body(response, status).ok()});
+        return if (400..500).contains(&status) {
+            Completion::Rejected(response)
+        } else {
+            Completion::Unknown(Some(response))
+        };
+    }
+    match body(response, exchange.status).and_then(|r| receipt(&scope, &exchange, &r)) {
         Ok(receipt) => Completion::Confirmed(receipt),
-        Err(_) => Completion::Unknown,
+        Err(error) => Completion::Unknown(Some(json!({"status":status,"error":error.to_string()}))),
     }
 }

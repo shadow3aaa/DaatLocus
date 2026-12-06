@@ -1,6 +1,8 @@
 //! This module runs only in a dedicated command process, not in the service.
 use std::{env, ffi::OsString, path::Path};
 
+#[path = "grep_applet.rs"]
+mod grep_applet;
 #[path = "search.rs"]
 mod search;
 #[path = "shell.rs"]
@@ -14,6 +16,7 @@ enum Applet {
     Find,
     Xargs,
     Search,
+    Grep,
 }
 
 // The catalog is shared by publication and dispatch. Implementation aliases
@@ -22,7 +25,7 @@ macro_rules! catalog {
     ($($name:literal => $implementation:ident),* $(,)?) => {
         const CATALOG: &[(&str, Applet)] = &[
             ("dl-bash", Applet::Bash), ("bash", Applet::Bash), ("sh", Applet::Sh),
-            ("rg", Applet::Search), ("grep", Applet::Search),
+            ("rg", Applet::Search), ("grep", Applet::Grep),
             ("find", Applet::Find), ("xargs", Applet::Xargs),
             $( ($name, Applet::Utility($name, |args| $implementation::uumain(args.into_iter()))), )*
         ];
@@ -145,6 +148,7 @@ fn run_applet(applet: Applet, args: Vec<OsString>) -> i32 {
             }
         }
         Applet::Search => search::run(args.into_iter().skip(1)),
+        Applet::Grep => grep_applet::run(args.into_iter().skip(1)),
         Applet::Bash | Applet::Sh => unreachable!("shell is dispatched separately"),
     }
 }

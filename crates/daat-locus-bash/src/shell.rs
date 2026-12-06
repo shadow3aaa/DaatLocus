@@ -186,16 +186,16 @@ fn evaluate(
     executor.inherit_process_stdin();
     if bundled || same_bundle_child {
         // Rubash can inline `grep` in pipelines instead of looking it up on
-        // PATH. Expand it to the bundled rg; keep the native grep entry too.
+        // PATH. Expand it to the absolute path of the bundled grep applet.
         let directory = image.parent().unwrap();
         let mut aliases = String::new();
-        let mut applets = vec![("grep", "rg")];
+        let mut applets = vec!["grep"];
         if bundled && tool_port.is_some() {
             // Run these actual applets so their tool-pipeline stages are observable.
-            applets.extend([("head", "head"), ("cat", "cat"), ("wc", "wc")]);
+            applets.extend(["head", "cat", "wc"]);
         }
-        for (name, target) in applets {
-            let applet = directory.join(crate::filename(target));
+        for name in applets {
+            let applet = directory.join(crate::filename(name));
             let path = rubash::executor::shell_pwd_display_path(&applet.to_string_lossy());
             let shell_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
             aliases.push_str(&format!(

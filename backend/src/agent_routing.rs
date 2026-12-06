@@ -105,7 +105,6 @@ pub enum Channel {
     Im,
     // Historical mail records; IM is still used for Telegram ingress.
     Email,
-    PullComment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -405,7 +404,7 @@ impl Decision {
                 channel,
                 text,
             } => {
-                matches!(channel, Channel::Conversation | Channel::PullComment)
+                *channel == Channel::Conversation
                     && !text.is_empty()
                     && (reactive || *kind != Notice::Progress)
             }
@@ -1108,19 +1107,6 @@ impl Router<'_> {
         })
     }
 
-    pub(crate) fn claim_pull_comment(
-        &mut self,
-        key: ActionKey,
-        generation: u64,
-        grant: &crate::github::comment::Grant,
-    ) -> Result<Option<NoticePermit>> {
-        self.claim_notice_checked(key, generation, |db, kind, channel, text| {
-            Ok(channel == Channel::PullComment
-                && grant.matches(key, kind, text)
-                && crate::github::comment::grant(db, key)?.as_ref() == Some(grant))
-        })
-    }
-
     fn claim_notice_checked(
         &mut self,
         key: ActionKey,
@@ -1161,10 +1147,6 @@ impl Router<'_> {
 
     pub fn notice_delivery(&self, key: ActionKey) -> Result<Option<NoticeDelivery>> {
         self.notice_delivery_on(key, None)
-    }
-
-    pub(crate) fn pull_comment_delivery(&self, key: ActionKey) -> Result<Option<NoticeDelivery>> {
-        self.notice_delivery_on(key, Some(Channel::PullComment))
     }
 
     fn notice_delivery_on(
@@ -1218,19 +1200,6 @@ pub(crate) fn confirm_conversation_notice(
     })
 }
 
-pub(crate) fn confirm_pull_comment(
-    db: &mut Connection,
-    permit: &NoticePermit,
-    grant: &crate::github::comment::Grant,
-    remote_id: &str,
-) -> Result<bool> {
-    confirm_notice_checked(db, permit, Some(remote_id), |tx, channel| {
-        Ok(channel == Channel::PullComment
-            && grant.matches(permit.key, permit.kind, &permit.text)
-            && crate::github::comment::grant(tx, permit.key)?.as_ref() == Some(grant))
-    })
-}
-
 fn confirm_notice_checked(
     db: &mut Connection,
     permit: &NoticePermit,
@@ -1259,12 +1228,6 @@ fn confirm_notice_checked(
     )?;
     tx.commit()?;
     Ok(true)
-}
-
-pub(crate) fn mark_notice_unknown(db: &Connection, key: ActionKey, issue_fence: u64) -> Result<()> {
-    db.execute("UPDATE agent_actions SET stage=2 WHERE core=?1 AND batch=?2 AND ordinal=?3 AND stage=1 AND issued_at=?4",
-        params![key.core as i64,key.batch,key.index,issue_fence])?;
-    Ok(())
 }
 
 pub(crate) fn visit_conversation_notices(

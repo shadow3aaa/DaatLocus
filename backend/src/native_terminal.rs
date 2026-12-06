@@ -82,22 +82,10 @@ pub(crate) fn receipt(
     row.map(|(alias, correlation)| {
         let invocation: terminal::Invocation = serde_json::from_str(&call.action)?;
         let correlation: McpCorrelation = serde_json::from_str(&correlation)?;
-        let mut result = match outcome {
+        let result = match outcome {
             Some(outcome) => serde_json::to_value(outcome)?,
             None => serde_json::json!({"status":"unknown", "replayed":false, "message":"The terminal outcome could not be verified after interruption. Do not retry this operation; continue only with work that does not depend on it."}),
         };
-        if alias == "bash" && outcome.is_some() {
-            let mut q = db.prepare_cached("SELECT d.id,d.status FROM bash_tool_stages b JOIN github_write_drafts d
-                ON (d.id,d.core,d.request,d.worker)=(json_extract(b.result,'$.draft'),b.core,b.request,b.worker)
-                WHERE (b.core,b.request,b.worker,b.parent,b.alias)=(?1,?2,?3,?4,?5) ORDER BY b.position")?;
-            let states = q.query_map(params![call.request.core, serde_json::to_string(&call.request)?, turn.actor,
-                correlation.call_id, crate::github::write::ALIAS], |row| {
-                    Ok(serde_json::json!({"draft":row.get::<_, u64>(0)?,"state":row.get::<_, String>(1)?}))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            if !states.is_empty() {
-                result["github_drafts"] = serde_json::Value::Array(states);
-            }
-        }
         Ok(WorkerReceipt {
             alias,
             correlation,

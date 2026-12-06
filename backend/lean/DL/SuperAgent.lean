@@ -23,7 +23,6 @@ import DL.AgentAssessment
 import DL.AgentMailbox
 import DL.AgentDispatchOutbox
 import DL.AgentNoticeOutbox
-import DL.AgentPullComment
 import DL.AgentGithubRead
 import DL.AgentGithubWrite
 import DL.AgentPermission
@@ -73,7 +72,6 @@ structure Contract : Prop where
   channel : Thread.Channel.Contract
   dispatchOutbox : AgentDispatchOutbox.Contract
   noticeOutbox : AgentNoticeOutbox.Contract
-  pullComment : AgentPullComment.Contract
   permission : AgentPermission.Contract
   autoReview : AgentAutoReview.Contract
   workerDeletion : AgentWorkerDeletion.Contract

@@ -257,7 +257,7 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             };
             (outlined::LINK_SVG, I18N.text(key), target)
         }
-        "github_read" | "github_api_read" | "github_search" | "github_write_draft"
+        "github_read" | "github_api_read" | "github_search" | "github_write" | "github_clone"
             if call
                 .result
                 .as_ref()
@@ -324,13 +324,18 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
             I18N.text("tool-github-search"),
             text_arg(args, "query"),
         ),
-        "github_write_draft" => (
+        "github_write" => (
             outlined::CODE_SVG,
-            I18N.text("tool-github-write-draft"),
+            I18N.text("tool-github-write"),
             args["number"]
                 .as_u64()
                 .map(|n| format!("#{n}"))
                 .unwrap_or_default(),
+        ),
+        "github_clone" => (
+            outlined::CODE_SVG,
+            I18N.text("tool-github-clone"),
+            text_arg(args, "destination"),
         ),
         "run_device_profile" => (
             outlined::DEVICES_SVG,

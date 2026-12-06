@@ -15,43 +15,37 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS github_login_receipts(
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(SCHEMA)?;
-    let legacy: bool = db.query_row(
-        "SELECT pk=0 FROM pragma_table_info('github_login_receipts') WHERE name='correlation'",
-        [],
-        |row| row.get(0),
-    )?;
-    if legacy {
-        db.execute_batch(
-            "ALTER TABLE github_login_receipts RENAME TO legacy_github_login_receipts;",
-        )?;
-        db.execute_batch(SCHEMA)?;
-        db.execute_batch(
-            "INSERT INTO github_login_receipts SELECT * FROM legacy_github_login_receipts;
-            DROP TABLE legacy_github_login_receipts;",
-        )?;
-    }
     Ok(())
 }
 const CODE: &str = "github_login_required";
-pub(crate) const MESSAGE: &str = "Ask the user to sign in to GitHub in Settings → User → Connections, then ask them to retry. No GitHub operation was performed.";
+pub(crate) const MESSAGE: &str =
+    "GitHub sign-in required. Sign in under Settings → User → Connections.";
 
 #[derive(Debug)]
 pub(crate) enum Tool {
     Read,
     ApiRead,
     Search,
-    Draft,
+    Write,
+    Clone,
 }
 
 impl Tool {
-    pub(crate) const ALL: [Self; 4] = [Self::Read, Self::ApiRead, Self::Search, Self::Draft];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Read,
+        Self::ApiRead,
+        Self::Search,
+        Self::Write,
+        Self::Clone,
+    ];
 
     pub(crate) fn alias(&self) -> &'static str {
         match self {
             Self::Read => super::read::TOOL,
             Self::ApiRead => super::api::READ,
             Self::Search => super::search::ALIAS,
-            Self::Draft => super::write::ALIAS,
+            Self::Write => super::write::ALIAS,
+            Self::Clone => super::write::CLONE,
         }
     }
 }

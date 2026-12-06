@@ -146,12 +146,11 @@ impl GithubApiRequest {
         Ok(())
     }
 
-    /// Once the send begins an unconfirmed write is never safe to repeat automatically.
     pub(crate) fn execute(&self, auth: &HeaderValue, for_read: bool) -> Result<Option<Value>> {
         let (method, url, body, read) = self.prepare()?;
         ensure!(
             read == for_read,
-            "GitHub API request no longer matches its approved class"
+            "GitHub API request does not match the command's method class"
         );
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .https_only(true)
@@ -215,26 +214,26 @@ impl GithubApiRequest {
         } else {
             None
         };
-        let graph_ok = !matches!(self, Self::Graphql { .. })
-            || parsed.as_ref().is_some_and(|v| {
-                v.get("data").is_some_and(|d| !d.is_null())
-                    && v.get("errors")
-                        .is_none_or(|e| e.as_array().is_some_and(Vec::is_empty))
-            });
-        if !read && (!(200..300).contains(&status) || !graph_ok) {
-            return Ok(None);
-        }
         data.truncate(MAX_RESULT);
         let text = if parsed.is_none() && !data.is_empty() {
             std::str::from_utf8(&data).ok()
         } else {
             None
         };
-        let result = json!({"status":status,"body":parsed,"text":text,"truncated":!complete,"pagination":link,"authorization":authorization});
+        let graph_ok = !matches!(self, Self::Graphql { .. })
+            || parsed.as_ref().is_some_and(|v| {
+                v.get("data").is_some_and(|d| !d.is_null())
+                    && v.get("errors")
+                        .is_none_or(|e| e.as_array().is_some_and(Vec::is_empty))
+            });
+        // Keep the factual outcome even when the body itself cannot fit in the result.
+        let graphql_unconfirmed = !read && !graph_ok && (200..300).contains(&status);
+        let mut result = json!({"status":status,"body":parsed,"text":text,"truncated":!complete,"pagination":link,"authorization":authorization});
         if serde_json::to_vec(&result)?.len() > 16_384 {
-            return Ok(Some(
-                json!({"status":status,"truncated":true,"pagination":link}),
-            ));
+            result = json!({"status":status,"truncated":true,"pagination":link,"authorization":authorization});
+        }
+        if graphql_unconfirmed {
+            result["graphql_unconfirmed"] = json!(true);
         }
         Ok(Some(result))
     }

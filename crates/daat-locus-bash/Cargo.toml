@@ -25,6 +25,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage
 rubash = "=1.4.3"
 findutils = "=0.11.0"
 grep = "=0.4.1"
+globset = "0.4"
 ignore = "0.4"
 uucore = "=0.12.0"
 uu_arch = "=0.12.0"

@@ -193,8 +193,8 @@ def keepPort (running pending fullVisit : Bool) : Bool := running || pending || 
 /-- An exited launch with unread data or unsettled connector calls gets
     another visit before releasing its captured Worker turn. A running
     background command does not, by itself, block the next inference. -/
-def awaitPortBeforeInference (running pending fullVisit reviewing : Bool) : Bool :=
-  reviewing || (!running && (pending || fullVisit))
+def awaitPortBeforeInference (running pending fullVisit : Bool) : Bool :=
+  !running && (pending || fullVisit)
 
 /-- Native call IDs use at most 128 allowed ASCII bytes. Preserve the whole
     parent ID with a length prefix in a distinct stage namespace; the host's
@@ -205,8 +205,8 @@ def stageId (parent : String) (stage : Nat) : String :=
 theorem fullVisitKeepsPort (running pending : Bool) : keepPort running pending true = true := by
   simp [keepPort]
 
-theorem exitedFullVisitBlocksInference (pending reviewing : Bool) :
-    awaitPortBeforeInference false pending true reviewing = true := by
+theorem exitedFullVisitBlocksInference (pending : Bool) :
+    awaitPortBeforeInference false pending true = true := by
   simp [awaitPortBeforeInference]
 
 inductive Surface where | direct | command

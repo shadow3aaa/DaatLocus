@@ -58,12 +58,7 @@ pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};
 pub use github::api::{GithubApiMethod, GithubApiRequest};
 pub use github::automation::{GithubEventSettings, GithubEventTask, GithubPullFilter};
-pub use github::comment::{GithubCommentProgress, GithubCommentTarget};
 pub use github::read::{GithubReadOperation, GithubReadScope, GithubReadState};
-pub use github::write::{
-    GithubIssueState, GithubMergeMethod, GithubWriteDraft, GithubWriteOperation, GithubWritePage,
-    GithubWriteReceipt, GithubWriteStatus, GithubWriteView,
-};
 pub use github::{GithubIngressOptions, GithubIngressReport, GithubPollStatus};
 pub use header_template::{SESSION as HEADER_TEMPLATE_SESSION, TOKENS as HEADER_TEMPLATE_TOKENS};
 pub use kernel::{
@@ -797,32 +792,6 @@ impl Backend {
         self.github.set_account(token)
     }
 
-    pub fn github_write_drafts(&self, core: Actor) -> Result<Vec<GithubWriteDraft>> {
-        let mut drafts = self
-            .github_write_draft_page(core, GithubWriteView::Pending, None)?
-            .drafts;
-        if drafts.len() < 32 {
-            drafts.extend(
-                self.github_write_draft_page(core, GithubWriteView::History, None)?
-                    .drafts
-                    .into_iter()
-                    .take(32 - drafts.len()),
-            );
-        }
-        drafts.sort_unstable_by_key(|d| d.id);
-        Ok(drafts)
-    }
-
-    /// Read a descending page of pending or historical proposals using an exclusive ID cursor.
-    pub fn github_write_draft_page(
-        &self,
-        core: Actor,
-        view: GithubWriteView,
-        before: Option<u64>,
-    ) -> Result<GithubWritePage> {
-        self.github.write_drafts(&self.store, core, view, before)
-    }
-
     pub fn github_event_tasks(&self) -> Result<Vec<GithubEventTask>> {
         github::automation::list(self.store.mcp_db())
     }
@@ -842,48 +811,6 @@ impl Backend {
 
     pub fn remove_github_event_task(&mut self, id: u64) -> Result<bool> {
         github::automation::remove(&self.store, id)
-    }
-
-    /// Explicit local owner action. Only the exact, still-current draft may be sent.
-    pub fn review_github_write(
-        &mut self,
-        core: Actor,
-        draft: &GithubWriteDraft,
-        approve: bool,
-    ) -> Result<bool> {
-        self.github.review_write(&self.store, core, draft, approve)
-    }
-
-    /// Approve the exact text and PR identity for a pending comment at the
-    /// head of this Session's outbox. This never starts a network request.
-    pub fn approve_github_comment(
-        &mut self,
-        core: Actor,
-        key: agent_routing::ActionKey,
-        target: GithubCommentTarget,
-        text: &str,
-    ) -> Result<bool> {
-        self.github
-            .approve_comment(&mut self.store, core, key, target, text)
-    }
-
-    /// Explicit host command. Starts a read-only preflight; only a later
-    /// durable issue commit permits one POST. Recovery does not resend it.
-    pub fn start_github_comment(
-        &mut self,
-        core: Actor,
-        key: agent_routing::ActionKey,
-    ) -> Result<bool> {
-        self.github.start_comment(&mut self.store, core, key)
-    }
-
-    /// Volatile progress. Read `Router::notice_delivery` for the durable outcome.
-    pub fn github_comment_progress(
-        &self,
-        core: Actor,
-        key: agent_routing::ActionKey,
-    ) -> Option<GithubCommentProgress> {
-        self.github.comment_progress(core, key)
     }
 
     /// Indexed session inbox of successfully delivered Conversation notices.

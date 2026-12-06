@@ -42,7 +42,7 @@ fn scoped_tool_commands_pass_real_pipe_io_and_report_pipeline_order() {
         .open(work.path().join(tool_port::RESPONSE))
         .unwrap();
     let script = r#"if false; then mcp__echo '{"skipped":true}'; fi
-printf '%s\n' '{"hello":true}' | mcp__echo - | grep answer | head -n 1"#;
+printf '%s\n' '{"hello":true}' | mcp__echo - | grep -iEn 'ANSWER|other' | head -n 1"#;
     let child = Command::new(scoped.shell())
         .args(CommandPath::command_args(script.into(), true))
         .arg("--dl-tool-port")
@@ -88,15 +88,16 @@ printf '%s\n' '{"hello":true}' | mcp__echo - | grep answer | head -n 1"#;
         "A native pipeline stage did not finish: {order:?}"
     );
     let result = child.wait_with_output().unwrap();
-    // CommandRuntime.PlatformAssumptions.expandsPipelineAliases: the `rg`
-    // process must appear in the real pipe; an inline Rubash grep would not.
-    assert_eq!(order, ["mcp__echo", "rg", "head"]);
+    // CommandRuntime.PlatformAssumptions.relaysGrepPipeline: a real grep
+    // process must receive the cluster and piped text; inline Rubash grep or
+    // the old rg alias would give a missing stage or different output.
+    assert_eq!(order, ["mcp__echo", "grep", "head"]);
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "answer");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "1:answer");
 }
 
 #[test]
@@ -117,6 +118,8 @@ fn rubash_resolves_native_bundle_across_exec_and_pipelines() {
         sh -c 'command env --version' || exit 41
         "$BASH" -c 'printf "<%s>\n" "$1"' embedded 'argument with spaces' || exit 42
         command cat input.txt | command head -n 1 || exit 43
+        command grep -c marker input.txt || exit 44
+        "$BASH" -c 'printf "x\nMaRkEr\n" | grep -iEn "marker|other"' || exit 45
         exit 23
     "#;
     let result = invoke(&bundle.shell(), &path, work.path(), &["-c", command], b"");
@@ -130,7 +133,8 @@ fn rubash_resolves_native_bundle_across_exec_and_pipelines() {
     assert!(
         out.contains("marker\n")
             && out.contains("uutils")
-            && out.contains("<argument with spaces>\n"),
+            && out.contains("<argument with spaces>\n")
+            && out.contains("\n1\n2:MaRkEr\n"),
         "{out}"
     );
 

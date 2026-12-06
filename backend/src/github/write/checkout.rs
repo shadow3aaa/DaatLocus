@@ -254,8 +254,9 @@ pub(super) fn execute(
         let _ = staging.keep();
         Ok(target)
     })();
-    let Ok(target) = checked else {
-        return Completion::NotSent;
+    let target = match checked {
+        Ok(target) => target,
+        Err(error) => return Completion::NotSent(error.to_string()),
     };
     Completion::Confirmed(GithubWriteReceipt {
         number: pull,
