@@ -61,7 +61,8 @@ pub use kernel::{
 };
 use kernel::{Event, Resources};
 pub use mcp::{
-    McpCall, McpCallStatus, McpCatalog, McpHttpOptions, McpReceipt, McpStdioOptions, McpTool,
+    McpCall, McpCallStatus, McpCatalog, McpConfig, McpConfigStore, McpConfigView, McpHttpOptions,
+    McpReceipt, McpStdioOptions, McpTool,
 };
 pub use model_discovery::{
     CatalogError, CatalogStage, CatalogTransport, DiscoveredModel, ModelCapability, ModelDiscovery,
@@ -76,6 +77,13 @@ use runner::Runner;
 pub use runner::{TitleCompletion, TitleRequest};
 use std::{collections::BTreeMap, path::Path};
 use store::Store;
+
+/// Positions in the committed conversation. Ordinals refer to the projected
+/// task bodies (including edits), not to the fact's original text.
+pub enum ConversationMessage {
+    Owner(u64, usize),
+    Reply(u64, usize),
+}
 pub use terminal::{
     SandboxStatus, TerminalMode, TerminalOptions, TerminalOutput, TerminalOutputPage,
     TerminalRevision, TerminalStatus,
@@ -172,7 +180,7 @@ impl Backend {
         self.pending_titles.clear();
         self.runner.stop_terminals();
         mcp::recover(self.store.mcp_db())?;
-        self.mcp_stdio = mcp::Stdio::default();
+        self.mcp_stdio.clear_peers();
         self.github = github::Github::default();
         self.store.suspend();
         self.store.checkpoint()
@@ -203,6 +211,30 @@ impl Backend {
 
     pub fn disconnect_mcp(&mut self, core: Actor) -> Result<()> {
         self.mcp_stdio.disconnect(&self.store, core)
+    }
+
+    pub fn configure_mcp_storage(&mut self, storage: impl McpConfigStore + 'static) -> Result<()> {
+        self.mcp_stdio.set_settings(Box::new(storage))
+    }
+
+    pub fn mcp_config(&self) -> Option<McpConfigView> {
+        self.mcp_stdio.configured().map(McpConfig::view)
+    }
+
+    pub fn set_mcp_config(&mut self, config: Option<McpConfig>) -> Result<()> {
+        self.mcp_stdio.replace_config(&self.store, config)
+    }
+
+    pub fn edit_mcp_config(
+        &mut self,
+        edit: impl FnOnce(Option<&McpConfig>) -> McpConfig,
+    ) -> Result<()> {
+        let config = edit(self.mcp_stdio.configured());
+        self.set_mcp_config(Some(config))
+    }
+
+    pub fn ensure_configured_mcp(&mut self) {
+        self.mcp_stdio.ensure_configured(&self.store);
     }
 
     /// Only complete catalogs in the supported schema profile are returned.
@@ -759,6 +791,15 @@ impl Backend {
     pub fn inherited_turns(&self, core: Actor) -> Result<Vec<InheritedTurn>> {
         self.store.inherited_through(core, i64::MAX as u64)
     }
+    pub fn conversation_order(&self, core: Actor) -> Result<Vec<ConversationMessage>> {
+        self.store.conversation_order(core)
+    }
+
+    pub fn follow_target(&self, core: Actor) -> Option<Request> {
+        agent_routing::latest_interactive_root(self.store.mcp_db(), &self.store.kernel, core)
+            .ok()
+            .flatten()
+    }
     /// Active conversation tasks with the latest Owner text revisions applied.
     pub fn tasks(&self, core: Actor) -> Vec<(Request, Job, Option<Destination>)> {
         let k = &self.store.kernel;
@@ -975,6 +1016,35 @@ impl Backend {
             return Ok(());
         }
         self.complete_cancel(&r)
+    }
+
+    fn stoppable(&self, core: Actor) -> impl Iterator<Item = &Request> {
+        let k = &self.store.kernel;
+        k.jobs
+            .range(Request::root(core, 0)..)
+            .take_while(move |(r, _)| r.core == core)
+            .filter(move |(r, job)| job.phase.live() && !k.superseded(r) && !k.intents.contains(r))
+            .map(|(r, _)| r)
+    }
+
+    pub fn can_stop_session(&self, core: Actor) -> bool {
+        self.store.active_session(core) && self.stoppable(core).next().is_some()
+    }
+
+    /// Explicit Owner cancellation; cooperative mail delivery never calls it.
+    pub fn stop_session(&mut self, core: Actor) -> Result<()> {
+        ensure!(
+            self.store.active_session(core),
+            "Stop target Session is not active"
+        );
+        let jobs = self.stoppable(core).cloned().collect::<Vec<_>>();
+        let mut error = None;
+        for r in jobs {
+            if let Err(e) = self.cancel(r) {
+                error.get_or_insert(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     fn complete_cancel(&mut self, r: &Request) -> Result<()> {

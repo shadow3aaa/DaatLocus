@@ -10,6 +10,9 @@ jniLibs
 .cxx
 local.properties
 
+# Local Android release credentials. Never commit the keystore or passwords.
+/signing/
+
 # Maintained by cargo-tessera on every Android command.
 /tessera.properties
 /tessera.settings.gradle

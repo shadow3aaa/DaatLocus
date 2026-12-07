@@ -8,6 +8,11 @@ use tokio::sync::watch;
 
 fn open_backend(welcome: WelcomeText) -> Result<Backend> {
     let mut backend = Backend::open_local(data_dir()?.as_deref(), welcome)?;
+    if let Err(error) =
+        backend.configure_mcp_storage(crate::connections::mcp_settings::Storage::new(data_dir()?))
+    {
+        eprintln!("DL MCP configuration: {error:#}");
+    }
     // The terminal is part of every Session. Only a target without the
     // bundled shell leaves it unavailable; that never blocks the app.
     #[cfg(target_os = "android")]
@@ -202,7 +207,7 @@ fn drive_backend(
                     }
                     if attached.elapsed() >= MCP_ATTACH {
                         attached = std::time::Instant::now();
-                        crate::connections::ensure_mcp(&mut backend);
+                        backend.ensure_configured_mcp();
                     }
                     let messages = if backend.needs_pump() {
                         match backend.pump() {

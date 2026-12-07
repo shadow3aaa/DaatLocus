@@ -200,8 +200,8 @@ private theorem ownerSource {position fact event} (h : ownerTrigger position fac
 private theorem ownerStage {d s ts history fact out}
     (h : stageOwnerIngress d s ts history fact = some out) :
     ∃ event, ownerTrigger history.length fact = some event ∧ event.core = s.core ∧
-      priority event = true ∧ out.active = none ∧ out.epoch = s.epoch + 1 ∧
-      out.backlog = activeEvents s ++ s.backlog ++ [⟨s.nextId, event⟩] ∧
+      priority event = true ∧ out.active = s.active ∧ out.epoch = s.epoch ∧
+      out.backlog = s.backlog ++ [⟨s.nextId, event⟩] ∧
       out.committed = s.committed ∧ out.outbox = s.outbox ∧
       callbackCurrent out (some (ownerHead s)) = false := by
   cases got : ownerTrigger history.length fact with
@@ -221,8 +221,10 @@ private theorem ownerStage {d s ts history fact out}
         simp [stageOwnerIngress, got, localIngress, commitIngress, ignored, writable, index] at h
     · have admitted : event.core = s.core ∧ event.sourceId.isEmpty = false ∧ key event ∉ s.seen := by
         simpa [not_or] using rejected
-      let next := interrupt { s with nextId := s.nextId + 1, seen := key event :: s.seen }
-        ⟨s.nextId, event⟩
+      let next := { s with
+        nextId := s.nextId + 1
+        seen := key event :: s.seen
+        backlog := s.backlog ++ [Event.mk s.nextId event] }
       have routed : ingest ownerPolicy s event (fun _ => false) = (next, .queued) := by
         simp [ingest, admitted.1, admitted.2.1, admitted.2.2, ownerPolicy, accepted, gate, human, next]
       by_cases writable : Thread.mayWrite d s.core = true <;>
@@ -231,7 +233,7 @@ private theorem ownerStage {d s ts history fact out}
       subst out
       refine ⟨event, rfl, admitted.1, human, rfl, rfl, rfl, rfl, rfl, ?_⟩
       have newer : ownerHead next = some event.sourceId := by
-        simp [ownerHead, next, interrupt, key, source, admitted.1]
+        simp [ownerHead, next, key, source, admitted.1]
       have different : ownerHead s ≠ some event.sourceId := by
         intro same
         unfold ownerHead at same
@@ -291,7 +293,7 @@ theorem verified : Contract := by
     split at h
     · cases h
     · cases h
-    · split at h <;> cases h
+    · cases h
     · rename_i id route
       cases h
       have ok : accepted p e = true := by
@@ -328,7 +330,7 @@ theorem verified : Contract := by
       have yes := List.contains_iff_mem.mpr mem
       rw [fresh] at yes
       contradiction
-    simp [ingest, same, nonempty, ok, absent, gate, human, interrupt, activeEvents]
+    simp [ingest, same, nonempty, ok, absent, gate, human]
   · intro d ts s epoch actions stale
     cases found : s.active <;> simp [commit, found, stale]
   · intro d ts s epoch actions out sent h

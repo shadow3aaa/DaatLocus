@@ -3,10 +3,9 @@ use crate::{
     Request,
     agent_routing::CorePlan,
     agent_tool::{McpCorrelation, McpProviderBinding},
-    kernel::{Kernel, Phase},
     mcp::WorkerReceipt,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,7 +94,6 @@ pub(crate) fn child_binding(
 
 pub(crate) fn receipts(
     db: &Connection,
-    kernel: &Kernel,
     r: &Request,
 ) -> Result<(BTreeSet<Request>, Vec<WorkerReceipt>)> {
     let mut query = db.prepare_cached(
@@ -108,22 +106,15 @@ pub(crate) fn receipts(
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let children = serde_json::from_str::<Vec<Request>>(&row.get::<_, String>(0)?)?;
-        if row.get::<_, Option<bool>>(2)? == Some(true)
-            && let Some(receipt) = settled_receipt(kernel, r, &children, &row.get::<_, String>(1)?)?
-        {
-            out.push(receipt);
+        if row.get::<_, Option<bool>>(2)? == Some(true) {
+            out.push(dispatch_receipt(r, &children, &row.get::<_, String>(1)?)?);
         }
         linked.extend(children);
     }
     Ok((linked, out))
 }
 
-fn settled_receipt(
-    kernel: &Kernel,
-    r: &Request,
-    children: &[Request],
-    plan: &str,
-) -> Result<Option<WorkerReceipt>> {
+fn dispatch_receipt(r: &Request, children: &[Request], plan: &str) -> Result<WorkerReceipt> {
     let CorePlan::NativeFanOut(decision) = serde_json::from_str(plan)? else {
         anyhow::bail!("Router child link is not a native plan");
     };
@@ -131,28 +122,13 @@ fn settled_receipt(
         valid_goals(&decision.goals) && children.len() == decision.goals.len(),
         "Invalid Router child link"
     );
-    let mut joined = Vec::with_capacity(children.len());
-    let mut error = false;
     for child in children {
         ensure!(
             child.parent().as_ref() == Some(r),
             "Router child outside its request"
         );
-        let phase = &kernel
-            .jobs
-            .get(child)
-            .context("Missing Router child task")?
-            .phase;
-        if phase.live() {
-            return Ok(None);
-        }
-        error |= matches!(
-            phase,
-            Phase::Cancelled | Phase::Finished(crate::Outcome::Failure(_))
-        );
-        joined.push(json!({"request":child,"phase":phase}));
     }
-    Ok(Some(WorkerReceipt {
+    Ok(WorkerReceipt {
         correlation: decision.correlation,
         alias: ALIAS.into(),
         arguments: crate::native_delegate::batch_args(
@@ -160,7 +136,7 @@ fn settled_receipt(
             decision.titles.as_deref(),
             !decision.unified,
         )?,
-        result: json!({"children":joined}),
-        error,
-    }))
+        result: json!({"dispatched":true,"children":children}),
+        error: false,
+    })
 }

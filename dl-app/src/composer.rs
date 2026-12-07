@@ -36,9 +36,6 @@ use tessera_ui::{
 struct Draft {
     text: String,
     files: Vec<(u64, String)>,
-    constraints: Vec<String>,
-    /// Constraint being typed, when the constraint field is open.
-    constraint: Option<String>,
     revision: u64,
     error: Option<String>,
 }
@@ -66,17 +63,9 @@ fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, B
     if draft.text.trim().is_empty() && draft.files.is_empty() {
         return;
     }
-    let mut constraints = draft.constraints;
-    constraints.extend(
-        draft
-            .constraint
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty()),
-    );
     let body = Body {
         text: draft.text,
         attachments: draft.files.iter().map(|f| f.0).collect(),
-        constraints,
         ..Body::default()
     };
     // A running main task takes the message as a follow-up; the
@@ -109,15 +98,7 @@ fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, B
 
 /// The session's live main-agent task, if any.
 fn running_task(core: Actor) -> Option<dl_backend::Request> {
-    with_backend(|b| {
-        Ok(b.tasks(core)
-            .into_iter()
-            .filter(|(r, job, _)| r.children.is_empty() && job.phase.live())
-            .map(|(r, ..)| r)
-            .max_by_key(|r| r.key))
-    })
-    .ok()
-    .flatten()
+    with_backend(|b| Ok(b.follow_target(core))).ok().flatten()
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -278,47 +259,28 @@ pub(crate) fn composer(
                                 },
                             );
                     }
-                    if !d.constraints.is_empty() {
-                        let constraints = d.constraints.clone();
-                        lazy_row()
-                            .modifier(Modifier::new().fill_max_width().height(Dp(48.0)))
-                            .item_spacing(Dp(4.0))
-                            .items(constraints.len(), move |i| {
-                                let name = constraints[i].clone();
-                                chip()
-                                    .input(name.clone())
-                                    .leading_icon(filled::RULE_SVG)
-                                    .remove_accessibility_label(
-                                        I18N.format(
-                                            "composer-remove",
-                                            [("name", name.clone().into())],
-                                        ),
-                                    )
-                                    .on_remove(move || {
-                                        edit(model, core, |d| {
-                                            if i < d.constraints.len() {
-                                                d.constraints.remove(i);
-                                            }
-                                        })
-                                    });
-                            });
-                    }
-                    if d.constraint.is_some() {
-                        constraint_field(core, d.revision);
-                    }
                     if let Some(error) = &d.error {
                         text(I18N.format("drawer-error", [("reason", error.clone().into())]))
                             .color(theme.color_scheme.error)
                             .style(theme.typography.body_small);
                     }
                     let following = running_task(core).is_some();
-                    let can_send =
-                        (!d.text.trim().is_empty() || !d.files.is_empty()) && !picking.get();
+                    let has_input = !d.text.trim().is_empty() || !d.files.is_empty();
+                    let stop = !has_input
+                        && with_backend(|b| Ok(b.can_stop_session(core))).unwrap_or(false);
+                    let can_send = has_input && !picking.get();
                     row()
                         .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children(move || {
-                            add_menu(core, picking);
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            icon_button()
+                                .standard()
+                                .round()
+                                .icon(filled::ATTACH_FILE_SVG)
+                                .enabled(!picking.get())
+                                .accessibility_label(I18N.text("workspace-add-attachment"))
+                                .on_click(move || picking.set(true));
                             permission_menu(core);
                             let configured = defaults.get();
                             let available =
@@ -359,14 +321,29 @@ pub(crate) fn composer(
                             icon_button()
                                 .filled()
                                 .round()
-                                .icon(filled::ARROW_UPWARD_SVG)
-                                .enabled(can_send)
-                                .accessibility_label(I18N.text(if following {
+                                .icon(if stop {
+                                    filled::STOP_SVG
+                                } else {
+                                    filled::ARROW_UPWARD_SVG
+                                })
+                                .enabled(stop || can_send)
+                                .accessibility_label(I18N.text(if stop {
+                                    "composer-stop-session"
+                                } else if following {
                                     "composer-follow"
                                 } else {
                                     "workspace-send"
                                 }))
-                                .on_click(move || send(model, core, accepted));
+                                .on_click(move || {
+                                    if stop {
+                                        let result = with_backend(|b| b.stop_session(core));
+                                        edit(model, core, |d| {
+                                            d.error = result.err().map(|e| e.to_string())
+                                        });
+                                    } else {
+                                        send(model, core, accepted);
+                                    }
+                                });
                         });
                 });
         });
@@ -388,106 +365,6 @@ pub(crate) fn composer(
         .provider_default(true)
         .levels(d.chat_levels());
     }
-}
-
-#[tessera]
-fn add_menu(model: Model<ComposerModel>, core: Actor, picking: State<bool>) {
-    let menu = remember(MenuController::new);
-    let anchor = remember(LayoutCoordinates::default);
-    menu_anchor()
-        .controller(menu)
-        .window_anchor(anchor)
-        .placement(MenuPlacement::AboveStart)
-        .anchor_content(move || {
-            icon_button()
-                .standard()
-                .round()
-                .icon(filled::ADD_SVG)
-                .enabled(!picking.get())
-                .modifier(Modifier::new().on_layout_coordinates(move |c| {
-                    anchor.set_if_changed(c);
-                }))
-                .accessibility_label(I18N.text("workspace-extra"))
-                .on_click(move || menu.with_mut(MenuController::toggle));
-        })
-        .menu_content(move |scope| {
-            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-            menu_item()
-                .menu(scope.clone())
-                .leading_icon(filled::ATTACH_FILE_SVG)
-                .label(I18N.text("workspace-add-attachment"))
-                .on_click(move || picking.set(true));
-            menu_item()
-                .menu(scope.clone())
-                .leading_icon(filled::RULE_SVG)
-                .label(I18N.text("workspace-add-constraint"))
-                .on_click(move || {
-                    edit(model, core, |d| {
-                        d.constraint.get_or_insert_with(String::new);
-                    })
-                });
-        });
-}
-
-#[tessera]
-fn constraint_field(model: Model<ComposerModel>, core: Actor, revision: u64) {
-    let commit = move || {
-        edit(model, core, |d| {
-            if let Some(c) = d.constraint.take() {
-                let c = c.trim().to_owned();
-                if !c.is_empty() {
-                    d.constraints.push(c);
-                }
-            }
-        })
-    };
-    row()
-        .modifier(Modifier::new().fill_max_width())
-        .cross_axis_alignment(CrossAxisAlignment::Center)
-        .children(move || {
-            key(revision, || {
-                let input = remember(|| {
-                    tessera_components::md3::text_input::TextInputController::new(
-                        Dp(16.0),
-                        None,
-                    )
-                });
-                // The closing menu hands focus back to its anchor; keep asking
-                // for a few frames until the field holds it.
-                let attempts = remember(|| 0_u8);
-                text_field()
-                    .outlined()
-                    .controller(input)
-                    .modifier(Modifier::new().weight(1.0).on_layout_coordinates(move |_| {
-                        if attempts.get() < 12 && !input.with(|i| i.is_focused()) {
-                            attempts.with_mut(|n| *n += 1);
-                            input.with(
-                                tessera_components::md3::text_input::TextInputController::request_focus,
-                            );
-                        }
-                    }))
-                    .min_width(Dp::ZERO)
-                    .label(I18N.text("workspace-add-constraint"))
-                    .accessibility_label(I18N.text("workspace-add-constraint"))
-                    .on_change(move |s: String| {
-                        edit(model, core, |d| d.constraint = Some(s.clone()));
-                        s
-                    })
-                    .on_submit(commit);
-            });
-            icon_button()
-                .standard()
-                .round()
-                .icon(filled::CHECK_SVG)
-                .accessibility_label(I18N.text("composer-constraint-confirm"))
-                .on_click(commit);
-            icon_button()
-                .standard()
-                .round()
-                .icon(filled::CLOSE_SVG)
-                .accessibility_label(I18N.text("composer-constraint-cancel"))
-                .on_click(move || edit(model, core, |d| d.constraint = None));
-        });
 }
 
 /// Select the terminal mode for this session.

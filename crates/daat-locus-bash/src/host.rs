@@ -80,7 +80,7 @@ pub fn dispatch_process() -> i32 {
     let windows_name = name.to_ascii_lowercase();
     #[cfg(windows)]
     let name = windows_name.strip_suffix(".exe").unwrap_or(&windows_name);
-    if name == "tools" || name == "github" || name.starts_with("mcp__") {
+    if matches!(name, "tools" | "github" | "mcp") || name.starts_with("mcp__") {
         return crate::tool_port::invoke(name, &args);
     }
     let Some(applet) = lookup(name) else {

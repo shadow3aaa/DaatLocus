@@ -99,6 +99,12 @@ enum Delegation {
     Reject,
     Apply(Event),
 }
+pub(crate) const ROUTER_MAILBOX_WAIT: &str = "router-mailbox";
+const CONVERSATION_FACT: &str = "json_type(body,'$.Accept') IS NOT NULL OR
+    json_type(body,'$.Follow') IS NOT NULL OR json_type(body,'$.Reply') IS NOT NULL";
+const CONVERSATION_CORE: &str = "coalesce(json_extract(body,'$.Accept[0]'),
+    json_extract(body,'$.Follow[0].core'), json_extract(body,'$.Reply[0].core'))";
+
 impl Resources for Boundary<'_> {
     fn available(&self, c: &Call) -> bool {
         c.resource == 0 || (c.resource == crate::terminal::RESOURCE && self.terminal.is_some())
@@ -111,7 +117,17 @@ impl Resources for Boundary<'_> {
     }
     fn satisfied(&self, r: &Request, source: Turn, why: &str) -> bool {
         match why {
+            ROUTER_MAILBOX_WAIT => {
+                r.children.is_empty() && agent_routing::has_pending(self.db, r).unwrap_or(false)
+            }
             "child" => {
+                // Interactive roots from older snapshots used the join tag.
+                if r.children.is_empty()
+                    && agent_routing::idle_task_source(self.db, r).is_ok_and(|s| s.is_none())
+                    && agent_routing::has_pending(self.db, r).unwrap_or(false)
+                {
+                    return true;
+                }
                 let mut children = self
                     .k
                     .jobs
@@ -305,10 +321,14 @@ impl Store {
                 core INTEGER NOT NULL, turn_key INTEGER NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY(core, turn_key)
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS snapshot_v3(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
+             CREATE TABLE IF NOT EXISTS snapshot_v3(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS conversation_fact_core
+            ON facts({CONVERSATION_CORE}, id) WHERE {CONVERSATION_FACT};"
+        ))?;
         tx.execute_batch(frontend_settings::SCHEMA)?;
         tx.execute_batch(crate::terminal::SCHEMA)?;
-        tx.execute_batch(crate::threads::SCHEMA)?;
+        crate::threads::init(&tx)?;
         tx.execute_batch(crate::native_channel::SCHEMA)?;
         tx.execute_batch(crate::permission::SCHEMA)?;
         crate::permission::ensure_auto_policy(&tx)?;
@@ -320,6 +340,7 @@ impl Store {
         tx.execute_batch(crate::context_compaction::SCHEMA)?;
         tx.execute_batch(crate::bash_tools::SCHEMA)?;
         tx.execute_batch(crate::agent_routing::SCHEMA)?;
+        crate::agent_routing::migrate_mail_scope(&tx)?;
         tx.execute_batch(crate::native_router::SCHEMA)?;
         tx.execute_batch(crate::dispatch_route::SCHEMA)?;
         tx.execute_batch(crate::native_router_read::SCHEMA)?;
@@ -763,11 +784,59 @@ impl Store {
         &mut self,
         core: Actor,
         worker: Actor,
-    ) -> Result<Option<(crate::threads::InboxTicket, crate::ThreadMessage)>> {
+    ) -> Result<Option<(crate::threads::InboxTicket, Vec<crate::ThreadMessage>)>> {
         if !self.idle_writer() || !self.worker_inbox_ready(core, worker) {
             return Ok(None);
         }
         crate::threads::claim_worker(&mut self.db, core, worker, self.generation)
+    }
+
+    pub(crate) fn claim_worker_at_boundary(
+        &mut self,
+        r: &Request,
+        turn: Turn,
+    ) -> Result<Option<(crate::threads::InboxTicket, Vec<crate::ThreadMessage>)>> {
+        if !self.worker_mail_turn(r, turn) {
+            return Ok(None);
+        }
+        crate::threads::claim_worker(&mut self.db, r.core, turn.actor, self.generation)
+    }
+
+    pub(crate) fn worker_mail_turn(&self, r: &Request, turn: Turn) -> bool {
+        self.foreground
+            && self.kernel.online()
+            && self.active_session(r.core)
+            && self.kernel.owns(r, turn)
+            && self
+                .kernel
+                .jobs
+                .get(r)
+                .is_some_and(|job| job.phase == Phase::Running)
+            && crate::team::live(&self.kernel, r, turn.actor)
+    }
+
+    pub(crate) fn finish_worker_task_mail(
+        &mut self,
+        ticket: crate::threads::InboxTicket,
+        r: &Request,
+        turn: Turn,
+        success: bool,
+    ) -> Result<bool> {
+        if !self.foreground
+            || self.generation != ticket.generation
+            || ticket.core != r.core
+            || ticket.worker != turn.actor
+        {
+            return Ok(false);
+        }
+        let owned = self.worker_mail_turn(r, turn);
+        crate::threads::finish_worker(
+            &mut self.db,
+            ticket,
+            owned,
+            crate::threads::InboxCompletion::Task(success.then_some(r)),
+            &self.kernel,
+        )
     }
 
     pub(crate) fn finish_worker_delivery(
@@ -781,7 +850,13 @@ impl Store {
         let eligible = self.kernel.online()
             && self.active_session(ticket.core)
             && self.kernel.workers.get(&ticket.worker) == Some(&ticket.core);
-        crate::threads::finish_worker(&mut self.db, ticket, eligible, value)
+        crate::threads::finish_worker(
+            &mut self.db,
+            ticket,
+            eligible,
+            crate::threads::InboxCompletion::Detached(value),
+            &self.kernel,
+        )
     }
 
     pub(crate) fn next_assessment(&self, after: Option<Actor>) -> Result<Option<(Actor, u64)>> {
@@ -832,7 +907,11 @@ impl Store {
         ticket: IdleTicket,
         answer: &agent_routing::IdleAnswer,
     ) -> Result<bool> {
-        if !self.foreground || !self.kernel.online() || !self.active_session(ticket.core) {
+        if !self.foreground
+            || !self.kernel.online()
+            || !self.active_session(ticket.core)
+            || self.conversation_ready(ticket.core)
+        {
             return Ok(false);
         }
         self.agent_router(ticket.core).commit_idle(ticket, answer)
@@ -865,7 +944,7 @@ impl Store {
         if !self.owns_router_core(generation, r, turn) {
             return Ok(None);
         }
-        self.agent_router(r.core).begin_core()
+        self.agent_router(r.core).begin_core(r)
     }
 
     pub(crate) fn continue_router_core(
@@ -968,7 +1047,7 @@ impl Store {
         let outcome = crate::native_channel::stage(&tx, access, r, turn.actor, selection)?;
         if outcome == Commit::Applied {
             if let Some(epoch) = epoch {
-                agent_routing::abandon_core_in(&tx, r.core, epoch)?;
+                agent_routing::acknowledge_core_in(&tx, r.core, epoch)?;
             }
             tx.commit()?;
         }
@@ -990,7 +1069,12 @@ impl Store {
         let mut legacy = None;
         let mut linked = None;
         let mut events = match plan {
+            CorePlan::Finish(Outcome::Success(answer)) if self.has_live_child(r) => vec![
+                Event::Reply(r.clone(), answer, turn),
+                Event::WaitFor(r.clone(), ROUTER_MAILBOX_WAIT.into(), turn),
+            ],
             CorePlan::Finish(outcome) => self.core_result_events(turn, r, &outcome)?,
+            CorePlan::Refresh => vec![Event::WaitFor(r.clone(), ROUTER_MAILBOX_WAIT.into(), turn)],
             CorePlan::FanOut(goals) if crate::native_router::valid_goals(&goals) => {
                 let events = self.fan_out_events(r, turn, &goals)?;
                 legacy = Some(crate::dispatch_route::legacy_children(r, &goals, &events)?);
@@ -1847,6 +1931,54 @@ impl Store {
             .query_map(params![cursor, requested.min(cap)], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+
+    /// ActorBoundary.transcriptOrder. Seek only this session's conversation facts.
+    pub(crate) fn conversation_order(
+        &self,
+        core: Actor,
+    ) -> Result<Vec<crate::ConversationMessage>> {
+        use crate::ConversationMessage::{Owner, Reply};
+        let mut q = self.db.prepare_cached(&format!(
+            "SELECT body FROM facts
+            WHERE ({CONVERSATION_FACT}) AND {CONVERSATION_CORE}=?1 ORDER BY id"
+        ))?;
+        let mut owners = std::collections::BTreeMap::<u64, usize>::new();
+        let mut answers = std::collections::BTreeMap::<u64, usize>::new();
+        let mut out = Vec::new();
+        for body in q.query_map([core], |row| row.get::<_, String>(0))? {
+            let event = serde_json::from_str(&body?)?;
+            let r = match &event {
+                Event::Accept(_, _, _, r) | Event::Follow(r, ..) | Event::Reply(r, ..) => r,
+                _ => continue,
+            };
+            if !r.children.is_empty() || self.kernel.superseded(r) {
+                continue;
+            }
+            match event {
+                Event::Accept(..) => {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = owners.entry(r.key) {
+                        out.push(Owner(r.key, 0));
+                        slot.insert(1);
+                    }
+                }
+                Event::Follow(..) => {
+                    if let Some(ordinal) = owners.get_mut(&r.key) {
+                        out.push(Owner(r.key, *ordinal));
+                        *ordinal += 1;
+                    }
+                }
+                Event::Reply(..) => {
+                    if owners.contains_key(&r.key) {
+                        let ordinal = answers.entry(r.key).or_default();
+                        out.push(Reply(r.key, *ordinal));
+                        *ordinal += 1;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Ok(out)
+    }
     pub fn feed_len(&self) -> Result<u64> {
         Ok(self
             .db
@@ -1999,8 +2131,18 @@ impl Store {
                 turn,
             ));
         }
-        events.push(Event::WaitFor(r.clone(), "child".into(), turn));
+        events.push(Event::WaitFor(r.clone(), ROUTER_MAILBOX_WAIT.into(), turn));
         Ok(events)
+    }
+
+    fn has_live_child(&self, r: &Request) -> bool {
+        self.kernel
+            .jobs
+            .range(r.child(0)..)
+            .take_while(|(id, _)| {
+                id.core == r.core && id.key == r.key && id.children.starts_with(&r.children)
+            })
+            .any(|(id, j)| id.children.len() == r.children.len() + 1 && j.phase.live())
     }
 
     /// Editing.Stage: stop, switch history, and enqueue without publishing a partial edit.
@@ -2139,6 +2281,12 @@ impl Store {
             // OwnerCommit stages ingress on the same preceding prefix as the
             // Actor guard, including any earlier facts in this transaction.
             crate::agent_routing::stage_owner_ingress(&tx, &k, k.length, e)?;
+            if let Event::Cancel(r) = e
+                && !r.children.is_empty()
+                && let Some(turn) = k.jobs.get(r).and_then(|job| k.owning_turn(r, job))
+            {
+                crate::threads::release_worker_claim(&tx, r.core, turn.actor)?;
+            }
             k.apply(e);
             tx.execute(
                 "INSERT INTO facts(body) VALUES (?)",

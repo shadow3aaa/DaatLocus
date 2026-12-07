@@ -3,15 +3,15 @@ resolver = "3"
 members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/daat-locus-sandbox", "crates/tessera-markdown"]
 
 [workspace.dependencies]
-cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-build = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
-tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "a856bf9342ce93c0aefb86b1bf70b0921acad11a" }
+cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-build = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "32ba01f220cca342ad2785db32dd37b9ec1259d2" }
 
 [profile.dev]
 debug = 0

@@ -23,7 +23,7 @@ abbrev turnB : Turn := ⟨wb,0,pair.length+1⟩
 syntax "guard_ok" : tactic
 macro_rules | `(tactic| guard_ok) => `(tactic| repeat' first
   | exact ⟨Phase.queued,rfl,True.intro⟩ | exact ⟨Phase.running,rfl,True.intro⟩
-  | exact ⟨0,rfl⟩ | exact ⟨1,rfl⟩ | exact Or.inl rfl | rfl | decide | constructor)
+  | exact ⟨0,rfl⟩ | exact ⟨1,rfl⟩ | exact Or.inl rfl | rfl | decide | constructor!)
 
 theorem push {d s e} (rs : Reach (model d) s) (g : Guard d s e) : Reach (model d) (e::s) := .next rs ⟨g,rfl⟩
 

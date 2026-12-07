@@ -300,6 +300,17 @@ pub(crate) fn stage(
                 text,
                 &[],
             )?;
+            if actor != core && accessible(db, core, core, *id, true)? {
+                crate::agent_routing::stage_worker_message(
+                    db,
+                    access,
+                    actor,
+                    Some(r.key),
+                    format!("channel/{rowid}"),
+                    Some(*id),
+                    text.clone(),
+                )?;
+            }
             // The channel owns the text; execution receipts are not an archive.
             (
                 json!({"action":"post","channel_id":id}),

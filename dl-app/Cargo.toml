@@ -42,6 +42,7 @@ chrono = { version = "0.4", default-features = false, features = [
 ureq = { version = "3", features = ["json", "win-system-proxy"] }
 open = "5"
 serde = { version = "1.0.229", features = ["derive"] }
+tempfile = "3"
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 rfd = "0.17.2"
@@ -58,4 +59,3 @@ tessera-build.workspace = true
 [target.'cfg(target_os = "android")'.dependencies]
 flate2 = "1"
 tar = "0.4"
-tempfile = "3"

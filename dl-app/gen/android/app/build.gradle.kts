@@ -11,6 +11,10 @@ val tessera = Properties().apply {
     rootProject.file("tessera.properties").reader().use(::load)
 }
 
+val signingProperties = rootProject.file("signing/release.properties")
+// Use the local copy, not the original storeFile path saved in the properties.
+val releaseKeystore = signingProperties.resolveSibling("release.p12")
+
 android {
     namespace = "org.daatlocus.dl"
     sourceSets.getByName("main").res.srcDir("src/main/tessera-res")
@@ -31,6 +35,25 @@ android {
         versionName = tessera.getProperty("versionName")
         manifestPlaceholders["tesseraLibName"] = tessera.getProperty("libName")
     }
+    val localReleaseSigning = if (signingProperties.exists() || releaseKeystore.exists()) {
+        require(signingProperties.isFile && releaseKeystore.isFile) {
+            "Android release signing requires both signing/release.properties and signing/release.p12."
+        }
+        val credentials = Properties().apply { signingProperties.inputStream().use(::load) }
+        val alias = requireNotNull(credentials.getProperty("keyAlias")?.takeIf { it.isNotBlank() }) {
+            "Missing keyAlias in signing/release.properties."
+        }
+        val password = requireNotNull(credentials.getProperty("password")?.takeIf { it.isNotEmpty() }) {
+            "Missing password in signing/release.properties."
+        }
+        signingConfigs.create("localRelease") {
+            storeFile = releaseKeystore
+            storeType = "PKCS12"
+            keyAlias = alias
+            storePassword = password
+            keyPassword = password
+        }
+    } else null
     buildTypes {
         getByName("debug") {
             isDebuggable = true
@@ -44,6 +67,7 @@ android {
             }
         }
         getByName("release") {
+            signingConfig = localReleaseSigning
             isMinifyEnabled = true
             proguardFiles(
                 *fileTree(".") { include("**/*.pro") }
@@ -60,8 +84,8 @@ rust {
     debugDirtyOverlay = System.getenv("TESSERA_DEBUG_DIRTY_OVERLAY") == "1"
 }
 
-// Until Tessera #292 lands, keep asset merging behind rust-build, which
-// delivers the pruned assets. cargo-tessera regenerates buildSrc on every build.
+// Match Tessera #292 when an older cargo-tessera regenerates buildSrc.
+// Rust build must deliver the pruned assets before Gradle merges them.
 afterEvaluate {
     for (profile in listOf("Debug", "Release")) {
         for (arch in listOf("Universal", "Arm64")) {

@@ -14,7 +14,7 @@ use std::{
     },
     thread,
 };
-use ureq::http::{HeaderMap, HeaderValue};
+use ureq::http::{HeaderMap, HeaderName, HeaderValue};
 
 const OPEN: u8 = 0;
 const FAILED: u8 = 1;
@@ -31,12 +31,19 @@ const PROTOCOL: &str = "mcp-protocol-version";
 #[derive(Clone)]
 pub(super) struct Route {
     endpoint: url::Url,
-    authorization: Option<HeaderValue>,
+    headers: HeaderMap,
     agent: ureq::Agent,
 }
 
 impl Route {
     pub fn new(options: McpHttpOptions) -> Result<Self> {
+        Self::with_headers(options, &Default::default())
+    }
+
+    pub fn with_headers(
+        options: McpHttpOptions,
+        extra: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
         let endpoint = url::Url::parse(&options.endpoint)
             .map_err(|_| anyhow::anyhow!("Invalid MCP endpoint URL"))?;
         let loopback = match endpoint.host() {
@@ -53,20 +60,46 @@ impl Route {
                 && endpoint.fragment().is_none(),
             "MCP endpoint must use HTTPS or a loopback HTTP address, without credentials, query or fragment"
         );
-        let authorization = options
-            .bearer
-            .map(|token| {
-                ensure!(
-                    !token.is_empty()
-                        && token.len() <= 4096
-                        && token.bytes().all(|c| (0x21..=0x7e).contains(&c)),
-                    "Invalid MCP bearer token"
-                );
-                let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
-                value.set_sensitive(true);
-                Ok(value)
-            })
-            .transpose()?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in extra {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| anyhow::anyhow!("Invalid MCP header name"))?;
+            ensure!(
+                !matches!(
+                    name.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "accept"
+                        | "content-type"
+                        | SESSION
+                        | PROTOCOL
+                ),
+                "MCP protocol headers are set by the client"
+            );
+            let mut value = HeaderValue::from_str(value)
+                .map_err(|_| anyhow::anyhow!("Invalid MCP header value"))?;
+            value.set_sensitive(true);
+            ensure!(
+                headers.insert(name, value).is_none(),
+                "Duplicate MCP header name"
+            );
+        }
+        if let Some(token) = options.bearer {
+            ensure!(
+                !headers.contains_key("authorization"),
+                "Provide either bearer or an Authorization header"
+            );
+            ensure!(
+                !token.is_empty()
+                    && token.len() <= 4096
+                    && token.bytes().all(|c| (0x21..=0x7e).contains(&c)),
+                "Invalid MCP bearer token"
+            );
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+            value.set_sensitive(true);
+            headers.insert("authorization", value);
+        }
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
@@ -76,7 +109,7 @@ impl Route {
             .into();
         Ok(Self {
             endpoint,
-            authorization,
+            headers,
             agent,
         })
     }
@@ -228,8 +261,8 @@ impl Drop for Http {
                     .delete(route.endpoint.as_str())
                     .header(PROTOCOL, VERSION)
                     .header(SESSION, session);
-                if let Some(auth) = route.authorization {
-                    request = request.header("authorization", auth);
+                for (name, value) in &route.headers {
+                    request = request.header(name, value.clone());
                 }
                 let _ = request.call();
             });
@@ -260,8 +293,8 @@ impl Exchange {
             .post(route.endpoint.as_str())
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json");
-        if let Some(auth) = &route.authorization {
-            req = req.header("authorization", auth);
+        for (name, value) in &route.headers {
+            req = req.header(name, value.clone());
         }
         let session = if purpose == Purpose::Initialize {
             None

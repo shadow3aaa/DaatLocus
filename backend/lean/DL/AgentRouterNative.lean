@@ -33,9 +33,8 @@ inductive Commit (dir : Thread.Directory) (h : Runtime.State) (s : Router) (queu
     Commit dir h s queue generation t decision true out pending
       (some ⟨⟨t.request,t.epoch,.fanOut decision.goals⟩,decision.correlation⟩)
 
-/-- Each settled native dispatch is presented as a native pair, with linked
-    children read from the committed dispatch in goal order.
-    No native-linked outcome is also included as ordinary child context. -/
+/-- The native pair confirms dispatch in goal order. Child outcomes arrive
+    separately as mailbox messages; the tool receipt does not join Workers. -/
 def ordinaryChildren (native children : List Request) : List Request :=
   children.filter (!native.contains ·)
 
@@ -48,15 +47,15 @@ structure Report where
   correlation : Correlation
   children : List Request
 
-def receipt (row : Report) (request : Request) (phase : Request → Option Phase) :=
-  if row.request == request then (AgentNativeParallel.join phase row.children).map (row.correlation, ·)
+def receipt (row : Report) (request : Request) (settled : Bool) :=
+  if settled && row.request == request then some (row.correlation, row.children)
   else none
 
-def receipts (rows : List Report) (request : Request) (phase : Request → Option Phase) :=
-  rows.filterMap fun row => receipt row request phase
+def receipts (rows : List Report) (request : Request) :=
+  rows.filterMap fun row => receipt row request true
 
-theorem includesSettled {rows r phase row result} (known : row ∈ rows)
-    (settled : receipt row r phase = some result) : result ∈ receipts rows r phase := by
+theorem includesSettled {rows r row result} (known : row ∈ rows)
+    (settled : receipt row r true = some result) : result ∈ receipts rows r := by
   exact List.mem_filterMap.mpr ⟨row, known, settled⟩
 
 structure Contract : Prop where
@@ -77,10 +76,11 @@ structure Contract : Prop where
     else out = s ∧ pending = q ∧ row = none
   localOnly : ∀ dev dir g c h queue out pending, Reach (Runtime.model dev) h →
     ApplyPlan dev dir g c h queue true out pending → ∀ e ∈ out, e ∉ h → ∀ call, e ≠ .issue call
-  scopedReceipt : ∀ row r phase correlation results, receipt row r phase = some (correlation,results) →
-    r = row.request ∧ correlation = row.correlation ∧ AgentNativeParallel.join phase row.children = some results
-  allSettled : ∀ rows r phase row result, row ∈ rows → receipt row r phase = some result →
-    result ∈ receipts rows r phase
+  scopedReceipt : ∀ row r settled correlation children, receipt row r settled = some (correlation,children) →
+    settled = true ∧ r = row.request ∧ correlation = row.correlation ∧ children = row.children
+  allSettled : ∀ rows r row result, row ∈ rows → receipt row r true = some result →
+    result ∈ receipts rows r
+  noChildJoin : ∀ row, receipt row row.request true = some (row.correlation,row.children)
 
 theorem verified : Contract := by
   constructor
@@ -110,16 +110,14 @@ theorem verified : Contract := by
     have hstep := AgentPump.verified.atomicApply _ _ _ _ _ _ _ _ _ reach applied
     simp only [ite_true] at hstep
     exact hstep.2.2.1
-  · intro row r phase correlation results h
+  · intro row r settled correlation children h
     unfold receipt at h
     split at h <;> try contradiction
     rename_i same
-    cases joined : AgentNativeParallel.join phase row.children with
-    | none => simp [joined] at h
-    | some vals =>
-      simp [joined] at h
-      obtain ⟨rfl,rfl⟩ := h
-      exact ⟨(beq_iff_eq.mp same).symm,rfl,rfl⟩
+    obtain ⟨done, req⟩ := Bool.and_eq_true_iff.mp same
+    cases h
+    exact ⟨done,(beq_iff_eq.mp req).symm,rfl,rfl⟩
   · intros; apply includesSettled <;> assumption
+  · intro row; simp [receipt]
 
 end DL.AgentRouterNative

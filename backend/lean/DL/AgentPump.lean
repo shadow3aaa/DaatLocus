@@ -5,6 +5,11 @@ namespace DL.AgentPump
 
 open _root_.DL.Runtime AgentRouting
 
+def mailboxWait : String := "router-mailbox"
+
+def hasLiveChild (s : Runtime.State) (r : Request) : Prop :=
+  ∃ key, Runtime.live s (.child r key)
+
 /-- The production conversation adapter can also capture an empty event page:
     a pre-existing root or a continuation after joining Workers still reasons.
     Extra events are context; they grant no authority over another root. -/
@@ -45,10 +50,12 @@ theorem continuationPreservesBacklog {s g r src out b t}
 inductive Plan where
   | finish (outcome : Outcome)
   | fanOut (goals : List String)
+  | refresh
 
 def Plan.valid : Plan → Bool
   | .finish _ => true
   | .fanOut goals => !goals.isEmpty && goals.all (! ·.isEmpty)
+  | .refresh => true
 
 structure Pending where
   request : Request
@@ -96,11 +103,21 @@ inductive Goals (dev : Device) (r : Request) (src : Turn) (body : Body) :
 
 inductive Effects (dev : Device) (s : Runtime.State) (r : Request) (src : Turn) :
     Plan → Runtime.State → Prop where
-  | finish : Adapter.CoreResult dev s r src value completed → Guard dev completed (.endTurn src) →
+  | finish : (∀ answer, value = .success answer → ¬ hasLiveChild s r) →
+    Adapter.CoreResult dev s r src value completed → Guard dev completed (.endTurn src) →
     Effects dev s r src (.finish value) (.endTurn src :: completed)
   | fanOut : job s r = some j → Goals dev r src j.input s goals dispatched →
-    Guard dev dispatched (.waitFor r "child" src) → Guard dev (.waitFor r "child" src :: dispatched) (.endTurn src) →
-    Effects dev s r src (.fanOut goals) (.endTurn src :: .waitFor r "child" src :: dispatched)
+    Guard dev dispatched (.waitFor r mailboxWait src) →
+    Guard dev (.waitFor r mailboxWait src :: dispatched) (.endTurn src) →
+    Effects dev s r src (.fanOut goals) (.endTurn src :: .waitFor r mailboxWait src :: dispatched)
+  | interim : hasLiveChild s r → Guard dev s (.reply r answer src) →
+    Guard dev (.reply r answer src :: s) (.waitFor r mailboxWait src) →
+    Guard dev (.waitFor r mailboxWait src :: .reply r answer src :: s) (.endTurn src) →
+    Effects dev s r src (.finish (.success answer))
+      (.endTurn src :: .waitFor r mailboxWait src :: .reply r answer src :: s)
+  | refresh : Guard dev s (.waitFor r mailboxWait src) →
+    Guard dev (.waitFor r mailboxWait src :: s) (.endTurn src) →
+    Effects dev s r src .refresh (.endTurn src :: .waitFor r mailboxWait src :: s)
 
 /-- Apply from a durable pending row using current authority, not the Provider
     epoch or the old Actor turn. SQLite publishes the guarded fact/feed prefix
@@ -162,7 +179,7 @@ private theorem advanceEffects {dev h r src plan after} (base : Reach (model dev
     (effects : Effects dev h r src plan after) : Reach (model dev) after ∧
       (∀ e ∈ after, e ∉ h → ∀ call, e ≠ .issue call) := by
   cases effects with
-  | finish staged release =>
+  | finish _ staged release =>
     refine ⟨.next ((Adapter.verified dev).coreResult base staged).2 ⟨release, rfl⟩, ?_⟩
     intro e seen absent call
     cases staged
@@ -179,6 +196,16 @@ private theorem advanceEffects {dev h r src plan after} (base : Reach (model dev
     rcases List.mem_cons.mp tail with eq | tail
     · subst e; simp
     exact safe e tail absent call
+  | interim _ reply waiting release =>
+    refine ⟨.next (.next (.next base ⟨reply, rfl⟩) ⟨waiting, rfl⟩) ⟨release, rfl⟩, ?_⟩
+    intro e seen absent call
+    simp [absent] at seen
+    rcases seen with rfl | rfl | rfl <;> (intro eq; cases eq)
+  | refresh waiting release =>
+    refine ⟨.next (.next base ⟨waiting, rfl⟩) ⟨release, rfl⟩, ?_⟩
+    intro e seen absent call
+    simp [absent] at seen
+    rcases seen with rfl | rfl <;> (intro eq; cases eq)
 
 theorem verified : Contract := by
   constructor

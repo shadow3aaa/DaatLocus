@@ -52,11 +52,27 @@ pub(crate) const SCHEMA: &str = "
     );
     CREATE TABLE IF NOT EXISTS thread_worker_receipts(
         core INTEGER NOT NULL, worker INTEGER NOT NULL, thread INTEGER NOT NULL,
-        message INTEGER NOT NULL, body TEXT NOT NULL,
+         message INTEGER NOT NULL, body TEXT NOT NULL, request TEXT,
         PRIMARY KEY(core,worker,thread,message)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS thread_claims_by_channel ON thread_worker_claims(core,thread);
     CREATE INDEX IF NOT EXISTS thread_receipts_by_channel ON thread_worker_receipts(core,thread);";
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let has_request = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_worker_receipts') WHERE name='request')",
+        [], |r| r.get::<_, bool>(0),
+    )?;
+    if !has_request {
+        db.execute_batch("ALTER TABLE thread_worker_receipts ADD COLUMN request TEXT;")?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS thread_worker_context ON
+        thread_worker_receipts(core,worker,request,message DESC) WHERE request IS NOT NULL;",
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -112,6 +128,7 @@ pub struct ThreadMessage {
 pub enum WorkerInboxResult {
     Ignored,
     Contribution { summary: String },
+    InTask,
 }
 
 impl WorkerInboxResult {
@@ -119,6 +136,7 @@ impl WorkerInboxResult {
         match self {
             Self::Ignored => true,
             Self::Contribution { summary } => fits(summary, 16_384),
+            Self::InTask => false, // Only the writer can record this receipt.
         }
     }
 }
@@ -131,8 +149,12 @@ pub(crate) struct InboxTicket {
     pub expires: Instant,
     thread: ThreadId,
     message: ThreadMessageId,
+    ids: [u64; WORKER_PAGE_LIMIT],
+    count: usize,
     nonce: i64,
 }
+
+const WORKER_PAGE_LIMIT: usize = 32; // DL.AgentMailbox.Batch.limit
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ThreadObject {
@@ -310,17 +332,18 @@ pub(crate) fn append_in(
     )
     .map_err(id_error)?;
     let message = tx.last_insert_rowid();
-    if !is_channel(tx, access.core, id)? {
-        let mut query =
-            tx.prepare("SELECT worker FROM thread_subscriptions WHERE core=?1 AND thread=?2")?;
-        let workers = query.query_map(params![core, thread], |r| r.get::<_, i64>(0))?;
-        let mut insert = tx
-            .prepare("INSERT INTO thread_inbox(core,thread,worker,message) VALUES (?1,?2,?3,?4)")?;
-        for worker in workers {
-            let worker = worker?;
-            if access.belongs(worker as Actor) {
-                insert.execute(params![core, thread, worker, message])?;
-            }
+    let channel = is_channel(tx, access.core, id)?;
+    let mut query =
+        tx.prepare("SELECT worker FROM thread_subscriptions WHERE core=?1 AND thread=?2")?;
+    let workers = query.query_map(params![core, thread], |r| r.get::<_, i64>(0))?;
+    let mut insert =
+        tx.prepare("INSERT INTO thread_inbox(core,thread,worker,message) VALUES (?1,?2,?3,?4)")?;
+    for worker in workers {
+        let worker = worker?;
+        if access.belongs(worker as Actor)
+            && (!channel || author != ThreadPrincipal::Worker(worker as Actor))
+        {
+            insert.execute(params![core, thread, worker, message])?;
         }
     }
     Ok(ThreadMessageId(message as u64))
@@ -504,15 +527,29 @@ impl Threads<'_> {
     }
 }
 
-/// Scope and order are checked on the same immutable row at claim and commit.
-fn worker_head(db: &Connection, core: Actor, worker: Actor) -> Result<Option<StoredMessage>> {
-    Ok(db.prepare_cached("SELECT m.id,m.thread,m.author_kind,m.author,m.source_key,m.text,m.links
+/// Ascending scoped prefix; appends past its cutoff cannot join this claim.
+fn worker_page(
+    db: &Connection,
+    core: Actor,
+    worker: Actor,
+    through: u64,
+) -> Result<Vec<StoredMessage>> {
+    let mut q = db.prepare_cached("SELECT m.id,m.thread,m.author_kind,m.author,m.source_key,m.text,m.links
         FROM thread_inbox i INDEXED BY thread_inbox_worker_seek
         CROSS JOIN thread_subscriptions s ON s.core=i.core AND s.thread=i.thread AND s.worker=i.worker
         CROSS JOIN threads t ON t.core=i.core AND t.id=i.thread
         CROSS JOIN thread_messages m ON m.core=i.core AND m.thread=i.thread AND m.id=i.message
-        WHERE i.core=?1 AND i.worker=?2 ORDER BY i.message LIMIT 1")?
-        .query_row(params![actor_key(core),actor_key(worker)], message_row).optional()?)
+        WHERE i.core=?1 AND i.worker=?2 AND i.message<=?3 ORDER BY i.message LIMIT ?4")?;
+    Ok(q.query_map(
+        params![
+            actor_key(core),
+            actor_key(worker),
+            through,
+            WORKER_PAGE_LIMIT
+        ],
+        message_row,
+    )?
+    .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn has_worker_delivery(db: &Connection, core: Actor, worker: Actor) -> Result<bool> {
@@ -537,29 +574,76 @@ pub(crate) fn claim_worker(
     core: Actor,
     worker: Actor,
     generation: u64,
-) -> Result<Option<(InboxTicket, ThreadMessage)>> {
+) -> Result<Option<(InboxTicket, Vec<ThreadMessage>)>> {
     let now = Instant::now();
     let tx = db.transaction()?;
     if worker_claimed(&tx, core, worker)? {
         return Ok(None);
     }
-    let Some(row) = worker_head(&tx, core, worker)? else {
+    let rows = worker_page(&tx, core, worker, i64::MAX as u64)?;
+    let Some(first) = rows.first() else {
         return Ok(None);
     };
-    let message = row.decode()?;
     tx.execute("INSERT INTO thread_worker_claims(core,worker,thread,message,generation) VALUES (?1,?2,?3,?4,?5)",
-        params![actor_key(core),actor_key(worker),message.thread.0,message.id.0,generation]).map_err(id_error)?;
+        params![actor_key(core),actor_key(worker),first.thread,first.id,generation]).map_err(id_error)?;
+    let mut ids = [0; WORKER_PAGE_LIMIT];
+    for (id, row) in ids.iter_mut().zip(&rows) {
+        *id = row.id;
+    }
     let ticket = InboxTicket {
         core,
         worker,
         generation,
         expires: now + Duration::from_secs(25),
-        thread: message.thread,
-        message: message.id,
+        thread: ThreadId(first.thread),
+        message: ThreadMessageId(first.id),
+        ids,
+        count: rows.len(),
         nonce: tx.last_insert_rowid(),
     };
+    let messages = rows
+        .into_iter()
+        .map(StoredMessage::decode)
+        .collect::<Result<_>>()?;
     tx.commit()?;
-    Ok(Some((ticket, message)))
+    Ok(Some((ticket, messages)))
+}
+
+pub(crate) enum InboxCompletion<'a> {
+    Detached(Option<&'a WorkerInboxResult>),
+    Task(Option<&'a Request>),
+}
+
+/// Bounded recent receipts from this exact Worker task. Recheck membership;
+/// cached context must not retain unreadable channel content on a later turn.
+pub(crate) fn worker_task_context(
+    db: &Connection,
+    r: &Request,
+    worker: Actor,
+) -> Result<Vec<ThreadMessage>> {
+    let mut q = db.prepare_cached(
+        "WITH recent AS MATERIALIZED (
+            SELECT thread,message FROM thread_worker_receipts INDEXED BY thread_worker_context
+            WHERE core=?1 AND worker=?2 AND request=?3 AND request IS NOT NULL
+            ORDER BY message DESC LIMIT ?4
+        )
+        SELECT m.id,m.thread,m.author_kind,m.author,m.source_key,m.text,m.links FROM recent z
+        CROSS JOIN thread_subscriptions s ON s.core=?1 AND s.thread=z.thread AND s.worker=?2
+        CROSS JOIN threads t ON t.core=s.core AND t.id=s.thread
+        CROSS JOIN thread_messages m ON m.core=s.core AND m.thread=z.thread AND m.id=z.message
+        ORDER BY m.id",
+    )?;
+    q.query_map(
+        params![
+            actor_key(r.core),
+            actor_key(worker),
+            serde_json::to_string(r)?,
+            WORKER_PAGE_LIMIT
+        ],
+        message_row,
+    )?
+    .map(|row| row?.decode())
+    .collect()
 }
 
 /// This is both an acknowledgement and a durable result or neither. If no
@@ -568,7 +652,8 @@ pub(crate) fn finish_worker(
     db: &mut Connection,
     ticket: InboxTicket,
     eligible: bool,
-    value: Option<&WorkerInboxResult>,
+    completion: InboxCompletion<'_>,
+    kernel: &Kernel,
 ) -> Result<bool> {
     let tx = db.transaction()?;
     let core = actor_key(ticket.core);
@@ -590,15 +675,46 @@ pub(crate) fn finish_worker(
         return Ok(false);
     }
     let mut acknowledged = false;
-    if let Some(value) = value.filter(|v| eligible && v.valid()) {
-        let head = worker_head(&tx, ticket.core, ticket.worker)?;
-        if Instant::now() < ticket.expires
-            && head.is_some_and(|row| row.thread == ticket.thread.0 && row.id == ticket.message.0)
-        {
-            tx.execute("INSERT INTO thread_worker_receipts(core,worker,thread,message,body) VALUES (?1,?2,?3,?4,?5)",
-                params![core,worker,ticket.thread.0,ticket.message.0,serde_json::to_string(value)?])?;
-            ensure!(tx.execute("DELETE FROM thread_inbox WHERE core=?1 AND worker=?2 AND thread=?3 AND message=?4",
-                params![core,worker,ticket.thread.0,ticket.message.0])? == 1, "Thread delivery is not pending");
+    let receipt = match completion {
+        InboxCompletion::Detached(value) if Instant::now() < ticket.expires => {
+            value.filter(|v| v.valid()).map(|v| (v, None))
+        }
+        InboxCompletion::Task(Some(r)) => {
+            Some((&WorkerInboxResult::InTask, Some(serde_json::to_string(r)?)))
+        }
+        _ => None,
+    };
+    if let Some((value, request)) = receipt.filter(|_| eligible) {
+        let ids = &ticket.ids[..ticket.count];
+        let rows = worker_page(&tx, ticket.core, ticket.worker, ids[ids.len() - 1])?;
+        if rows.iter().map(|row| row.id).eq(ids.iter().copied()) {
+            let receipt = serde_json::to_string(value)?;
+            let mut may_relay = true;
+            for row in rows {
+                if matches!(value, WorkerInboxResult::Contribution { .. }) {
+                    may_relay &= !is_channel(&tx, ticket.core, ThreadId(row.thread))?;
+                }
+                tx.execute("INSERT INTO thread_worker_receipts(core,worker,thread,message,body,request) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![core,worker,row.thread,row.id,receipt,request])?;
+                ensure!(tx.execute("DELETE FROM thread_inbox WHERE core=?1 AND worker=?2 AND thread=?3 AND message=?4",
+                    params![core,worker,row.thread,row.id])? == 1, "Thread delivery is not pending");
+            }
+            if let WorkerInboxResult::Contribution { summary } = value
+                && may_relay
+            {
+                crate::agent_routing::stage_worker_message(
+                    &tx,
+                    Access {
+                        kernel,
+                        core: ticket.core,
+                    },
+                    ticket.worker,
+                    None,
+                    format!("inbox/{}", ticket.message.0),
+                    None,
+                    summary.clone(),
+                )?;
+            }
             acknowledged = true;
         }
     }
@@ -612,6 +728,16 @@ pub(crate) fn finish_worker(
 
 pub(crate) fn recover_worker_claims(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM thread_worker_claims", [])?;
+    Ok(())
+}
+
+/// A task owns the slot until its cancellation commits. The old callback's
+/// nonce cannot match a new claim even if the same Worker is used again.
+pub(crate) fn release_worker_claim(db: &Connection, core: Actor, worker: Actor) -> Result<()> {
+    db.execute(
+        "DELETE FROM thread_worker_claims WHERE core=?1 AND worker=?2",
+        params![actor_key(core), actor_key(worker)],
+    )?;
     Ok(())
 }
 

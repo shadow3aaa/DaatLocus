@@ -6,14 +6,16 @@ use super::{
 };
 use crate::{
     app::safe_dialog,
-    connections::{self, McpRoute, SecretEdit},
+    connections::{self, SecretEdit},
     host::{conversation_updates, with_backend},
     providers::{
         authorization_buttons, authorization_card, authorization_display, github_auth_cover,
     },
     res::I18N,
 };
-use dl_backend::{Actor, GithubEventSettings, GithubEventTask, GithubPullFilter};
+use dl_backend::{
+    Actor, GithubEventSettings, GithubEventTask, GithubPullFilter, McpConfig, McpConfigView,
+};
 use std::{sync::Arc, time::Duration};
 use tessera_components::{
     alignment::CrossAxisAlignment,
@@ -238,30 +240,23 @@ fn mcp_cards(backend: &dl_backend::Backend) -> Option<Arc<McpCards>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum McpOverlay {
     Configure,
-    Disconnect,
 }
 
 #[tessera]
 fn mcp_directory(refresh: Callback) {
-    let configured = connections::mcp().is_some();
-    let catalog = remember(|| {
-        if configured {
-            with_backend(|b| Ok(mcp_cards(b))).ok().flatten()
-        } else {
-            None
-        }
-    });
+    let connection =
+        remember(|| with_backend(|b| Ok((b.mcp_config(), mcp_cards(b)))).unwrap_or_default());
     // Discovery completes asynchronously and does not change the conversation revision.
     let backend = remember(|| conversation_updates().map(|(backend, _)| backend));
     launch_once(async move {
-        if configured && let Some(backend) = backend.get() {
+        if let Some(backend) = backend.get() {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(backend) = backend.upgrade() else {
                     break;
                 };
                 if let Ok(backend) = backend.try_lock() {
-                    catalog.set_if_changed(mcp_cards(&backend));
+                    connection.set_if_changed((backend.mcp_config(), mcp_cards(&backend)));
                 }
             }
         }
@@ -269,7 +264,8 @@ fn mcp_directory(refresh: Callback) {
     let overlay = remember(|| None::<McpOverlay>);
     let error = remember(|| None::<String>);
     let close = Callback::new(move || overlay.set(None));
-    let cards = catalog.get();
+    let (config, cards) = connection.get();
+    let configured = config.is_some();
     let status = match cards.as_deref() {
         Some(cards) => I18N.format("mcp-connected", [("count", (cards.total as i64).into())]),
         None if configured => I18N.text("mcp-connecting"),
@@ -326,7 +322,11 @@ fn mcp_directory(refresh: Callback) {
                 close.call();
                 refresh.call();
             });
-            let disconnect = Callback::new(move || overlay.set(Some(McpOverlay::Disconnect)));
+            let disconnect =
+                Callback::new(move || match with_backend(|b| b.set_mcp_config(None)) {
+                    Ok(()) => saved.call(),
+                    Err(e) => error.set(Some(failure(e))),
+                });
             settings_dialog(close, title.clone(), move || {
                 basic_dialog()
                     .headline(title.clone())
@@ -340,21 +340,6 @@ fn mcp_directory(refresh: Callback) {
                             .child(|| text(I18N.text("drawer-cancel")));
                     });
             });
-        }
-        Some(McpOverlay::Disconnect) => {
-            let disconnect = Callback::new(move || {
-                close.call();
-                match with_backend(|b| connections::set_mcp(b, None)) {
-                    Ok(()) => refresh.call(),
-                    Err(e) => error.set(Some(failure(e))),
-                }
-            });
-            confirm_disconnect(
-                I18N.text("mcp-title"),
-                "mcp-confirm-disconnect".to_owned(),
-                close,
-                disconnect,
-            );
         }
         None => {}
     }
@@ -409,20 +394,22 @@ struct McpDraft {
     args: String,
     endpoint: String,
     token: String,
+    headers: String,
+    env: String,
 }
 
 #[tessera]
 fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
-    let saved = connections::mcp();
+    let saved = with_backend(|b| Ok(b.mcp_config())).ok().flatten();
     let draft = remember({
         let saved = saved.clone();
         move || match saved {
-            Some(McpRoute::Stdio { program, args }) => McpDraft {
+            Some(McpConfigView::Stdio { program, args, .. }) => McpDraft {
                 program,
                 args: args.join("\n"),
                 ..Default::default()
             },
-            Some(McpRoute::Http { endpoint, .. }) => McpDraft {
+            Some(McpConfigView::Http { endpoint, .. }) => McpDraft {
                 http: true,
                 endpoint,
                 ..Default::default()
@@ -438,7 +425,21 @@ fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
         controller
     });
     let error = remember(|| None::<String>);
-    let has_token = matches!(saved, Some(McpRoute::Http { token: true, .. }));
+    let has_token = matches!(
+        saved,
+        Some(McpConfigView::Http {
+            has_bearer: true,
+            ..
+        })
+    );
+    let has_headers = matches!(
+        saved,
+        Some(McpConfigView::Http {
+            has_headers: true,
+            ..
+        })
+    );
+    let has_env = matches!(saved, Some(McpConfigView::Stdio { has_env: true, .. }));
     {
         let current = draft.get();
         let group = button_groups()
@@ -474,6 +475,13 @@ fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
             )
             .secret(true)
             .placeholder_optional(has_token.then(|| I18N.text("mcp-token-kept")));
+            field(
+                I18N.text("mcp-headers"),
+                String::new(),
+                CallbackWith::new(move |v: String| draft.with_mut(|d| d.headers = v)),
+            )
+            .secret(true)
+            .placeholder_optional(has_headers.then(|| I18N.text("mcp-map-kept")));
         } else {
             field(
                 I18N.text("mcp-program"),
@@ -486,6 +494,13 @@ fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
                 CallbackWith::new(move |v: String| draft.with_mut(|d| d.args = v)),
             )
             .multiline(true);
+            field(
+                I18N.text("mcp-env"),
+                String::new(),
+                CallbackWith::new(move |v: String| draft.with_mut(|d| d.env = v)),
+            )
+            .secret(true)
+            .placeholder_optional(has_env.then(|| I18N.text("mcp-map-kept")));
         }
         let ready = if current.http {
             !current.endpoint.trim().is_empty()
@@ -494,17 +509,19 @@ fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
         };
         let save = Callback::new(move || {
             let d = draft.get();
-            let (route, token) = if d.http {
+            let (route, token, values) = if d.http {
                 (
-                    McpRoute::Http {
+                    McpConfig::Http {
                         endpoint: d.endpoint.trim().into(),
-                        token: false,
+                        bearer: None,
+                        headers: Default::default(),
                     },
                     secret_edit(&d.token),
+                    d.headers,
                 )
             } else {
                 (
-                    McpRoute::Stdio {
+                    McpConfig::Stdio {
                         program: d.program.trim().into(),
                         args: d
                             .args
@@ -513,11 +530,22 @@ fn mcp_form(saved_callback: Callback, disconnect: Option<Callback>) {
                             .filter(|a| !a.is_empty())
                             .map(Into::into)
                             .collect(),
+                        env: Default::default(),
                     },
                     SecretEdit::Clear,
+                    d.env,
                 )
             };
-            match with_backend(|b| connections::set_mcp(b, Some((route, token)))) {
+            let values = if values.trim().is_empty() {
+                None
+            } else {
+                let Ok(values) = serde_json::from_str(values.trim()) else {
+                    error.set(Some(I18N.text("mcp-map-invalid")));
+                    return;
+                };
+                Some(values)
+            };
+            match with_backend(|b| connections::mcp_settings::set(b, route, token, values)) {
                 Ok(()) => saved_callback.call(),
                 Err(e) => error.set(Some(failure(e))),
             }

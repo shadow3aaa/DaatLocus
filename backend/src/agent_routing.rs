@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS agent_assessment_receipts(
     verdict TEXT NOT NULL, queued INTEGER NOT NULL, PRIMARY KEY(core,event)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS agent_router_queue(
     seq INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, event INTEGER NOT NULL,
-    batch INTEGER, UNIQUE(core,event));
+    batch INTEGER, request_key INTEGER, owner_ordinal INTEGER, UNIQUE(core,event));
 CREATE INDEX IF NOT EXISTS agent_router_queue_seek ON agent_router_queue(core,batch,seq);
 CREATE TABLE IF NOT EXISTS agent_batches(
     core INTEGER NOT NULL, epoch INTEGER NOT NULL, events TEXT NOT NULL,
@@ -62,6 +62,26 @@ CREATE TABLE IF NOT EXISTS agent_idle_tasks(
     core INTEGER NOT NULL, batch INTEGER NOT NULL, ordinal INTEGER NOT NULL,
     event INTEGER NOT NULL, request_key INTEGER NOT NULL,
     PRIMARY KEY(core,batch,ordinal), UNIQUE(core,request_key)) WITHOUT ROWID;";
+
+pub(crate) fn migrate_mail_scope(db: &Connection) -> Result<()> {
+    for column in ["request_key", "owner_ordinal"] {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('agent_router_queue') WHERE name=?1)",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !present {
+            db.execute_batch(&format!(
+                "ALTER TABLE agent_router_queue ADD COLUMN {column} INTEGER;"
+            ))?;
+        }
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS agent_router_mail_scope
+        ON agent_router_queue(core,request_key,seq) WHERE batch IS NULL;",
+    )?;
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -329,12 +349,13 @@ pub(crate) enum CorePlan {
     Finish(Outcome),
     FanOut(Vec<String>),
     NativeFanOut(crate::native_router::Decision),
+    Refresh,
 }
 
 impl CorePlan {
     pub(crate) fn valid(&self) -> bool {
         match self {
-            Self::Finish(_) => true,
+            Self::Finish(_) | Self::Refresh => true,
             Self::FanOut(goals) => crate::native_router::valid_goals(goals),
             Self::NativeFanOut(decision) => crate::native_router::valid_goals(&decision.goals),
         }
@@ -558,11 +579,36 @@ pub(crate) fn stage_owner_ingress(
     fact: &crate::Event,
 ) -> Result<()> {
     crate::timer::stage_session(tx, fact)?;
-    let (core, body) = match fact {
-        crate::Event::Accept(core, _, body, _) => (*core, body),
-        crate::Event::Follow(request, _, body) => (request.core, body),
+    let (request, body) = match fact {
+        crate::Event::Accept(_, _, body, request) | crate::Event::Follow(request, _, body) => {
+            (request, body)
+        }
+        crate::Event::Publish(request, _, crate::Notice::Result(outcome), turn) => {
+            return stage_child_wake(tx, kernel, request, turn.actor, position, outcome);
+        }
+        crate::Event::CancelAck(request) => {
+            if let Some(job) = kernel.jobs.get(request) {
+                stage_child_wake(
+                    tx,
+                    kernel,
+                    request,
+                    job.actor,
+                    position,
+                    &Outcome::Failure("Worker task cancelled".into()),
+                )?;
+            }
+            return Ok(());
+        }
+        crate::Event::Cancel(request) if request.children.is_empty() => {
+            tx.execute(
+                "DELETE FROM agent_router_queue WHERE core=?1 AND request_key=?2",
+                params![request.core, request.key],
+            )?;
+            return Ok(());
+        }
         _ => return Ok(()),
     };
+    let core = request.core;
     ensure!(
         kernel
             .session_records
@@ -586,14 +632,123 @@ pub(crate) fn stage_owner_ingress(
         whitelisted: true,
         rule: None,
     };
+    let queued = ingest_scoped(
+        tx,
+        threads::Access { kernel, core },
+        input,
+        admission,
+        Some(request.key),
+    )?;
     ensure!(
-        matches!(
-            ingest_in(tx, threads::Access { kernel, core }, input, admission)?,
-            Dispatch::Queued
-        ),
+        matches!(queued, Dispatch::Queued),
         "Could not queue the Owner trigger"
     );
+    if matches!(fact, crate::Event::Follow(..)) {
+        let ordinal = kernel.jobs[request].inbox.len() + 1;
+        tx.execute(
+            "UPDATE agent_router_queue SET owner_ordinal=?3 WHERE core=?1 AND event=(
+            SELECT id FROM agent_triggers WHERE core=?1 AND source=?4 AND source_id=?2)",
+            params![
+                core,
+                position.to_string(),
+                ordinal,
+                serde_json::to_string(&Source::Human(0))?
+            ],
+        )?;
+    }
     Ok(())
+}
+
+fn stage_child_wake(
+    db: &Connection,
+    kernel: &Kernel,
+    request: &Request,
+    actor: Actor,
+    position: u64,
+    outcome: &Outcome,
+) -> Result<()> {
+    if request.children.len() != 1 {
+        return Ok(());
+    }
+    stage_worker_message(
+        db,
+        threads::Access {
+            kernel,
+            core: request.core,
+        },
+        actor,
+        Some(request.key),
+        format!("child-result/{position}"),
+        None,
+        serde_json::to_string(&(request, outcome))?,
+    )
+}
+
+pub(crate) fn stage_worker_message(
+    db: &Connection,
+    access: threads::Access<'_>,
+    worker: Actor,
+    target: Option<u64>,
+    source_id: String,
+    thread: Option<ThreadId>,
+    content: String,
+) -> Result<()> {
+    let core = access.core;
+    let key = if let Some(key) = target {
+        let r = Request::root(core, key);
+        (access.kernel.jobs.get(&r).is_some_and(|j| j.phase.live())
+            && idle_task_source(db, &r)?.is_none())
+        .then_some(key)
+    } else {
+        latest_interactive_root(db, access.kernel, core)?.map(|r| r.key)
+    };
+    let Some(key) = key else {
+        return Ok(());
+    };
+    ingest_scoped(
+        db,
+        access,
+        Trigger {
+            origin: Source::Worker(worker),
+            source_id,
+            core,
+            thread,
+            channel: Channel::Conversation,
+            content,
+            links: thread.into_iter().map(ThreadLink::Thread).collect(),
+            changes_goal: true,
+        },
+        Admission {
+            authenticated: true,
+            enabled: true,
+            whitelisted: true,
+            rule: None,
+        },
+        Some(key),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn latest_interactive_root(
+    db: &Connection,
+    k: &Kernel,
+    core: Actor,
+) -> Result<Option<Request>> {
+    for (r, job) in k
+        .jobs
+        .range(Request::root(core, 0)..=Request::root(core, u64::MAX))
+        .rev()
+    {
+        if r.children.is_empty()
+            && job.phase.live()
+            && !k.superseded(r)
+            && !k.intents.contains(r)
+            && idle_task_source(db, r)?.is_none()
+        {
+            return Ok(Some(r.clone()));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn stage_timer(
@@ -635,6 +790,16 @@ fn ingest_in(
     input: Trigger,
     policy: Admission,
 ) -> Result<Dispatch> {
+    ingest_scoped(tx, access, input, policy, None)
+}
+
+fn ingest_scoped(
+    tx: &Connection,
+    access: threads::Access<'_>,
+    input: Trigger,
+    policy: Admission,
+    request_key: Option<u64>,
+) -> Result<Dispatch> {
     // AgentRouting.ingest refuses these before consuming an identity or
     // advancing the allocator, including for internal connector callers.
     if input.core != access.core || input.source_id.is_empty() || !policy.accepts() {
@@ -645,7 +810,7 @@ fn ingest_in(
     if trigger_seen(tx, core, &source, &input.source_id)? {
         return Ok(Dispatch::Ignored);
     }
-    let (id, epoch, _) = meta(tx, core)?;
+    let (id, _, _) = meta(tx, core)?;
     ensure!(id <= i64::MAX as u64, "Router event IDs exhausted");
     let subscriber = input
         .thread
@@ -666,20 +831,10 @@ fn ingest_in(
         Route::Ignore => Dispatch::Ignored,
         Route::Assess => Dispatch::Assess(event),
         Route::Router => {
-            if event.cause.priority() {
-                let epoch = next_epoch(epoch)?;
-                tx.execute("DELETE FROM agent_core_captures WHERE core=?1", [core])?;
-                tx.execute("DELETE FROM agent_idle_captures WHERE core=?1", [core])?;
-                tx.execute(
-                    "UPDATE agent_router_queue SET batch=NULL WHERE core=?1 AND batch IS NOT NULL",
-                    [core],
-                )?;
-                tx.execute(
-                    "UPDATE agent_routers SET epoch=?2,active=NULL WHERE core=?1",
-                    params![core, epoch],
-                )?;
-            }
-            enqueue(tx, core, id)?;
+            tx.execute(
+                "INSERT INTO agent_router_queue(core,event,request_key) VALUES (?1,?2,?3)",
+                params![core, id, request_key],
+            )?;
             Dispatch::Queued
         }
         Route::Thread(thread) => {
@@ -822,19 +977,19 @@ impl Router<'_> {
 
     /// Capture at most one page of eligible events, in queue order.
     pub fn begin(&mut self) -> Result<Option<Batch>> {
-        self.capture(Capture::Manual)
+        self.capture(Capture::Manual, None)
     }
 
-    pub(crate) fn begin_core(&mut self) -> Result<Option<Batch>> {
-        self.capture(Capture::Conversation)
+    pub(crate) fn begin_core(&mut self, request: &Request) -> Result<Option<Batch>> {
+        self.capture(Capture::Conversation, Some(request.key))
     }
 
     pub(crate) fn continue_core(&mut self) -> Result<Option<Batch>> {
-        self.capture(Capture::Continuation)
+        self.capture(Capture::Continuation, None)
     }
 
     pub(crate) fn begin_idle(&mut self) -> Result<Option<(IdleTicket, Batch)>> {
-        Ok(self.capture(Capture::Idle)?.map(|batch| {
+        Ok(self.capture(Capture::Idle, None)?.map(|batch| {
             (
                 IdleTicket {
                     core: self.core,
@@ -846,7 +1001,7 @@ impl Router<'_> {
         }))
     }
 
-    fn capture(&mut self, mode: Capture) -> Result<Option<Batch>> {
+    fn capture(&mut self, mode: Capture, key: Option<u64>) -> Result<Option<Batch>> {
         self.writable()?;
         let core = self.core as i64;
         let tx = self.db.transaction()?;
@@ -857,7 +1012,7 @@ impl Router<'_> {
         let events = if mode == Capture::Continuation {
             Vec::new()
         } else {
-            batch_events(&tx, core, None)?
+            batch_events(&tx, core, None, key)?
         };
         if events.is_empty() && !matches!(mode, Capture::Conversation | Capture::Continuation) {
             return Ok(None);
@@ -924,7 +1079,7 @@ impl Router<'_> {
         {
             return Ok(false);
         }
-        let events = batch_events(&tx, core, Some(epoch))?;
+        let events = batch_events(&tx, core, Some(epoch), None)?;
         if actions
             .iter()
             .any(|action| matches!(action, Decision::IdleDispatch { .. }))
@@ -1175,6 +1330,54 @@ pub(crate) fn core_capture_current(db: &Connection, core: Actor, epoch: u64) -> 
     )?)
 }
 
+pub(crate) fn has_pending(db: &Connection, request: &Request) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM agent_router_queue
+        WHERE core=?1 AND batch IS NULL AND (request_key IS NULL OR request_key=?2))",
+        )?
+        .query_row(params![request.core, request.key], |row| row.get(0))?)
+}
+
+/// Called before capture on the same writer. Resolve Owner bodies through the
+/// selected prefix, not through the end of the live follow-up list.
+pub(crate) fn followup_limit(db: &Connection, r: &Request) -> Result<usize> {
+    let next: Option<usize> = db
+        .prepare_cached(
+            "WITH page AS (SELECT seq FROM agent_router_queue WHERE core=?1 AND batch IS NULL
+         AND (request_key IS NULL OR request_key=?2) ORDER BY seq LIMIT ?3)
+         SELECT MIN(owner_ordinal) FROM agent_router_queue
+         WHERE core=?1 AND request_key=?2 AND batch IS NULL AND seq>(SELECT MAX(seq) FROM page)",
+        )?
+        .query_row(params![r.core, r.key, LIMIT], |row| row.get(0))?;
+    Ok(next.map_or(usize::MAX, |n| n.saturating_sub(1)))
+}
+
+pub(crate) fn refreshed_context(db: &Connection, r: &Request) -> Result<Vec<Event>> {
+    let mut q = db.prepare_cached(
+        "SELECT b.events FROM agent_core_plans p JOIN agent_batches b USING(core,epoch)
+         WHERE p.core=?1 AND p.request_key=?2 AND p.body='\"Refresh\"' AND p.settled=1
+         ORDER BY p.epoch DESC LIMIT 1",
+    )?;
+    let ids: Option<String> = q
+        .query_row(params![r.core, r.key], |row| row.get(0))
+        .optional()?;
+    let Some(ids) = ids else {
+        return Ok(Vec::new());
+    };
+    let mut load = db.prepare_cached("SELECT body FROM agent_triggers WHERE core=?1 AND id=?2")?;
+    serde_json::from_str::<Vec<u64>>(&ids)?
+        .into_iter()
+        .map(|id| {
+            let raw: String = load.query_row(params![r.core, id], |row| row.get(0))?;
+            Ok(Event {
+                id,
+                cause: serde_json::from_str(&raw)?,
+            })
+        })
+        .collect()
+}
+
 fn idle_capture_current(db: &Connection, core: Actor, epoch: u64) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_routers r JOIN agent_idle_captures c USING(core)
@@ -1194,7 +1397,7 @@ pub(crate) fn next_idle_candidate(
     let mut q = db.prepare_cached(
         "SELECT core FROM agent_routers r
         WHERE (?1 IS NULL OR r.core>?1) AND r.active IS NULL AND r.epoch<9223372036854775807
-        AND EXISTS(SELECT 1 FROM agent_router_queue q WHERE q.core=r.core AND q.batch IS NULL)
+         AND EXISTS(SELECT 1 FROM agent_router_queue q WHERE q.core=r.core AND q.batch IS NULL AND q.request_key IS NULL)
         ORDER BY r.core",
     )?;
     for row in q.query_map([after.map(|id| id as i64)], |r| r.get::<_, i64>(0))? {
@@ -1240,6 +1443,16 @@ fn consume_batch(db: &Connection, core: Actor, epoch: u64, events: &[Event]) -> 
     Ok(())
 }
 
+pub(crate) fn acknowledge_core_in(db: &Connection, core: Actor, epoch: u64) -> Result<()> {
+    let events = batch_events(db, core as i64, Some(epoch), None)?;
+    consume_batch(db, core, epoch, &events)?;
+    db.execute(
+        "DELETE FROM agent_core_captures WHERE core=?1 AND epoch=?2",
+        params![core, epoch],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn install_core_plan(
     db: &mut Connection,
     request: &Request,
@@ -1254,7 +1467,7 @@ pub(crate) fn install_core_plan(
         return Ok(false);
     }
     let core = request.core as i64;
-    let events = batch_events(&tx, core, Some(epoch))?;
+    let events = batch_events(&tx, core, Some(epoch), None)?;
     consume_batch(&tx, request.core, epoch, &events)?;
     tx.execute(
         "DELETE FROM agent_core_captures WHERE core=?1 AND epoch=?2",
@@ -1284,7 +1497,7 @@ pub(crate) fn install_core_read(
     {
         return Ok(false);
     }
-    let events = batch_events(&tx, r.core as i64, Some(epoch))?;
+    let events = batch_events(&tx, r.core as i64, Some(epoch), None)?;
     consume_batch(&tx, r.core, epoch, &events)?;
     tx.execute(
         "DELETE FROM agent_core_captures WHERE core=?1 AND epoch=?2",
@@ -1367,13 +1580,19 @@ fn enqueue(db: &Connection, core: i64, id: u64) -> Result<()> {
     Ok(())
 }
 
-fn batch_events(db: &Connection, core: i64, epoch: Option<u64>) -> Result<Vec<Event>> {
+fn batch_events(
+    db: &Connection,
+    core: i64,
+    epoch: Option<u64>,
+    key: Option<u64>,
+) -> Result<Vec<Event>> {
     let mut q = db.prepare_cached(
         "SELECT q.event,e.body FROM agent_router_queue q
         CROSS JOIN agent_triggers e ON e.core=q.core AND e.id=q.event
-        WHERE q.core=?1 AND q.batch IS ?2 ORDER BY q.seq LIMIT ?3",
+         WHERE q.core=?1 AND q.batch IS ?2 AND (?2 IS NOT NULL OR q.request_key IS NULL OR q.request_key=?4)
+         ORDER BY q.seq LIMIT ?3",
     )?;
-    let rows = q.query_map(params![core, epoch, LIMIT], |r| {
+    let rows = q.query_map(params![core, epoch, LIMIT, key], |r| {
         Ok((r.get(0)?, r.get::<_, String>(1)?))
     })?;
     rows.map(|row| {

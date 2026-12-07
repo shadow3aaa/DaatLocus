@@ -399,7 +399,7 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
     let db = s.mcp_db();
     let mut all = crate::native_channel::receipts(db, r, worker)?;
     if r.children.is_empty() {
-        all.extend(crate::native_router::receipts(db, &s.kernel, r)?.1);
+        all.extend(crate::native_router::receipts(db, r)?.1);
         all.extend(crate::native_router_read::trace_receipts(db, r)?);
         return Ok(all);
     }

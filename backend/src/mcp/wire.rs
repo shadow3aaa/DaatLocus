@@ -107,7 +107,11 @@ pub(super) struct Pipe {
 }
 
 impl Pipe {
-    pub fn spawn(epoch: u64, options: McpStdioOptions) -> Result<Self> {
+    pub fn spawn(
+        epoch: u64,
+        options: McpStdioOptions,
+        env: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
         let (send, input) = mpsc::channel::<Vec<u8>>();
         let (output, read) = mpsc::channel::<(u64, Value)>();
         let stop = Arc::new(AtomicBool::new(false));
@@ -115,7 +119,7 @@ impl Pipe {
         thread::Builder::new()
             .name("dl-mcp-stdio".into())
             .spawn(move || {
-                if supervise(epoch, options, input, output, &child_stop).is_err() {
+                if supervise(epoch, options, env, input, output, &child_stop).is_err() {
                     child_stop.store(true, Ordering::Release);
                 }
             })?;
@@ -149,6 +153,7 @@ impl Drop for Pipe {
 fn supervise(
     epoch: u64,
     options: McpStdioOptions,
+    env: std::collections::BTreeMap<String, String>,
     input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<(u64, Value)>,
     stop: &Arc<AtomicBool>,
@@ -167,6 +172,7 @@ fn supervise(
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
+    command.envs(env);
     let mut child = command
         .spawn()
         .context("Could not start installed MCP peer")?;

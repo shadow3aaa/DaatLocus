@@ -37,9 +37,9 @@ pub(crate) const GITHUB_VERIFY_URL: &str = "https://github.com/login/device";
 const GITHUB_INSTANCE: u64 = 1;
 pub(crate) const GITHUB_CONNECTION: u64 = 1;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum McpRoute {
+enum LegacyMcpRoute {
     Stdio { program: String, args: Vec<String> },
     Http { endpoint: String, token: bool },
 }
@@ -122,55 +122,10 @@ pub(crate) enum SecretEdit {
     Clear,
 }
 
-fn resolve(core: Actor, kind: Secret, edit: &SecretEdit) -> Result<Option<String>> {
-    Ok(match edit {
-        SecretEdit::Keep => secret(core, kind)?,
-        SecretEdit::Set(value) => Some(value.clone()),
-        SecretEdit::Clear => None,
-    })
-}
-
-fn commit_secret(core: Actor, kind: Secret, edit: &SecretEdit) -> Result<()> {
-    match edit {
-        SecretEdit::Keep => Ok(()),
-        SecretEdit::Set(value) => put_secret(core, kind, Some(value)),
-        SecretEdit::Clear => put_secret(core, kind, None),
-    }
-}
-
-fn connect_mcp(
-    backend: &mut Backend,
-    core: Actor,
-    route: &McpRoute,
-    token: Option<String>,
-) -> Result<()> {
-    match route {
-        McpRoute::Stdio { program, args } => backend.connect_mcp_stdio(
-            core,
-            dl_backend::McpStdioOptions {
-                program: program.into(),
-                args: args.iter().map(Into::into).collect(),
-            },
-        ),
-        McpRoute::Http { endpoint, .. } => backend.connect_mcp_http(
-            core,
-            dl_backend::McpHttpOptions {
-                endpoint: endpoint.clone(),
-                bearer: token,
-            },
-        ),
-    }
-    .map(drop)
-}
-
 /// Reapply every saved route to an activated writer. One failing route does
 /// not prevent the others; the failures are reported to the host log.
 pub(crate) fn apply_all(backend: &mut Backend) {
-    // A reactivated writer has no peers or routes; reapply the app-wide ones.
-    if let Ok(mut connected) = CONNECTED.lock() {
-        connected.clear();
-    }
-    ensure_mcp(backend);
+    backend.ensure_configured_mcp();
     if let Err(error) =
         github_token().and_then(|token| backend.set_github_account(token.as_deref()))
     {
@@ -206,36 +161,6 @@ const MCP_FILE: &str = "mcp.json";
 /// The MCP secret is app-wide; this placeholder core only names its account.
 const APP: Actor = 0;
 
-/// Sessions connected to the current app-wide route in this process.
-static CONNECTED: std::sync::Mutex<std::collections::BTreeSet<Actor>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-pub(crate) fn mcp() -> Option<McpRoute> {
-    let path = crate::host::data_dir().ok()??.join(MCP_FILE);
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-fn store_mcp(route: Option<&McpRoute>) -> Result<()> {
-    let Some(dir) = crate::host::data_dir()? else {
-        return Ok(());
-    };
-    let path = dir.join(MCP_FILE);
-    match route {
-        Some(route) => {
-            std::fs::create_dir_all(&dir)?;
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_vec_pretty(route)?)?;
-            std::fs::rename(tmp, path)?;
-        }
-        None => match std::fs::remove_file(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        },
-    }
-    Ok(())
-}
-
 fn active_sessions(backend: &Backend) -> Vec<Actor> {
     backend
         .session_records()
@@ -245,68 +170,8 @@ fn active_sessions(backend: &Backend) -> Vec<Actor> {
         .collect()
 }
 
-/// Connect the app-wide route in active sessions that do not have it yet,
-/// such as sessions created since the last call. Each session is tried
-/// once per route; failures go to the host log.
-pub(crate) fn ensure_mcp(backend: &mut Backend) {
-    let Some(route) = mcp() else {
-        return;
-    };
-    let Ok(mut connected) = CONNECTED.lock() else {
-        return;
-    };
-    let token = match &route {
-        McpRoute::Http { token: true, .. } => secret(APP, Secret::Mcp).ok().flatten(),
-        _ => None,
-    };
-    for core in active_sessions(backend) {
-        if connected.insert(core)
-            && let Err(error) = connect_mcp(backend, core, &route, token.clone())
-        {
-            eprintln!("DL connections: session {core} MCP: {error:#}");
-        }
-    }
-}
-
-/// Apply first, then persist: a route the backend refuses is never saved.
-/// The first active session validates the route; the rest follow.
-pub(crate) fn set_mcp(backend: &mut Backend, route: Option<(McpRoute, SecretEdit)>) -> Result<()> {
-    let sessions = active_sessions(backend);
-    let mut connected = CONNECTED
-        .lock()
-        .map_err(|_| anyhow::anyhow!("MCP state poisoned"))?;
-    for core in std::mem::take(&mut *connected) {
-        backend.disconnect_mcp(core).ok();
-    }
-    match route {
-        Some((mut route, token)) => {
-            let value = match route {
-                McpRoute::Http { .. } => resolve(APP, Secret::Mcp, &token)?,
-                McpRoute::Stdio { .. } => None,
-            };
-            if let McpRoute::Http { token, .. } = &mut route {
-                *token = value.is_some();
-            }
-            if let Some(&first) = sessions.first() {
-                connect_mcp(backend, first, &route, value.clone())?;
-                connected.insert(first);
-            }
-            if matches!(route, McpRoute::Http { .. }) {
-                commit_secret(APP, Secret::Mcp, &token)?;
-            } else {
-                put_secret(APP, Secret::Mcp, None).ok();
-            }
-            store_mcp(Some(&route))?;
-            drop(connected);
-            ensure_mcp(backend);
-            Ok(())
-        }
-        None => {
-            put_secret(APP, Secret::Mcp, None).ok();
-            store_mcp(None)
-        }
-    }
-}
+#[path = "mcp_settings.rs"]
+pub(crate) mod mcp_settings;
 
 /// Any session's catalog: all sessions connect the same server.
 pub(crate) fn mcp_catalog(backend: &Backend) -> Option<dl_backend::McpCatalog> {

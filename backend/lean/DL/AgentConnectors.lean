@@ -12,6 +12,50 @@ inductive Phase where | offline | initializing | initialized | ready
 abbrev Version := String
 def supported : Version := "2025-06-18"
 
+namespace Configuration
+
+structure Saved where
+  transport : Transport
+  publicFields : List (String × String)
+  secrets : List (String × String)
+  deriving DecidableEq
+
+inductive Update where
+  | replace (next : Saved)
+  | remove
+
+def visible (saved : Saved) : Transport × List (String × String) × Bool :=
+  (saved.transport, saved.publicFields, !saved.secrets.isEmpty)
+
+/-- A live Bash launch may change the app-wide connector directly. Only a
+    successful host save changes the route; discovery follows independently. -/
+def apply (old : Option Saved) (edit : Update) (live saved : Bool) : Option Saved :=
+  if live && saved then
+    match edit with | .replace next => some next | .remove => none
+  else old
+
+def launchLocation : Transport → Option String
+  | .stdio _ => some "host"
+  | .streamableHttp _ => none
+
+structure Contract : Prop where
+  failedSave : ∀ old edit live, apply old edit live false = old
+  replaceDirect : ∀ old next, apply old (.replace next) true true = some next
+  removeDirect : ∀ old, apply old .remove true true = none
+  valuesPrivate : ∀ t fields (a b : List (String × String)), a.isEmpty = b.isEmpty →
+    visible ⟨t, fields, a⟩ = visible ⟨t, fields, b⟩
+  stdioOnHost : ∀ p, launchLocation (.stdio p) = some "host"
+
+theorem verified : Contract := by
+  constructor
+  · intro old edit live; simp [apply]
+  · intros; rfl
+  · intros; rfl
+  · intro t fields a b same; simp [visible, same]
+  · intros; rfl
+
+end Configuration
+
 structure ServerTool where
   name : String
   description : String
@@ -166,9 +210,8 @@ namespace StdioHost
 open AgentTool (Owner)
 
 /-- One tool invocation. A Worker call commits it as issued; there is no
-    separate review. The configured MCP server is a user-trusted external
-    boundary outside the terminal sandbox, so the connection itself is the
-    authorization and the arguments are checked only against its schema. -/
+    separate review. A configured server runs outside the terminal sandbox,
+    and call arguments are checked against the configured peer's schema. -/
 structure Scope where
   owner : Owner
   server : Nat

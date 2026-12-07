@@ -20,6 +20,7 @@ import DL.CommandRuntime
 import DL.Terminal
 import DL.Thread
 import DL.AgentProofs
+import DL.ActorBoundary
 
 namespace DL.Runtime
 
@@ -177,10 +178,50 @@ theorem terminalContract (d : Device) (sandbox : Sandbox.NativePort) : TerminalC
   ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
    fun h => ⟨Terminal.guestLaunchDirect true, h.probeWitness rfl⟩⟩
 
-theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract :=
-  ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified⟩
+theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract :=
+   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified⟩
 
 namespace Scenario
+
+/-- The writer signals two separate nonempty pages while the same sole Worker
+    owns its original turn. Neither signal needs a child-completion fact. -/
+theorem routerWakesTwice (d : Device)
+    (signal : ∀ src, d.satisfied p src AgentPump.mailboxWait) :
+    let dispatch := pair.tail
+    let why := AgentPump.mailboxWait
+    let parked := Event.endTurn coreTurn :: .waitFor p why coreTurn :: dispatch
+    let workerTurn : Turn := ⟨wa, 0, parked.length⟩
+    let first := Event.follow p core (text "first") :: .tick wa :: parked
+    let resumed := Event.tick core :: .wake p core 0 1 (.signal coreTurn why) :: first
+    let nextTurn : Turn := ⟨core, 0, first.length + 1⟩
+    let answered := Event.reply p (text "first answer") nextTurn :: resumed
+    let again := Event.follow p core (text "second") :: .endTurn nextTurn :: .waitFor p why nextTurn :: answered
+    let second := Event.tick core :: .wake p core 0 2 (.signal nextTurn why) :: again
+    Reach (model d) second ∧
+      active parked core = none ∧ owns resumed nextTurn p ∧ owns second workerTurn a ∧
+      phase second a = some .running ∧ phase second p = some .running := by
+  dsimp only
+  have dispatch : Reach (model d) pair.tail := by
+    unfold pair
+    repeat' (apply push; case g => guard_ok)
+    exact .init rfl
+  let why := AgentPump.mailboxWait
+  have parked := push (e := .endTurn coreTurn)
+    (push (e := .waitFor p why coreTurn) dispatch (by guard_ok)) rfl
+  have first := push (e := .follow p core (text "first"))
+    (push (e := .tick wa) parked (by guard_ok)) (by guard_ok)
+  have w1 := push (e := .wake p core 0 1 (.signal coreTurn why)) first
+    ⟨rfl, ⟨_, rfl, True.intro⟩, rfl, rfl, rfl, rfl, signal coreTurn⟩
+  have resumed := push (e := .tick core) w1 (by guard_ok)
+  let nextTurn : Turn := ⟨core, 0, 11⟩
+  have answered := push (e := .reply p (text "first answer") nextTurn) resumed
+    ⟨rfl, ⟨_, rfl, True.intro⟩, ⟨rfl, rfl⟩, ⟨_, _, rfl⟩⟩
+  have again := push (e := .follow p core (text "second"))
+    (push (e := .endTurn nextTurn)
+      (push (e := .waitFor p why nextTurn) answered (by guard_ok)) rfl) (by guard_ok)
+  have w2 := push (e := .wake p core 0 2 (.signal nextTurn why)) again
+    ⟨rfl, ⟨_, rfl, True.intro⟩, rfl, rfl, rfl, rfl, signal nextTurn⟩
+  exact ⟨push w2 (by guard_ok), rfl, ⟨rfl,rfl⟩, ⟨rfl,rfl⟩, rfl, rfl⟩
 
 /-- Two sibling tasks on the *same* worker with the *same* return destination.
     B is enabled only after A yields. Keeping A's captured token while labelling
@@ -318,6 +359,21 @@ theorem repeatedReceipt :
   dsimp only
   exact ⟨push again (show Guard device _ (.receiptAck call result) from .tail _ (.head _)),rfl,rfl,
     fun ⟨_,g,_⟩ => g.2.2.2 (by decide)⟩
+
+theorem mailBetweenIssueAndReceipt :
+    let arrived := Event.follow a wa (text "new mail") :: sent
+    let received := Event.receive call result :: .deviceReply call result :: arrived
+    Reach (model device) received ∧ (view received).toolResult call result ∧
+      ¬ Enabled (model device) received (.receive call result) ∧
+      ¬ Enabled (model device) received (.issue call) ∧
+      ActorBoundary.unsentAfter true [1] = [] := by
+  dsimp only
+  have mail := push (e := .follow a wa (text "new mail")) sentReach (by guard_ok)
+  have got := push (e := .deviceReply call result) mail ⟨by decide,rfl⟩
+  have recorded := push (e := .receive call result) got ⟨rfl,by decide,rfl,by decide⟩
+  refine ⟨recorded, .head _, ?_, ?_, rfl⟩
+  · exact fun ⟨_,g,_⟩ => g.2.2.2 (.head _)
+  · exact fun ⟨_,g,_⟩ => g.2.2.2.2.1 (by decide)
 
 end Scenario
 end DL.Runtime

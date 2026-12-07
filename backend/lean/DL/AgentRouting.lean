@@ -147,8 +147,7 @@ def ingest (p : Policy) (s : Router) (e : Trigger) (subscribed : Thread.Id → B
     match gate p e subscribed with
     | .ignore => (next, .ignored)
     | .assess => ({ next with pendingAssessment := next.pendingAssessment ++ [ev] }, .assess ev)
-    | .router => if priority e then (interrupt next ev, .queued)
-      else ({ next with backlog := next.backlog ++ [ev] }, .queued)
+    | .router => ({ next with backlog := next.backlog ++ [ev] }, .queued)
     | .thread t => (next, .deliver t ev)
 
 /-- The direct route is a Thread append, not a Provider call. Its source
@@ -215,7 +214,7 @@ def stageOwnerIngress (d : Thread.Directory) (s : Router) (ts : Thread.State)
   | _ => none
 
 /-- SQLite commits the accepted Actor fact (and feed ref) together with its
-    Trigger, queue row, and epoch update. In a larger batch these are staged
+    Trigger and queue row, without revoking the active epoch. In a larger batch these are staged
     per fact on the preceding prefix, not committed separately. -/
 inductive OwnerCommit (dev : Runtime.Device) (d : Thread.Directory) (ts : Thread.State)
     (history : Runtime.State) (s : Router) (fact : DL.Event) (committed : Bool) :
@@ -434,10 +433,10 @@ structure Contract : Prop where
   duplicateStable : ∀ p s e subs, s.seen.contains (key e) = true → ingest p s e subs = (s, .ignored)
   boundedBatch : ∀ s out b, begin s = some (out, b) →
     b.events.length ≤ batchLimit ∧ b.events ++ out.backlog = s.backlog
-  userPreempts : ∀ p s e subs, e.core = s.core → e.sourceId.isEmpty = false →
+  userQueues : ∀ p s e subs, e.core = s.core → e.sourceId.isEmpty = false →
     accepted p e = true → (s.seen.contains (key e)) = false → priority e = true →
-    (ingest p s e subs).1.active = none ∧ (ingest p s e subs).1.epoch = s.epoch + 1 ∧
-    (ingest p s e subs).1.backlog = activeEvents s ++ s.backlog ++ [⟨s.nextId, e⟩] ∧
+    (ingest p s e subs).1.active = s.active ∧ (ingest p s e subs).1.epoch = s.epoch ∧
+    (ingest p s e subs).1.backlog = s.backlog ++ [⟨s.nextId, e⟩] ∧
     (ingest p s e subs).1.committed = s.committed
   staleNoDecisions : ∀ d ts s epoch actions, epoch ≠ s.epoch → commit d ts s epoch actions = none
   commitPreservesBacklog : ∀ d ts s epoch actions out sent, commit d ts s epoch actions = some (out, sent) →
@@ -451,8 +450,8 @@ structure Contract : Prop where
     if success then
       after = fact :: history ∧ Runtime.Guard dev history fact ∧
         ∃ event, ownerTrigger history.length fact = some event ∧ event.core = s.core ∧
-          priority event = true ∧ out.active = none ∧ out.epoch = s.epoch + 1 ∧
-          out.backlog = activeEvents s ++ s.backlog ++ [⟨s.nextId, event⟩] ∧
+          priority event = true ∧ out.active = s.active ∧ out.epoch = s.epoch ∧
+          out.backlog = s.backlog ++ [⟨s.nextId, event⟩] ∧
           out.committed = s.committed ∧ out.outbox = s.outbox ∧
           callbackCurrent out (some (ownerHead s)) = false
     else after = history ∧ out = s

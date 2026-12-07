@@ -1,8 +1,11 @@
 //! DL.AgentMcp: one Session-scoped call and receipt ledger for both transports.
 //! Workers call catalog tools directly; there is no review (WorkerNative.commitCall).
+mod config;
 mod http;
 mod schema;
 mod wire;
+
+pub use config::{McpConfig, McpConfigStore, McpConfigView};
 
 use crate::{Actor, Request, agent_tool::McpCorrelation, kernel::Turn, store::Store};
 use anyhow::{Context, Result, ensure};
@@ -183,6 +186,9 @@ pub(crate) fn worker_history(s: &Store, request: &Request, worker: Actor) -> Res
 
 #[derive(Default)]
 pub(crate) struct Stdio {
+    settings: Option<Box<dyn McpConfigStore>>,
+    configured: Option<McpConfig>,
+    attached: BTreeSet<Actor>,
     peers: BTreeMap<Actor, Peer>,
 }
 
@@ -425,16 +431,27 @@ impl Stdio {
         &mut self,
         s: &Store,
         core: Actor,
-        mut options: McpStdioOptions,
+        options: McpStdioOptions,
     ) -> Result<u64> {
-        ensure!(
-            options.program.is_absolute(),
-            "MCP executable path must be absolute"
-        );
-        options.program = options.program.canonicalize()?;
-        ensure!(options.program.is_file(), "MCP executable is not a file");
+        self.connect_program(
+            s,
+            core,
+            config::program(options.program, options.args)?,
+            BTreeMap::new(),
+        )
+    }
+
+    fn connect_program(
+        &mut self,
+        s: &Store,
+        core: Actor,
+        options: McpStdioOptions,
+        env: BTreeMap<String, String>,
+    ) -> Result<u64> {
         self.connect_with(s, core, |epoch| {
-            Ok(wire::Transport::Stdio(wire::Pipe::spawn(epoch, options)?))
+            Ok(wire::Transport::Stdio(wire::Pipe::spawn(
+                epoch, options, env,
+            )?))
         })
     }
 

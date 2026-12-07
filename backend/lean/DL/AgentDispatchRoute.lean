@@ -130,7 +130,7 @@ def direct (parent child : Request) : Bool :=
     The ordinal reads the original plan, not an editable body or another batch. -/
 def opens (p : Pending) (settled : Bool) (row : Link) (child : Request) (w : Actor) (goal : String) : Bool :=
   match p.plan with
-  | .finish _ => false
+  | .finish _ | .refresh => false
   | .fanOut goals =>
     settled && row.parent == p.request && row.batch == p.batch && row.child == child &&
       row.worker == w && direct p.request child && p.plan.valid && goals[row.ordinal]? == some goal
@@ -159,7 +159,7 @@ private theorem projectedGoals {dev before r src goals after}
   | fanOut _ step _ _ =>
     obtain ⟨pre,eq,same⟩ := goalsPrefix step
     rw [eq]
-    change (assignments r before ((.endTurn src :: .waitFor r "child" src :: pre) ++ before)).map Assignment.goal = goals
+    change (assignments r before ((.endTurn src :: .waitFor r AgentPump.mailboxWait src :: pre) ++ before)).map Assignment.goal = goals
     rw [assignments,List.length_append,Nat.add_sub_cancel,List.take_left]
     simp only [List.reverse_cons,List.filterMap_append,List.filterMap_cons,assignment,
       List.filterMap_nil,List.append_nil]
@@ -190,6 +190,7 @@ theorem verified : Contract := by
   · intro p settled row child w goal h
     cases eq : p.plan with
     | finish o => simp [opens,eq] at h
+    | refresh => simp [opens,eq] at h
     | fanOut goals =>
       simp [opens,eq,Bool.and_eq_true,beq_iff_eq,and_assoc] at h
       exact ⟨h.1,h.2.1,h.2.2.1,h.2.2.2.1,h.2.2.2.2.1,h.2.2.2.2.2.1,goals,rfl,h.2.2.2.2.2.2.2⟩

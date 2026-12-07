@@ -49,8 +49,17 @@ const GITHUB: &[(&str, &str, &str)] = &[
     ),
 ];
 
+const MCP_HELP: &str = "mcp status | reconnect | remove | add -\n\
+    Configures the app-wide MCP server; add replaces the existing server.\n\
+    Pass one JSON object on stdin to mcp add -:\n\
+    {\"transport\":\"http\",\"endpoint\":\"https://example.com/mcp\",\"bearer\":\"…\",\"headers\":{\"X-API-Key\":\"…\"}}\n\
+    {\"transport\":\"stdio\",\"program\":\"/absolute/host/program\",\"args\":[\"…\"],\"env\":{\"API_KEY\":\"…\"}}\n\
+    bearer, headers, args and env are optional. Pass credentials from an input stream or file, not as literals in the Bash command. \
+    stdio runs on the host. A saved configuration connects asynchronously; check mcp status and use a new Bash call to discover the new catalog.";
+
 pub(crate) struct Catalog {
     pub mcp: Vec<mcp::WorkerOffer>,
+    pub mcp_config: bool,
     pub github: Vec<github::read::ReadTarget>,
     pub github_account: Option<String>,
     pub github_write: Option<github::write::Offer>,
@@ -66,6 +75,7 @@ pub(crate) fn available(
 ) -> Result<Catalog> {
     Ok(Catalog {
         mcp: mcp.worker_offers(s, s.generation, r, t),
+        mcp_config: mcp.has_settings(),
         github: github.read_offers(s, r, t.actor)?,
         github_account: github.account_read_offer(s, r, t)?,
         github_write: github.write_offer(s, r, t)?,
@@ -75,6 +85,7 @@ pub(crate) fn available(
 
 pub(crate) fn offered(o: &Catalog) -> bool {
     !o.mcp.is_empty()
+        || o.mcp_config
         || !o.github.is_empty()
         || o.github_account.is_some()
         || o.github_write.is_some()
@@ -240,6 +251,9 @@ impl Port {
             .cloned()
             .collect();
         names.push("tools".into());
+        if self.offers.mcp_config {
+            names.push("mcp".into());
+        }
         if self.definitions.keys().any(|s| s.starts_with("github ")) {
             names.push("github".into());
         }
@@ -462,6 +476,19 @@ impl Port {
             )?;
             return self.result(s, id, result, false);
         }
+        if name == "mcp" && self.offers.mcp_config {
+            let op = match argv.first().map(String::as_str) {
+                Some(op @ ("status" | "add" | "remove" | "reconnect")) => op,
+                _ => "--help",
+            };
+            self.begin(s, id, "bash", None, &json!({"cmd":format!("mcp {op}")}))?;
+            if argv.is_empty() || argv == ["--help"] {
+                self.settle(s, id, &json!({"output":MCP_HELP}), false)?;
+                return self.reply(id, MCP_HELP.into(), false);
+            }
+            let result = mcp.config_command(s, self.request.core, argv, input)?;
+            return self.result(s, id, result, false);
+        }
         let key = if name == "github" {
             if argv.is_empty() || argv == ["--help"] {
                 self.begin(s, id, "bash", None, &json!({"cmd":"github --help"}))?;
@@ -565,12 +592,17 @@ impl Port {
         let mut hits = self
             .definitions
             .iter()
-            .filter(|(name, def)| {
-                let text = format!("{name} {}", def.description).to_lowercase();
+            .map(|(name, def)| (name.as_str(), def.description.as_str()))
+            .chain(self.offers.mcp_config.then_some((
+                "mcp",
+                "Add, configure, reconnect or remove the app-wide MCP server",
+            )))
+            .filter(|(name, description)| {
+                let text = format!("{name} {description}").to_lowercase();
                 query.split_whitespace().all(|word| text.contains(word))
             })
             .skip(offset);
-        let items: Vec<Value> = hits.by_ref().take(10).map(|(name, def)| json!({"command":name,"description":def.description.chars().take(180).collect::<String>()})).collect();
+        let items: Vec<Value> = hits.by_ref().take(10).map(|(name, description)| json!({"command":name,"description":description.chars().take(180).collect::<String>()})).collect();
         Ok(
             json!({"items":items,"next_offset":hits.next().map(|_| offset.saturating_add(items.len()))}),
         )

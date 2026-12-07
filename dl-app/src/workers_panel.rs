@@ -16,7 +16,6 @@ use tessera_components::{
         icon::icon,
         icon_button::icon_button,
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
-        loading_indicator::loading_indicator,
         material_icons::{filled, outlined},
         modifier::ModifierExt as _,
         scrollable::ScrollableController,
@@ -126,12 +125,12 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
         .modifier(Modifier::new().padding_symmetric(Dp(4.0), Dp(8.0)))
         .children(move || {
             let label = label.clone();
-            status_button(label, live > 0, sheet);
+            status_button(label, sheet);
         });
 }
 
 #[tessera]
-fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
+fn status_button(label: String, sheet: State<SideSheetController>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     button()
         .variant(ButtonVariant::Tonal)
@@ -142,14 +141,10 @@ fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
-                    if live {
-                        loading_indicator().modifier(Modifier::new().size(Dp(24.0), Dp(24.0)));
-                    } else {
-                        icon()
-                            .painter(outlined::SMART_TOY_SVG)
-                            .size(Dp(18.0))
-                            .tint(theme.color_scheme.on_secondary_container);
-                    }
+                    icon()
+                        .painter(outlined::SMART_TOY_SVG)
+                        .size(Dp(18.0))
+                        .tint(theme.color_scheme.on_secondary_container);
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(label.clone());
                 });
@@ -271,20 +266,15 @@ fn status_mark(phase: Phase) {
         .modifier(Modifier::new().size(Dp(40.0), Dp(40.0)))
         .alignment(Alignment::Center)
         .children(move || {
-            if phase.live() {
-                loading_indicator()
-                    .modifier(Modifier::new().size(Dp(32.0), Dp(32.0)))
-                    .paused(matches!(phase, Phase::Queued | Phase::Resumable(_)));
-            } else {
-                let (asset, tint) = match &phase {
-                    Phase::Finished(Outcome::Success(_)) => {
-                        (outlined::CHECK_CIRCLE_SVG, scheme.primary)
-                    }
-                    Phase::Finished(Outcome::Failure(_)) => (outlined::ERROR_SVG, scheme.error),
-                    _ => (outlined::STOP_CIRCLE_SVG, scheme.on_surface_variant),
-                };
-                icon().painter(asset).size(Dp(24.0)).tint(tint);
-            }
+            let (asset, tint) = match &phase {
+                phase if phase.live() => (outlined::SMART_TOY_SVG, scheme.on_surface_variant),
+                Phase::Finished(Outcome::Success(_)) => {
+                    (outlined::CHECK_CIRCLE_SVG, scheme.primary)
+                }
+                Phase::Finished(Outcome::Failure(_)) => (outlined::ERROR_SVG, scheme.error),
+                _ => (outlined::STOP_CIRCLE_SVG, scheme.on_surface_variant),
+            };
+            icon().painter(asset).size(Dp(24.0)).tint(tint);
         });
 }
 

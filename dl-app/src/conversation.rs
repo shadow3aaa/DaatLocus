@@ -86,7 +86,8 @@ enum RowKey {
 #[derive(Clone, PartialEq)]
 enum TaskState {
     Queued,
-    Thinking,
+    Working,
+    Mailbox,
     Waiting(&'static str),
     Failed(String),
     Stopped,
@@ -97,9 +98,12 @@ impl TaskState {
         use dl_backend::{Outcome, Phase};
         Some(match phase {
             Phase::Queued | Phase::Resumable(_) => Self::Queued,
-            Phase::Running => Self::Thinking,
+            Phase::Running => Self::Working,
+            Phase::Waiting(reason) if matches!(reason.as_str(), "router-mailbox" | "child") => {
+                Self::Mailbox
+            }
             Phase::Waiting(reason) => Self::Waiting(match reason.as_str() {
-                "child" | "team" => "activity-worker-waiting-workers",
+                "team" => "activity-worker-waiting-workers",
                 "device" => "activity-worker-waiting-tool",
                 "permission-review" => "activity-worker-waiting-permission",
                 _ => "activity-worker-waiting",
@@ -108,10 +112,6 @@ impl TaskState {
             Phase::Cancelled => Self::Stopped,
             Phase::Finished(Outcome::Success(_)) => return None,
         })
-    }
-
-    fn live(&self) -> bool {
-        matches!(self, Self::Queued | Self::Thinking | Self::Waiting(_))
     }
 }
 
@@ -188,11 +188,68 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             Vec::new(),
         );
     }
+    let mut local = BTreeMap::new();
+    let mut statuses = BTreeMap::new();
     for (r, job, _) in backend.tasks(core) {
         if r.children.is_empty() {
             let state = TaskState::of(&job.phase);
             let steps = crate::timeline::visible_steps(&backend.trace(&r).unwrap_or_default());
-            push_turn(r.key, job.body, job.inbox, job.answers, true, state, steps);
+            let mut steps = (!steps.is_empty()).then(|| Arc::new(steps));
+            for (ordinal, body) in std::iter::once(job.body).chain(job.inbox).enumerate() {
+                let key = (r.key, ordinal);
+                local.insert(
+                    RowKey::Owner(key),
+                    MessageRow::Owner((key, Arc::new(body)), true),
+                );
+            }
+            let total = job.answers.len();
+            for (ordinal, body) in job.answers.into_iter().enumerate() {
+                local.insert(
+                    RowKey::Core(r.key, ordinal),
+                    MessageRow::Core {
+                        request: r.key,
+                        ordinal,
+                        source: body.text.into(),
+                        steps: (state.is_none() && ordinal + 1 == total)
+                            .then(|| steps.take())
+                            .flatten(),
+                    },
+                );
+            }
+            if let Some(state) = state {
+                statuses.insert(
+                    r.key,
+                    MessageRow::Status {
+                        request: r.key,
+                        state,
+                        steps,
+                    },
+                );
+            }
+        }
+    }
+    use dl_backend::ConversationMessage;
+    let order = backend.conversation_order(core)?;
+    let last = order
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            (
+                match entry {
+                    ConversationMessage::Owner(r, _) | ConversationMessage::Reply(r, _) => *r,
+                },
+                i,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    for (i, entry) in order.into_iter().enumerate() {
+        let (request, key) = match entry {
+            ConversationMessage::Owner(r, n) => (r, RowKey::Owner((r, n))),
+            ConversationMessage::Reply(r, n) => (r, RowKey::Core(r, n)),
+        };
+        rows.extend(local.remove(&key));
+        if last.get(&request) == Some(&i) {
+            rows.extend(statuses.remove(&request));
         }
     }
     Ok(Arc::new(rows))
@@ -328,14 +385,11 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                         for row in rows.iter() {
                             if let MessageRow::Status {
                                 request,
-                                state: TaskState::Thinking,
+                                state: TaskState::Working,
                                 ..
                             } = row
                                 && let Some(preview) = backend
                                     .stream_preview(&dl_backend::Request::root(core, *request))
-                                    .filter(|(text, thinking)| {
-                                        !text.is_empty() || !thinking.is_empty()
-                                    })
                             {
                                 next.insert(*request, preview);
                             }
@@ -493,11 +547,25 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                                         state,
                                         steps,
                                     } => {
-                                        let (answer, thinking) = previews
-                                            .with(|p| p.get(request).cloned())
-                                            .unwrap_or_default();
-                                        pending_answer(answer, thinking, state.clone(), detail)
+                                        let preview = previews.with(|p| p.get(request).cloned());
+                                        let generating = preview.is_some();
+                                        let (answer, thinking) = preview.unwrap_or_default();
+                                        if generating
+                                            || steps.is_some()
+                                            || !matches!(
+                                                state,
+                                                TaskState::Working | TaskState::Mailbox
+                                            )
+                                        {
+                                            pending_answer(
+                                                answer,
+                                                thinking,
+                                                state.clone(),
+                                                detail,
+                                                generating,
+                                            )
                                             .steps_optional(steps.clone());
+                                        }
                                     }
                                 });
                             });
@@ -1396,15 +1464,11 @@ fn appear(animate: bool, content: RenderSlot) {
 /// A running task shows only a centered loading indicator; a failed or
 /// stopped one says so.
 #[tessera]
-fn task_status(state: TaskState) {
+fn task_status(state: TaskState, generating: bool) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = theme.color_scheme;
-    if state.live() {
-        let label = I18N.text(match &state {
-            TaskState::Queued => "task-queued",
-            TaskState::Waiting(key) => key,
-            _ => "task-thinking",
-        });
+    if generating {
+        let label = I18N.text("task-thinking");
         boxed()
             .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
                 role: Some(Role::Status),
@@ -1413,10 +1477,19 @@ fn task_status(state: TaskState) {
             }))
             .alignment(Alignment::Center)
             .children(move || {
-                loading_indicator()
-                    .modifier(Modifier::new().size(Dp(40.0), Dp(40.0)))
-                    .paused(state == TaskState::Queued);
+                loading_indicator().modifier(Modifier::new().size(Dp(40.0), Dp(40.0)));
             });
+        return;
+    }
+    if let Some(key) = match state {
+        TaskState::Queued => Some("task-queued"),
+        TaskState::Waiting(key) => Some(key),
+        TaskState::Working | TaskState::Mailbox => return,
+        _ => None,
+    } {
+        text(I18N.text(key))
+            .style(theme.typography.body_small)
+            .color(scheme.on_surface_variant);
         return;
     }
     let failed = matches!(state, TaskState::Failed(_));
@@ -1469,6 +1542,7 @@ fn pending_answer(
     state: TaskState,
     steps: Option<Arc<Vec<dl_backend::TraceStep>>>,
     detail: State<Option<crate::timeline::ToolDetail>>,
+    generating: bool,
 ) {
     let target = text.chars().count();
     let shown = remember(|| 0.0_f32);
@@ -1497,7 +1571,7 @@ fn pending_answer(
     let visible: String = text.chars().take(shown.get() as usize).collect();
     let message = core_message(visible.into())
         .actions(false)
-        .footer(move || task_status(state.clone()));
+        .footer(move || task_status(state.clone(), generating));
     if steps.is_some() || !thinking.is_empty() {
         message.header(move || {
             let steps = steps.clone();
