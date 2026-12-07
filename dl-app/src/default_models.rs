@@ -1,5 +1,6 @@
 use super::{settings_dialog, settings_group_rows, settings_icon};
 use crate::{
+    app::bottom_sheet_content,
     host::with_backend,
     providers::models::brand,
     res::{I18N, reasoning_budget},
@@ -707,15 +708,19 @@ pub(crate) fn budget_sheet(
     bottom_sheet(sheet)
         .accessibility_label(I18N.text("default-models-budget"))
         .bottom_sheet_content(move || {
+            #[cfg(target_os = "android")]
+            use tessera_components::md3::{
+                modifier::ModifierExt as _, scrollable::ScrollableController,
+            };
+
             let scheme = use_context::<MaterialTheme>().unwrap().get();
             let current = budget.filter(|b| levels.contains(b));
             let levels = levels.clone();
+            let modifier = bottom_sheet_content(Modifier::new().fill_max_width());
+            #[cfg(target_os = "android")]
+            let modifier = modifier.vertical_scroll(remember(ScrollableController::new));
             column()
-                .modifier(
-                    Modifier::new()
-                        .fill_max_width()
-                        .padding_symmetric(Dp(24.0), Dp(16.0)),
-                )
+                .modifier(modifier.padding_symmetric(Dp(24.0), Dp(16.0)))
                 .children(move || {
                     row()
                         .cross_axis_alignment(CrossAxisAlignment::Center)

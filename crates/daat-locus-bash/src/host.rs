@@ -104,7 +104,8 @@ pub fn dispatch_process() -> i32 {
         }
         return shell::run(args, matches!(applet, Applet::Sh));
     }
-    run_stage(name, applet, args)
+    let name = name.to_owned();
+    run_stage(&name, applet, args)
 }
 
 fn run_stage(name: &str, applet: Applet, args: Vec<OsString>) -> i32 {

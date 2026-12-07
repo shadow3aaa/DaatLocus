@@ -1,4 +1,5 @@
 use crate::{
+    app::{bottom_sheet_content, bottom_sheet_partial_height, content_insets, safe_dialog},
     host::with_backend,
     res::{I18N, provider_marks},
     settings::{SETTINGS_TOOLBAR_SCROLL_TAIL, settings_group_rows, settings_panel},
@@ -23,7 +24,7 @@ use tessera_components::{
         button::{ButtonVariant, button},
         button_groups::{ButtonGroupsController, ButtonGroupsStyle, button_groups},
         card::card,
-        dialog::{basic_dialog, dialog},
+        dialog::basic_dialog,
         icon::icon,
         icon_button::icon_button,
         lazy_list::{LazyListController, lazy_column},
@@ -47,9 +48,12 @@ use tessera_components::{
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Color, Dp, Modifier, PxPosition, RenderSlot, RenderSlotWith, State,
+    Callback, CallbackWith, Color, Constraint, Dp, FloatRect, Insets, LayoutModifier,
+    LayoutModifierChild, LayoutModifierInput, LayoutResult, MeasurementError, Modifier, PxPosition,
+    RenderSlot, RenderSlotWith, State,
     accesskit::Role,
     launch,
+    modifier::ModifierCapabilityExt as _,
     popup::{PopupPositionInput, PopupPositionPolicy, popup},
     remember, tessera, use_context,
 };
@@ -971,15 +975,13 @@ fn row_menu(page: ProviderPage, name: String) {
 fn provider_type_sheet(page: ProviderPage) {
     bottom_sheet(page.sheet)
         .accessibility_label(I18N.text("providers-add-title"))
-        .partial_height(Dp(608.0))
+        .partial_height(bottom_sheet_partial_height(Dp(608.0)))
         .bottom_sheet_content(move || {
             let scroll = remember(ScrollableController::new);
             column()
                 .modifier(
-                    Modifier::new()
-                        // Share the sheet's height with its drag handle.
-                        .weight(1.0)
-                        .fill_max_width()
+                    // Share the sheet's height with its drag handle.
+                    bottom_sheet_content(Modifier::new().weight(1.0).fill_max_width())
                         .padding_symmetric(Dp(20.0), Dp(12.0)),
                 )
                 .children(move || {
@@ -1201,7 +1203,7 @@ fn provider_dialog(page: ProviderPage, overlay: Overlay) {
             page.overlay.set(None);
         }
     });
-    dialog(close).content(move || match &overlay {
+    safe_dialog(close).content(move || match &overlay {
         Overlay::Probe => {
             probe_dialog(page, close, detail);
         }
@@ -1565,11 +1567,37 @@ fn probe_result_anchor(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct ProbeResponsePlacement;
+struct ProbeResponsePlacement(Insets);
+
+impl LayoutModifier for ProbeResponsePlacement {
+    fn measure(
+        &self,
+        input: &LayoutModifierInput<'_>,
+        child: &mut dyn LayoutModifierChild,
+    ) -> Result<LayoutResult, MeasurementError> {
+        let insets = self.0;
+        let parent = input.layout_input.parent_constraint();
+        let safe = Constraint::new(
+            parent.width() - (insets.left.to_px() + insets.right.to_px()),
+            parent.height() - (insets.top.to_px() + insets.bottom.to_px()),
+        );
+        let size = child.measure(&safe)?;
+        child.place(PxPosition::ZERO);
+        Ok(LayoutResult::new(size))
+    }
+}
 
 impl PopupPositionPolicy for ProbeResponsePlacement {
     fn position(&self, input: &PopupPositionInput) -> PxPosition {
-        let bounds = input.bounds;
+        let insets = self.0;
+        let left = insets.left.to_px().to_f32();
+        let top = insets.top.to_px().to_f32();
+        let bounds = FloatRect {
+            x: input.bounds.x + left,
+            y: input.bounds.y + top,
+            width: (input.bounds.width - left - insets.right.to_px().to_f32()).max(0.0),
+            height: (input.bounds.height - top - insets.bottom.to_px().to_f32()).max(0.0),
+        };
         let anchor = input
             .visible_anchor
             .unwrap_or_else(|| input.anchor.window_bounds());
@@ -1621,88 +1649,94 @@ fn probe_response_popup(check: ProbeCheck, status: ProbeStatus, close: Callback)
         "providers-probe-response",
         [("check", I18N.text(probe_check_label(check)).into())],
     );
-    popup(ProbeResponsePlacement)
-        .on_dismiss_request(close)
-        .child(move || {
-            let reason = reason.clone();
-            let response = response.clone();
-            let title = title.clone();
-            surface()
-                .modifier(Modifier::new().width(Dp(360.0)).semantics(SemanticsArgs {
-                    role: Some(Role::Group),
-                    label: Some(title.clone()),
-                    ..Default::default()
-                }))
-                .shape(theme.shapes.medium)
-                .style(theme.color_scheme.surface_container_high.into())
-                .elevation(Dp(4.0))
-                .block_input(true)
-                .child(move || {
-                    let title = title.clone();
-                    let reason = reason.clone();
-                    let response = response.clone();
-                    column()
-                        .modifier(Modifier::new().fill_max_width().padding(Padding::new(
-                            Dp(16.0),
-                            Dp(0.0),
-                            Dp(8.0),
-                            Dp(12.0),
-                        )))
-                        .children(move || {
-                            let title = title.clone();
-                            row()
-                                .modifier(Modifier::new().fill_max_width())
-                                .cross_axis_alignment(CrossAxisAlignment::Center)
-                                .children(move || {
-                                    text(title.clone())
-                                        .style(theme.typography.title_small)
-                                        .modifier(Modifier::new().weight(1.0));
-                                    icon_button()
-                                        .standard()
-                                        .icon(filled::CLOSE_SVG)
-                                        .accessibility_label(
-                                            I18N.text("providers-probe-close-response"),
-                                        )
-                                        .on_click_shared(close);
-                                });
-                            let reason = reason.clone();
-                            let response = response.clone();
-                            column()
-                                .modifier(
-                                    Modifier::new()
-                                        .fill_max_width()
-                                        .size_in(None, None, None, Some(Dp(216.0)))
-                                        .vertical_scroll(scroll),
-                                )
-                                .children(move || {
-                                    if let Some(response) = &response {
-                                        text(format!("HTTP {}", response.status))
-                                            .style(theme.typography.title_small);
-                                        space(Dp(8.0));
-                                    }
-                                    if let Some(reason) = &reason {
-                                        text(reason.clone()).color(theme.color_scheme.error);
-                                        space(Dp(8.0));
-                                    }
-                                    if let Some(response) = &response {
-                                        if response.body.trim().is_empty() {
-                                            text(I18N.text("providers-probe-empty-response"));
-                                        } else {
-                                            text(response.body.to_string())
-                                                .style(theme.typography.body_small);
-                                        }
-                                        if response.truncated {
-                                            space(Dp(8.0));
-                                            text(I18N.text("providers-probe-truncated-response"))
-                                                .color(theme.color_scheme.on_surface_variant);
-                                        }
+    let safe = content_insets();
+    let placement = ProbeResponsePlacement(safe.map(|insets| insets.get()).unwrap_or_default());
+    popup(placement).on_dismiss_request(close).child(move || {
+        let reason = reason.clone();
+        let response = response.clone();
+        let title = title.clone();
+        let modifier = Modifier::new();
+        let modifier = if safe.is_some() {
+            modifier.push_layout(placement)
+        } else {
+            modifier
+        };
+        surface()
+            .modifier(modifier.width(Dp(360.0)).semantics(SemanticsArgs {
+                role: Some(Role::Group),
+                label: Some(title.clone()),
+                ..Default::default()
+            }))
+            .shape(theme.shapes.medium)
+            .style(theme.color_scheme.surface_container_high.into())
+            .elevation(Dp(4.0))
+            .block_input(true)
+            .child(move || {
+                let title = title.clone();
+                let reason = reason.clone();
+                let response = response.clone();
+                column()
+                    .modifier(Modifier::new().fill_max_width().padding(Padding::new(
+                        Dp(16.0),
+                        Dp(0.0),
+                        Dp(8.0),
+                        Dp(12.0),
+                    )))
+                    .children(move || {
+                        let title = title.clone();
+                        row()
+                            .modifier(Modifier::new().fill_max_width())
+                            .cross_axis_alignment(CrossAxisAlignment::Center)
+                            .children(move || {
+                                text(title.clone())
+                                    .style(theme.typography.title_small)
+                                    .modifier(Modifier::new().weight(1.0));
+                                icon_button()
+                                    .standard()
+                                    .icon(filled::CLOSE_SVG)
+                                    .accessibility_label(
+                                        I18N.text("providers-probe-close-response"),
+                                    )
+                                    .on_click_shared(close);
+                            });
+                        let reason = reason.clone();
+                        let response = response.clone();
+                        column()
+                            .modifier(
+                                Modifier::new()
+                                    .fill_max_width()
+                                    .size_in(None, None, None, Some(Dp(216.0)))
+                                    .vertical_scroll(scroll),
+                            )
+                            .children(move || {
+                                if let Some(response) = &response {
+                                    text(format!("HTTP {}", response.status))
+                                        .style(theme.typography.title_small);
+                                    space(Dp(8.0));
+                                }
+                                if let Some(reason) = &reason {
+                                    text(reason.clone()).color(theme.color_scheme.error);
+                                    space(Dp(8.0));
+                                }
+                                if let Some(response) = &response {
+                                    if response.body.trim().is_empty() {
+                                        text(I18N.text("providers-probe-empty-response"));
                                     } else {
-                                        text(I18N.text("providers-probe-no-response"));
+                                        text(response.body.to_string())
+                                            .style(theme.typography.body_small);
                                     }
-                                });
-                        });
-                });
-        });
+                                    if response.truncated {
+                                        space(Dp(8.0));
+                                        text(I18N.text("providers-probe-truncated-response"))
+                                            .color(theme.color_scheme.on_surface_variant);
+                                    }
+                                } else {
+                                    text(I18N.text("providers-probe-no-response"));
+                                }
+                            });
+                    });
+            });
+    });
 }
 
 #[tessera]

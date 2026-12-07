@@ -523,9 +523,9 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
     let can_launch = runtime && (available || active == TerminalMode::FullAccess);
     let warning = match sandbox {
         SandboxStatus::Available => None,
-        SandboxStatus::RuntimeUnavailable => Some(("sandbox-runtime-unavailable", None)),
-        SandboxStatus::Unverified(error) => Some(("sandbox-unverified", Some(error))),
-        SandboxStatus::Unavailable(error) => Some(("sandbox-unavailable", Some(error))),
+        SandboxStatus::RuntimeUnavailable => Some("sandbox-runtime-unavailable"),
+        SandboxStatus::Unverified(_) => Some("sandbox-unverified"),
+        SandboxStatus::Unavailable(_) => Some("sandbox-unavailable"),
     };
     let choose =
         CallbackWith::new(
@@ -566,11 +566,10 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
                 .on_click(move || menu.with_mut(MenuController::toggle));
         })
         .menu_content(move |scope| {
-            if let Some((label, detail)) = &warning {
+            if let Some(label) = warning {
                 menu_item()
                     .menu(scope)
                     .label(I18N.text(label))
-                    .supporting_text_optional(detail.clone())
                     .enabled(false);
             }
             for (mode, label, description) in [

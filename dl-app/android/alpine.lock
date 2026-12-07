@@ -1,0 +1,21 @@
+# Alpine 3.24 aarch64: minirootfs and the payloads needed by Bash and Git.
+4b14c18f7e90a063b61462ea1462a5732c154bf6adad594974fe6487cd98a8de  releases/aarch64/alpine-minirootfs-3.24.4-aarch64.tar.gz
+e0c546b9461bdce206a90bc720cb69aa4628b5a5b8d908c3e5084e00f28f6a9d  main/aarch64/ncurses-terminfo-base-6.6_p20260516-r0.apk
+51a7aa4b3ec40b144d0801c0544e0a9f62e2a41d04b6067bb5e95786040741c6  main/aarch64/libncursesw-6.6_p20260516-r0.apk
+9f0ae0923c02b0d6aba62e9173542b65396ba3f0efefcbf087ea32f1120e7b34  main/aarch64/readline-8.3.3-r1.apk
+95f4f976bdf2f4ca18ff41c32916eb6d7b12a0dae12504d55d04427460d6542f  main/aarch64/bash-5.3.9-r1.apk
+d0a573c27d337c369ad3abe3f39f09ffe67b95af23861577a8d134738375176a  main/aarch64/ca-certificates-bundle-20261020-r0.apk
+f802b9d5a329c216f02e73607cb8f662c434767e41686367ac0afcf6d0d45d64  main/aarch64/brotli-libs-1.2.1-r0.apk
+1bda7f36597a3f6d616b0c8bd25cd611299bf353ec5ee2ae102e97694885c2f1  main/aarch64/c-ares-1.34.9-r0.apk
+98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2  main/aarch64/libcrypto3-3.5.10-r0.apk
+58abfcbce2459071c505771a572a79953d6043d72b643ed0d5285ca39cdaf85c  main/aarch64/libunistring-1.4.2-r0.apk
+d02ffda4510652f89c5fb89cd2e7ff721afb0c74e7d75476ad60bebe7ac0ae20  main/aarch64/libidn2-2.3.8-r0.apk
+7ef451f4dcdc065aa872c2f3c78b9d9bb4348caa5bcc70dee0c9e1fcf8e4c1fd  main/aarch64/nghttp2-libs-1.70.0-r0.apk
+b31e91371425d5f80c1db5cba2a849956b65c802add0b49de844b2ca961aa8da  main/aarch64/libpsl-0.21.5-r3.apk
+48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4  main/aarch64/libssl3-3.5.10-r0.apk
+d3e30d012a3445222b0b4a28f1d4d97ce67387f8b48561921111696da174f0de  main/aarch64/zlib-1.4-r0.apk
+923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f29645eae  main/aarch64/zstd-libs-1.6.0-r1.apk
+64ae89f6e5d318ed5209778232191806ce49644ce9e09540b7d7830a5330d127  main/aarch64/libcurl-8.23.0-r0.apk
+cf19455af9c5c9dcd3915294d299f743553855519431bba38577b8c4a23c4373  main/aarch64/libexpat-2.11.0-r0.apk
+03efd0b29f7f38deb10a9ccb54f56e19683eb7ac27eb1f347e6dbd2e59ea000d  main/aarch64/pcre2-10.49-r0.apk
+6a9dc5e00013a8daecedd1c2951ec16fc69f0e5ade6847db81e86a9e658323b7  main/aarch64/git-2.54.1-r0.apk

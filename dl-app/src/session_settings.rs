@@ -5,6 +5,7 @@ use super::{
     surface,
 };
 use crate::{
+    app::safe_dialog,
     connections::{self, McpRoute, SecretEdit},
     host::{conversation_updates, with_backend},
     providers::{
@@ -24,7 +25,7 @@ use tessera_components::{
         },
         card::card,
         chip::chip,
-        dialog::{basic_dialog, dialog},
+        dialog::basic_dialog,
         icon_button::{IconButtonSize, icon_button},
         lazy_staggered_grid::{StaggeredGridCells, lazy_vertical_staggered_grid},
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
@@ -1799,7 +1800,7 @@ fn when_picker(at_ms: u64, draft: State<Option<Draft>>) {
             )
         });
         let close = Callback::new(move || picking_date.set(false));
-        dialog(close)
+        safe_dialog(close)
             .padding(Dp::ZERO)
             .accessibility_label(I18N.text("timer-pick-date"))
             .content(move || {
@@ -1830,7 +1831,7 @@ fn when_picker(at_ms: u64, draft: State<Option<Draft>>) {
         let controller =
             remember(|| TimePickerController::new(hour, minute, true, Default::default()));
         let close = Callback::new(move || picking_time.set(false));
-        dialog(close)
+        safe_dialog(close)
             .accessibility_label(I18N.text("timer-pick-time"))
             .content(move || {
                 let scroll = remember(ScrollableController::new);

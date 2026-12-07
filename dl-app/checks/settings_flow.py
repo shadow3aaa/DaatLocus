@@ -24,10 +24,10 @@ def open_settings(window, compact, name='用户'):
     labels = window.labels()
     assert {'设置', '返回', '通用设置', '模型与服务', '用户', '提供商', '默认模型',
             '设置各功能的默认模型与提示词',
-            '亮色与暗色', '跟随系统', '亮色', '暗色', '偏好设置'} <= labels.keys(), labels
+            '亮色与暗色', '系统', '亮色', '暗色', '偏好设置'} <= labels.keys(), labels
     assert (labels['通用设置']['y'] < labels['亮色与暗色']['y']
             < labels['偏好设置']['y'] < labels['用户']['y']), labels
-    assert labels['跟随系统']['height'] == labels['亮色']['height'], labels
+    assert labels['系统']['height'] == labels['亮色']['height'], labels
     assert '给 Core 的消息' not in labels
     assert ('选择左侧的一项设置' in labels) != compact
 
@@ -199,7 +199,7 @@ def run():
             check_collapsing_title(window, 480)
             check_collapsing_title(window, 720)
             resize(window, 480)
-            for label in ('亮色', '跟随系统'):
+            for label in ('亮色', '系统'):
                 window.click(label)
                 assert '设置' in window.labels()
             for section, description in (('偏好设置', '主题、界面与常规设置'),

@@ -48,19 +48,23 @@ pub(crate) fn direct(invocation: Invocation, transport: Transport) -> io::Result
         .args(invocation.args)
         .env_clear()
         .envs(crate::command_env());
+    #[cfg(target_os = "android")]
+    // The app initializes tempfile to its writable cache. The loader uses this
+    // host path before applying its separate guest TMPDIR setting.
+    command.env("TMPDIR", tempfile::env::temp_dir());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW: the bundled broker creates the pseudoconsole itself.
         command.creation_flags(0x0800_0000);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     if transport != Transport::Pty {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
     let process = start(command, transport)?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     let process = {
         let mut process = process;
         process.3 = true;
@@ -77,9 +81,9 @@ pub(crate) fn supervised(helper: Command, transport: Transport) -> io::Result<Bo
 fn start(mut helper: std::process::Command, transport: Transport) -> io::Result<Supervisor> {
     use std::process::Stdio;
     if transport == Transport::Pty {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
         return unix_pty(helper);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Native PTY unavailable",
@@ -98,7 +102,7 @@ fn start(mut helper: std::process::Command, transport: Transport) -> io::Result<
         child,
         None,
         None,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
         false,
     ))
 }
@@ -107,10 +111,10 @@ struct Supervisor(
     std::process::Child,
     Option<crate::Output>,
     Option<crate::Input>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))] bool,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))] bool,
 );
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn unix_pty(mut command: std::process::Command) -> io::Result<Supervisor> {
     use std::{os::unix::process::CommandExt, process::Stdio};
     let (master, slave) = pty_endpoints()?;
@@ -136,7 +140,7 @@ fn unix_pty(mut command: std::process::Command) -> io::Result<Supervisor> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn pty_endpoints() -> io::Result<(std::fs::File, std::fs::File)> {
     use std::{
         fs::File,
@@ -153,6 +157,15 @@ fn pty_endpoints() -> io::Result<(std::fs::File, std::fs::File)> {
     }
     #[cfg(target_os = "linux")]
     let slave = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, FLAGS) };
+    #[cfg(target_os = "android")]
+    let slave = {
+        let mut name = [0 as libc::c_char; 128];
+        let error = unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+        unsafe { libc::open(name.as_ptr(), FLAGS) }
+    };
     #[cfg(target_os = "macos")]
     let slave = {
         // Darwin sys/ttycom.h: _IOC(IOC_OUT, 't', 83, 128). This is ptsname
@@ -183,10 +196,10 @@ fn pty_endpoints() -> io::Result<(std::fs::File, std::fs::File)> {
     Ok((master, slave))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 struct PtyReader(std::fs::File);
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 impl io::Read for PtyReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         match self.0.read(bytes) {
@@ -219,7 +232,7 @@ impl Process for Supervisor {
     }
 
     fn stop(&mut self) -> io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
         if self.3 && unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) } == 0 {
             return Ok(());
         }

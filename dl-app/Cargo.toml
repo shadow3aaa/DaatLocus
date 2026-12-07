@@ -54,3 +54,8 @@ keyring = { version = "3", features = [
 
 [build-dependencies]
 tessera-build.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+flate2 = "1"
+tar = "0.4"
+tempfile = "3"

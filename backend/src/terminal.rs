@@ -1,4 +1,6 @@
 //! Translation of DL.Terminal; native effects belong to the library ports.
+#[cfg(target_os = "android")]
+pub(crate) mod android;
 mod archive;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod native_tests;
@@ -45,6 +47,15 @@ pub struct TerminalOptions {
     pub general_root: PathBuf,
 }
 
+#[cfg(target_os = "android")]
+pub struct AndroidTerminalOptions {
+    pub launcher: PathBuf,
+    pub rootfs: PathBuf,
+    pub home: PathBuf,
+    pub bash_image: &'static [u8],
+    pub general_root: PathBuf,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalMode {
     #[default]
@@ -76,6 +87,8 @@ pub(crate) struct Host {
     general_root: PathBuf,
     private: Option<PathBuf>,
     probe: probe::Probe,
+    #[cfg(target_os = "android")]
+    guest: Option<android::Guest>,
 }
 
 impl Host {
@@ -101,6 +114,26 @@ impl Host {
             general_root,
             private,
             probe,
+            #[cfg(target_os = "android")]
+            guest: None,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn new_android(options: AndroidTerminalOptions, private: Option<&Path>) -> Result<Self> {
+        std::fs::create_dir_all(&options.general_root)?;
+        let general_root = options.general_root.canonicalize()?;
+        let private = private.map(Path::canonicalize).transpose()?;
+        let bundle = Arc::new(CommandPath::publish(options.bash_image)?);
+        let guest = android::Guest::new(options.launcher, options.rootfs, options.home)?;
+        guest.verify(&bundle)?;
+        Ok(Self {
+            probe: probe::Probe::without_engine(bundle.clone(), general_root.clone()),
+            bundle,
+            runtime_reads: Vec::new(),
+            general_root,
+            private,
+            guest: Some(guest),
         })
     }
 
@@ -269,6 +302,8 @@ impl Host {
                 bundle: self.bundle.clone(),
                 policy: None,
                 recheck: None,
+                #[cfg(target_os = "android")]
+                guest: self.guest.clone(),
             });
         }
         let extra = extra
@@ -327,6 +362,8 @@ pub(crate) struct Access {
     bundle: Arc<CommandPath>,
     policy: Option<sandbox::Policy>,
     recheck: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "android")]
+    guest: Option<android::Guest>,
 }
 
 impl Access {
@@ -384,10 +421,12 @@ impl Access {
                 host_reads: true,
             }),
             recheck: None,
+            #[cfg(target_os = "android")]
+            guest: None,
         })
     }
 
-    fn invocation(&self, args: Exec) -> Result<sandbox::Invocation> {
+    fn invocation(&self, args: Exec, port: Option<&Path>) -> Result<sandbox::Invocation> {
         ensure!(
             !args.cmd.is_empty() && args.cmd.len() <= 8192 && !args.cmd.contains('\0'),
             "Terminal command is empty, too long or contains NUL"
@@ -399,7 +438,29 @@ impl Access {
         );
         // This chooses only the launch directory. The sandbox validates its
         // readability against the existing policy; it is not a new grant.
-        let directory = match args.workdir {
+        #[cfg(target_os = "android")]
+        let workdir = if self.guest.is_some() {
+            args.workdir
+                .map(|path| -> Result<_> {
+                    if path == self.workspace || path.starts_with(&self.workspace) {
+                        Ok(path)
+                    } else if let Ok(relative) = path.strip_prefix("/workspace") {
+                        Ok(current.join(relative))
+                    } else {
+                        ensure!(
+                            !path.is_absolute(),
+                            "Use /workspace or a relative working directory"
+                        );
+                        Ok(path)
+                    }
+                })
+                .transpose()?
+        } else {
+            args.workdir
+        };
+        #[cfg(not(target_os = "android"))]
+        let workdir = args.workdir;
+        let directory = match workdir {
             None => current,
             Some(path) if path.is_absolute() => path.canonicalize()?,
             Some(path) => {
@@ -418,11 +479,21 @@ impl Access {
             "Terminal working directory is not a directory"
         );
         let host_path = self.policy.as_ref().is_none_or(|policy| policy.host_reads);
-        let argv = if cfg!(windows) && args.tty {
+        let mut argv = if cfg!(windows) && args.tty {
             CommandPath::pty_args(args.cmd, host_path)
         } else {
             CommandPath::command_args(args.cmd, host_path)
         };
+        #[cfg(target_os = "android")]
+        if let Some(guest) = &self.guest {
+            return guest.invocation(&self.workspace, &directory, &self.bundle, port, argv);
+        }
+        if let Some(port) = port {
+            argv.extend([
+                "--dl-tool-port".into(),
+                port.to_str().context("Invalid tool port path")?.into(),
+            ]);
+        }
         Ok(sandbox::Invocation {
             executable: self.bundle.shell(),
             directory,
@@ -933,13 +1004,7 @@ impl Terminal {
     ) -> Result<Wait> {
         let until = deadline(args.yield_time_ms);
         let tty = args.tty;
-        let mut invocation = access.invocation(args)?;
-        if let Some(port) = port {
-            invocation.args.extend([
-                "--dl-tool-port".into(),
-                port.to_str().context("Invalid tool port path")?.into(),
-            ]);
-        }
+        let invocation = access.invocation(args, port)?;
         if self.handles.len() >= MAX_HANDLES {
             let stale = self
                 .handles

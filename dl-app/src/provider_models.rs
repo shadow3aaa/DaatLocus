@@ -1,5 +1,6 @@
 use super::{ProviderPage, empty_state, notice, space, with_backend};
 use crate::{
+    app::{bottom_sheet_content, bottom_sheet_partial_height},
     res::{I18N, model_marks as marks, provider_marks},
     settings::SETTINGS_TOOLBAR_SCROLL_TAIL,
 };
@@ -344,7 +345,7 @@ pub(super) fn model_sheet(page: ProviderPage) {
     let close = Callback::new(move || ui.close());
     let sheet = bottom_sheet(ui.sheet);
     if mode == Mode::Manual {
-        sheet.partial_height(Dp(252.0));
+        sheet.partial_height(bottom_sheet_partial_height(Dp(252.0)));
     }
     sheet
         .on_close_request_shared(close)
@@ -374,9 +375,7 @@ fn manual_content(page: ProviderPage, close: Callback) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     column()
         .modifier(
-            Modifier::new()
-                .weight(1.0)
-                .fill_max_width()
+            bottom_sheet_content(Modifier::new().weight(1.0).fill_max_width())
                 .vertical_scroll(scroll)
                 .padding_symmetric(Dp(20.0), Dp(12.0)),
         )
@@ -482,10 +481,8 @@ fn catalog_content(page: ProviderPage) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     column()
         .modifier(
-            Modifier::new()
-                // The sheet's own column lays out its drag handle first.
-                .weight(1.0)
-                .fill_max_width()
+            // The sheet's own column lays out its drag handle first.
+            bottom_sheet_content(Modifier::new().weight(1.0).fill_max_width())
                 .padding_symmetric(Dp(20.0), Dp(12.0)),
         )
         .children(move || {

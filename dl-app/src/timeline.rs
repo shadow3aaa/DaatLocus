@@ -1,7 +1,7 @@
 //! A request's step timeline: reasoning and tool calls, each internal tool
 //! with its own summary, MCP tools rendered generically, and the raw JSON of
 //! any call in a bottom sheet.
-use crate::res::I18N;
+use crate::{app::bottom_sheet_content, res::I18N};
 use dl_backend::{Actor, TerminalOutputPage, TerminalStatus, TraceCall, TraceStep};
 use serde_json::Value;
 use std::sync::Arc;
@@ -770,10 +770,8 @@ pub(crate) fn tool_sheet(core: Actor, detail: State<Option<ToolDetail>>) {
             let scroll = remember(ScrollableController::new);
             column()
                 .modifier(
-                    Modifier::new()
-                        // The viewport gets the height left below the sheet handle.
-                        .weight(1.0)
-                        .fill_max_width()
+                    // The viewport gets the safe height left below the sheet handle.
+                    bottom_sheet_content(Modifier::new().weight(1.0).fill_max_width())
                         .vertical_scroll(scroll)
                         .padding_symmetric(Dp(24.0), Dp(8.0)),
                 )

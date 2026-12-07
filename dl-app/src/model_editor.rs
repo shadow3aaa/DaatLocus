@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{ProviderPage, space, with_backend};
+use crate::app::safe_content_below;
 use crate::providers::MessageKey;
 use crate::res::I18N;
 use dl_backend::{ModelApi, ModelCapability, ModelDetails, ModelUpdate};
@@ -211,6 +212,8 @@ fn change(state: State<Option<EditDraft>>, f: impl FnOnce(&mut EditDraft)) {
     });
 }
 
+const EDITOR_TOP_GAP: Dp = Dp(32.0);
+
 /// A modal anchored to the bottom edge, without the resizable sheet's drag semantics.
 #[tessera]
 pub(in crate::providers) fn edit_sheet(page: ProviderPage) {
@@ -239,7 +242,7 @@ pub(in crate::providers) fn edit_sheet(page: ProviderPage) {
                     boxed()
                         .modifier(Modifier::new().fill_max_size().padding(Padding::new(
                             Dp::ZERO,
-                            Dp(32.0),
+                            EDITOR_TOP_GAP,
                             Dp::ZERO,
                             Dp::ZERO,
                         )))
@@ -276,8 +279,7 @@ fn editor_form(page: ProviderPage, draft: EditDraft, close: Callback) {
     let invalid = draft.update().err();
     column()
         .modifier(
-            Modifier::new()
-                .fill_max_size()
+            safe_content_below(Modifier::new().fill_max_size(), EDITOR_TOP_GAP)
                 .padding_symmetric(Dp(20.0), Dp(12.0)),
         )
         .children(move || {

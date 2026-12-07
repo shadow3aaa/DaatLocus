@@ -26,6 +26,21 @@ pub(super) struct Probe {
 }
 
 impl Probe {
+    #[cfg(target_os = "android")]
+    pub(super) fn without_engine(bundle: Arc<CommandPath>, root: PathBuf) -> Self {
+        Self {
+            bundle,
+            root,
+            reads: Vec::new(),
+            private: None,
+            status: SandboxStatus::Unavailable(
+                "Android has no native filesystem sandbox adapter".into(),
+            ),
+            result: None,
+            recheck: Arc::default(),
+            last_start: Instant::now(),
+        }
+    }
     pub(super) fn start(
         bundle: Arc<CommandPath>,
         root: PathBuf,

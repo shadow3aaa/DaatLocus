@@ -38,6 +38,8 @@ mod store;
 pub use store::WelcomeText;
 mod team;
 mod terminal;
+#[cfg(target_os = "android")]
+pub use terminal::AndroidTerminalOptions;
 mod threads;
 pub mod timer;
 mod user_profile;
@@ -217,6 +219,13 @@ impl Backend {
     /// own workspace. Initial native sandbox verification is bounded.
     pub fn configure_terminal(&mut self, options: TerminalOptions) -> Result<()> {
         self.store.configure_terminal(options)?;
+        self.runner.stop_terminals();
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn configure_android_terminal(&mut self, options: AndroidTerminalOptions) -> Result<()> {
+        self.store.configure_android_terminal(options)?;
         self.runner.stop_terminals();
         Ok(())
     }

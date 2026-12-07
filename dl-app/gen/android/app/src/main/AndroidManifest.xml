@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:hasCode="true" android:supportsRtl="true" android:icon="@mipmap/tessera_icon"
+        android:label="@string/tessera_app_name" android:theme="@style/AppTheme">
+        <activity android:configChanges="density|orientation|screenSize|screenLayout|keyboardHidden" android:exported="true"
+            android:enableOnBackInvokedCallback="true"
+            android:label="@string/tessera_app_name" android:name="com.tessera.TesseraGameActivity"
+            android:windowSoftInputMode="adjustResize"
+            android:windowLayoutInDisplayCutoutMode="shortEdges">
+            <meta-data android:name="android.app.lib_name" android:value="${tesseraLibName}" />
+            <meta-data android:name="android.app.func_name" android:value="GameActivity_onCreate" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>

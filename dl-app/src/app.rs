@@ -5,6 +5,7 @@ use crate::{
     sidebar::{SidebarModel, dialog_host, drawer_body, request_fork},
 };
 use tessera_components::md3::{
+    dialog::{DialogController, dialog},
     icon_button::{IconButtonSize, IconButtonWidth, icon_button},
     material_icons::filled,
     scaffold::scaffold,
@@ -23,8 +24,8 @@ use tessera_components::{
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_shard::{shard, shard_home, use_router};
 use tessera_ui::{
-    Callback, Dp, Model, Modifier, PxSize, State, launch, provide_context, remember, tessera,
-    use_context, with_frame_time,
+    Callback, Dp, Insets, Model, Modifier, PxSize, RenderSlot, State, WindowInsets, launch,
+    provide_context, remember, tessera, use_context, with_frame_time,
 };
 
 const EXPANDED_WIDTH: Dp = Dp(840.0);
@@ -76,6 +77,61 @@ pub fn app(updates: DirectoryUpdates) {
                 });
         });
     });
+}
+
+pub(crate) fn content_insets() -> Option<WindowInsets> {
+    cfg!(target_os = "android").then_some(WindowInsets::SafeDrawing)
+}
+
+pub(crate) fn safe_content(modifier: Modifier) -> Modifier {
+    match content_insets() {
+        Some(insets) => modifier.window_insets_padding(insets),
+        None => modifier,
+    }
+}
+
+/// A window-level overlay can already reserve some space above its content.
+pub(crate) fn safe_content_below(modifier: Modifier, top: Dp) -> Modifier {
+    match content_insets() {
+        Some(insets) => modifier
+            .consume_window_insets(WindowInsets::Fixed(Insets::top(top)))
+            .window_insets_padding(insets),
+        None => modifier,
+    }
+}
+
+pub(crate) fn bottom_sheet_content(modifier: Modifier) -> Modifier {
+    // Tessera 4.1 keeps at least 56dp above an expanded sheet, before its handle.
+    safe_content_below(modifier, Dp(56.0))
+}
+
+pub(crate) fn bottom_sheet_partial_height(height: Dp) -> Dp {
+    let bottom = content_insets().map_or(Dp::ZERO, |insets| insets.get().bottom);
+    Dp(height.0 + bottom.0)
+}
+
+#[tessera]
+pub(crate) fn safe_dialog(
+    close: Callback,
+    #[prop(into)] accessibility_label: Option<String>,
+    controller: Option<State<DialogController>>,
+    padding: Option<Dp>,
+    content: Option<RenderSlot>,
+) {
+    dialog(close)
+        .accessibility_label_optional(accessibility_label)
+        .controller_optional(controller)
+        .padding_optional(padding)
+        .content(move || {
+            let Some(content) = content else { return };
+            if content_insets().is_some() {
+                boxed()
+                    .modifier(safe_content(Modifier::new()))
+                    .children_shared(content);
+            } else {
+                content.render();
+            }
+        });
 }
 
 #[shard]
@@ -384,6 +440,7 @@ fn adaptive_drawer(
                             crate::ambient::ambient_light();
                             scaffold()
                                 .modifier(Modifier::new().fill_max_size())
+                                .window_insets_optional(content_insets())
                                 .container_color(tessera_ui::Color::TRANSPARENT)
                                 .top_bar(move || {
                                     let navigation = if docked {
@@ -419,7 +476,7 @@ fn adaptive_drawer(
             .accessibility_label(I18N.text("drawer-label"))
             .side_sheet_content(move || {
                 let close = Callback::new(move || drawer.with_mut(SideSheetController::close));
-                drawer_body(close, close, open_settings, true)
+                drawer_body(close, close, open_settings, true);
             });
     }
 }

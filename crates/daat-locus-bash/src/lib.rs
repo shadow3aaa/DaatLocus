@@ -25,6 +25,11 @@ pub struct CommandPath(tempfile::TempDir);
 
 const HOST_PATH_ARG: &str = "--dl-host-path";
 
+#[cfg(target_os = "android")]
+fn guest_link(primary: &Path, link: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(primary.file_name().unwrap(), link)
+}
+
 impl CommandPath {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn scoped(&self, commands: &[String]) -> io::Result<Self> {
@@ -68,7 +73,55 @@ impl CommandPath {
         Ok(Self(directory))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(target_os = "android")]
+    pub fn publish(image: &[u8]) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let stage = tempfile::Builder::new().prefix("dl-guest-bin-").tempdir()?;
+        let primary = stage.path().join("dl-bash");
+        fs::write(&primary, image)?;
+        fs::set_permissions(&primary, fs::Permissions::from_mode(0o555))?;
+        let bundle = Self(stage);
+        bundle.guest_aliases(&[])?;
+        Ok(bundle)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn scoped(&self, commands: &[String]) -> io::Result<Self> {
+        let stage = tempfile::Builder::new().prefix("dl-guest-bin-").tempdir()?;
+        fs::copy(
+            self.directory().join("dl-bash"),
+            stage.path().join("dl-bash"),
+        )?;
+        let bundle = Self(stage);
+        bundle.guest_aliases(commands)?;
+        Ok(bundle)
+    }
+
+    #[cfg(target_os = "android")]
+    fn guest_aliases(&self, commands: &[String]) -> io::Result<()> {
+        let primary = self.directory().join("dl-bash");
+        // The bundled shell also aliases these pipeline stages to record tool receipts.
+        for name in ["bash", "sh", "grep", "rg", "head", "cat", "wc"]
+            .into_iter()
+            .chain(commands.iter().map(String::as_str))
+        {
+            if !tool_port::command_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Invalid command name",
+                ));
+            }
+            guest_link(&primary, &self.directory().join(name))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
     pub fn publish(_: &[u8]) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

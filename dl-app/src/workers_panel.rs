@@ -1,6 +1,7 @@
 //! Workers of the open session: a status pill in the top bar that opens a side
 //! sheet listing them, and a detail view for each.
 use crate::{
+    app::safe_content,
     host::{conversation_updates, with_backend},
     res::I18N,
 };
@@ -235,7 +236,7 @@ fn worker_list(entries: Vec<WorkerEntry>, selected: State<Option<Request>>, clos
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scroll = remember(ScrollableController::new);
     column()
-        .modifier(Modifier::new().fill_max_size())
+        .modifier(safe_content(Modifier::new().fill_max_size()))
         .children(move || {
             sheet_header(I18N.text("workers-title"), close, false);
             let entries = entries.clone();
@@ -340,7 +341,7 @@ fn worker_detail(
     let (core, worker) = (entry.request.core, entry.worker);
     let request = entry.request.clone();
     column()
-        .modifier(Modifier::new().fill_max_size())
+        .modifier(safe_content(Modifier::new().fill_max_size()))
         .children(move || {
             sheet_header(entry.title.clone(), back, true);
             let entry = entry.clone();

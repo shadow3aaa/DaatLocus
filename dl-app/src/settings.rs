@@ -1,7 +1,7 @@
 use crate::{
     app::{
-        AppWindow, SETTINGS_BACK_BUTTON_WIDTH, SIDEBAR_WIDTH, TopBarNavigation, main_top_bar,
-        settings_back_button, window_drag_area,
+        AppWindow, SETTINGS_BACK_BUTTON_WIDTH, SIDEBAR_WIDTH, TopBarNavigation, content_insets,
+        main_top_bar, safe_content, safe_dialog, settings_back_button, window_drag_area,
     },
     appearance::{Appearance, ThemeMode},
     host::with_backend,
@@ -24,7 +24,6 @@ use tessera_components::{
         button_groups::{
             ButtonGroupsController, ButtonGroupsSize, ButtonGroupsStyle, button_groups,
         },
-        dialog::dialog,
         icon::icon,
         icon_button::{IconButtonSize, icon_button},
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
@@ -68,11 +67,13 @@ pub(crate) const SETTINGS_TOOLBAR_SCROLL_TAIL: Dp =
 
 #[tessera]
 fn settings_dialog(close: Callback, title: String, content: RenderSlot) {
-    dialog(close).accessibility_label(title).content(move || {
-        boxed()
-            .modifier(Modifier::new().size_in(None, Some(Dp(400.0)), None, None))
-            .children_shared(content);
-    });
+    safe_dialog(close)
+        .accessibility_label(title)
+        .content(move || {
+            boxed()
+                .modifier(Modifier::new().size_in(None, Some(Dp(400.0)), None, None))
+                .children_shared(content);
+        });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,7 +322,9 @@ fn settings_shell(
             )
             .children(move || {
                 column()
-                    .modifier(Modifier::new().width(SIDEBAR_WIDTH).fill_max_height())
+                    .modifier(safe_content(
+                        Modifier::new().width(SIDEBAR_WIDTH).fill_max_height(),
+                    ))
                     .children(move || {
                         row()
                             .modifier(Modifier::new().fill_max_width().padding_all(Dp(8.0)))
@@ -367,6 +370,7 @@ fn settings_shell(
                         } else {
                             scaffold()
                                 .modifier(Modifier::new().fill_max_size())
+                                .window_insets_optional(content_insets())
                                 .container_color(Color::TRANSPARENT)
                                 .top_bar(move || {
                                     main_top_bar(
@@ -1116,6 +1120,7 @@ pub(crate) fn settings_panel(
             let title = title.clone();
             scaffold()
                 .modifier(modifier.clone())
+                .window_insets_optional(content_insets())
                 .container_color(color)
                 // Use Scaffold's overlay slot; its bottom bar reserves layout space.
                 .floating_action_button_optional(floating_toolbar)

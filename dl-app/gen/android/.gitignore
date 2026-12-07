@@ -1,0 +1,20 @@
+*.iml
+.gradle
+.kotlin
+/.idea/
+.DS_Store
+build
+/captures
+.externalNativeBuild
+jniLibs
+.cxx
+local.properties
+
+# Maintained by cargo-tessera on every Android command.
+/tessera.properties
+/tessera.settings.gradle
+/tessera.build.gradle.kts
+/buildSrc/
+/tessera-plugins/
+/app/src/main/assets/tessera/
+/app/src/main/tessera-res/

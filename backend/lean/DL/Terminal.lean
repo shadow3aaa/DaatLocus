@@ -97,6 +97,33 @@ def launchMode (runtime sandboxReady : Bool) (mode : Mode) : Option Launch :=
   | .fullAccess => some .direct
   | .automatic | .manual => if sandboxReady then some .sandboxed else none
 
+/-- A Linux userspace loader is a runtime, not a filesystem sandbox. A
+    successful probe permits direct launch only; a broken runtime offers no tool. -/
+def guestLaunch (probeSucceeded : Bool) : Option Launch :=
+  launchMode probeSucceeded false (effectiveMode true none)
+
+theorem guestLaunchDirect (probeSucceeded : Bool) :
+    guestLaunch probeSucceeded = (if probeSucceeded then some .direct else none) := by
+  cases probeSucceeded <;> rfl
+
+/-- The guest home is app-owned independently of the bundled rootfs version. -/
+def guestHome : String := "/root"
+
+/-- Guest identity is virtual; it does not change the Android process identity. -/
+def guestRootId : Nat := 0
+
+/-- Android's APK entrypoint and Linux ELF loading must work together on the
+    device. A marker written through the workspace alias must also be readable
+    through the home binding when the workspace is a subdirectory of it. The
+    guest must report the virtual root UID/GID and launch its package manager
+    through PATH; this does not assert repository access or installation. -/
+structure GuestAssumptions (probe : Bool)
+    (reexec mappedWorkspace mappedHome : Prop) (uid gid : Nat)
+    (packageManagerStarts inheritedTerminal : Prop) : Prop where
+  probeWitness : probe = true →
+    reexec ∧ mappedWorkspace ∧ mappedHome ∧ uid = guestRootId ∧ gid = guestRootId ∧ packageManagerStarts
+  terminalRelay : inheritedTerminal
+
 def permissionReview (runtime sandboxReady : Bool) (mode : Mode) : Bool :=
   launchMode runtime sandboxReady mode == some .sandboxed
 

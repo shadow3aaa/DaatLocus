@@ -1,5 +1,7 @@
 mod agent_activity;
 mod ambient;
+#[cfg(target_os = "android")]
+mod android;
 mod app;
 mod appearance;
 mod composer;
@@ -7,6 +9,8 @@ mod connections;
 mod conversation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod diagnostics;
+#[cfg(target_os = "android")]
+mod folder_tree;
 mod fonts;
 mod host;
 mod profile;

@@ -1,4 +1,5 @@
 use crate::{
+    app::safe_dialog,
     host::{DirectoryUpdates, edit_directory},
     profile::drawer_footer,
     res::I18N,
@@ -17,7 +18,7 @@ use tessera_components::{
     flow_row::flow_row,
     md3::{
         button::{ButtonVariant, button},
-        dialog::{DialogController, basic_dialog, dialog},
+        dialog::{DialogController, basic_dialog},
         icon::icon,
         icon_button::{IconButtonSize, icon_button},
         lazy_list::{LazyListController, lazy_column},
@@ -47,6 +48,8 @@ use tessera_ui::{
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum DialogTarget {
+    #[cfg(target_os = "android")]
+    FolderSession,
     RenameProject(ProjectId),
     RenameSession(Actor),
     MoveSession(Actor),
@@ -60,6 +63,7 @@ pub struct SidebarModel {
     dialog: State<DialogController>,
     dialog_target: State<Option<DialogTarget>>,
     name: State<String>,
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     picking_folder: State<bool>,
     error: State<Option<String>>,
     scroll: State<LazyListController>,
@@ -74,6 +78,7 @@ impl ModelInit for SidebarModel {
             dialog: State::new(DialogController::new(false)),
             dialog_target: State::new(None),
             name: State::new(String::new()),
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             picking_folder: State::new(false),
             error: State::new(None),
             scroll: State::new(LazyListController::new()),
@@ -289,14 +294,57 @@ fn confirm_fork(model: Model<SidebarModel>, source: Actor, point: ForkPoint, clo
 
 fn create_session(model: Model<SidebarModel>, binding: SessionBinding, close: Callback) {
     if let Some(id) = run(model, |backend| backend.new_session(binding)) {
-        model.with(|m| {
-            m.selected.set(Some(id));
-            if let SessionBinding::Folder(project) = binding {
-                m.collapsed.with_mut(|ids| ids.remove(&project));
-            }
-        });
+        select_new_session(model, binding, id);
         close.call();
     }
+}
+
+fn select_new_session(model: Model<SidebarModel>, binding: SessionBinding, id: Actor) {
+    model.with(|m| {
+        m.selected.set(Some(id));
+        if let SessionBinding::Folder(project) = binding {
+            m.collapsed.with_mut(|ids| ids.remove(&project));
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+fn create_folder_session(model: Model<SidebarModel>, path: std::path::PathBuf, close: Callback) {
+    use anyhow::Context as _;
+    if let Some((binding, session)) = run(model, |backend| {
+        let folder = path.to_str().context("Folder path is not UTF-8")?;
+        let existing = backend.projects().into_iter().find(|p| p.folder == folder);
+        let project = match existing {
+            Some(project) => project.id,
+            None => {
+                let home = crate::android::guest_home()?.canonicalize()?;
+                let name = if path == home {
+                    "root"
+                } else {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(folder)
+                };
+                backend.create_project(name.into(), folder.into())?
+            }
+        };
+        let binding = SessionBinding::Folder(project);
+        Ok((binding, backend.new_session(binding)?))
+    }) {
+        select_new_session(model, binding, session);
+        close.call();
+    }
+}
+
+fn open_folder_picker(model: Model<SidebarModel>, close: Callback) {
+    #[cfg(target_os = "android")]
+    {
+        close.call();
+        open_dialog(model, DialogTarget::FolderSession, String::new());
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    model.with(|m| m.picking_folder.set(true));
+    let _ = (model, close);
 }
 
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -330,7 +378,7 @@ fn close_dialog(model: Model<SidebarModel>) {
 #[tessera]
 pub fn drawer_body(close: Callback, collapse: Callback, open_settings: Callback, modal: bool) {
     column()
-        .modifier(Modifier::new().fill_max_size())
+        .modifier(crate::app::safe_content(Modifier::new().fill_max_size()))
         .children(move || {
             let gutter = if modal { Dp(8.0) } else { Dp(12.0) };
             drawer_header(close, collapse, gutter);
@@ -351,7 +399,24 @@ pub fn dialog_host(model: Model<SidebarModel>) {
     let (controller, target) = model.with(|m| (m.dialog, m.dialog_target.get()));
     if let Some(target) = target {
         let dismiss = Callback::new(move || close_dialog(model));
-        dialog(dismiss)
+        #[cfg(target_os = "android")]
+        if target == DialogTarget::FolderSession {
+            tessera_components::md3::dialog::dialog(dismiss)
+                .controller(controller)
+                .full_screen(true)
+                .accessibility_label(I18N.text("drawer-choose-folder"))
+                .content(move || {
+                    crate::folder_tree::folder_tree(
+                        dismiss,
+                        tessera_ui::CallbackWith::new(move |path| {
+                            create_folder_session(model, path, dismiss);
+                        }),
+                    )
+                    .submit_error_optional(model.with(|m| m.error.get()));
+                });
+            return;
+        }
+        safe_dialog(dismiss)
             .controller(controller)
             .accessibility_label(I18N.text(dialog_label(target)))
             .content(move || {
@@ -405,7 +470,7 @@ fn drawer_header(model: Model<SidebarModel>, close: Callback, collapse: Callback
             create_actions(
                 ready,
                 Callback::new(move || create_session(model, SessionBinding::Unbound, close)),
-                Callback::new(move || model.with(|m| m.picking_folder.set(true))),
+                Callback::new(move || open_folder_picker(model, close)),
             );
         });
 }
@@ -609,7 +674,13 @@ fn create_actions(enabled: bool, new_session: Callback, new_project: Callback) {
                 .trailing_button(move || {
                     split_trailing_button()
                         .enabled(
-                            enabled && cfg!(any(windows, target_os = "macos", target_os = "linux")),
+                            enabled
+                                && cfg!(any(
+                                    windows,
+                                    target_os = "macos",
+                                    target_os = "linux",
+                                    target_os = "android"
+                                )),
                         )
                         .expanded(menu.with(MenuController::is_open))
                         .accessibility_label(I18N.text("drawer-create-options"))
@@ -620,7 +691,11 @@ fn create_actions(enabled: bool, new_session: Callback, new_project: Callback) {
         .menu_content(move |scope| {
             menu_item()
                 .menu(scope)
-                .label(I18N.text("drawer-new-project"))
+                .label(I18N.text(if cfg!(target_os = "android") {
+                    "drawer-new-folder-session"
+                } else {
+                    "drawer-new-project"
+                }))
                 .on_click_shared(new_project);
         });
 }
@@ -968,6 +1043,8 @@ fn dialog_label(target: DialogTarget) -> &'static str {
     match target {
         DialogTarget::MoveSession(_) => "drawer-move",
         DialogTarget::Fork(..) => "message-fork-title",
+        #[cfg(target_os = "android")]
+        DialogTarget::FolderSession => "drawer-choose-folder",
         _ => "drawer-rename",
     }
 }
@@ -981,6 +1058,8 @@ fn save_name(model: Model<SidebarModel>, target: DialogTarget, close: Callback) 
         DialogTarget::RenameProject(id) => backend.rename_project(id, name),
         DialogTarget::RenameSession(id) => backend.rename_session(id, name),
         DialogTarget::MoveSession(_) | DialogTarget::Fork(..) => unreachable!(),
+        #[cfg(target_os = "android")]
+        DialogTarget::FolderSession => unreachable!(),
     });
     if result.is_some() {
         close.call();

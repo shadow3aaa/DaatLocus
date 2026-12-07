@@ -305,8 +305,7 @@ impl Store {
                 core INTEGER NOT NULL, turn_key INTEGER NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY(core, turn_key)
             ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS snapshot_v1(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);
-            CREATE TABLE IF NOT EXISTS snapshot_v2(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS snapshot_v3(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL, body BLOB NOT NULL);")?;
         tx.execute_batch(frontend_settings::SCHEMA)?;
         tx.execute_batch(crate::terminal::SCHEMA)?;
         tx.execute_batch(crate::threads::SCHEMA)?;
@@ -1478,10 +1477,24 @@ impl Store {
 
     pub fn configure_terminal(&mut self, options: crate::TerminalOptions) -> Result<()> {
         let host = crate::terminal::Host::new(options, self.private_dir.as_deref())?;
+        self.install_terminal(host);
+        Ok(())
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn configure_android_terminal(
+        &mut self,
+        options: crate::AndroidTerminalOptions,
+    ) -> Result<()> {
+        let host = crate::terminal::Host::new_android(options, self.private_dir.as_deref())?;
+        self.install_terminal(host);
+        Ok(())
+    }
+
+    fn install_terminal(&mut self, host: crate::terminal::Host) {
         self.sandbox_reviews_dirty = *host.sandbox() != crate::SandboxStatus::Available;
         self.terminal_mode_changed = true;
         self.terminal = Some(host);
-        Ok(())
     }
     pub fn save_config(&mut self, mut config: AppConfig) -> Result<()> {
         config.retain_fast_model();
@@ -1685,11 +1698,8 @@ impl Store {
     pub fn checkpoint(&self) -> Result<()> {
         if self.volatile.is_empty() {
             self.db.execute(
-                "INSERT OR REPLACE INTO snapshot_v2 VALUES(1,?,?)",
-                params![
-                    self.generation,
-                    bincode::serialize(&(&self.kernel, &self.kernel.edits))?
-                ],
+                "INSERT OR REPLACE INTO snapshot_v3 VALUES(1,?,?)",
+                params![self.generation, encode_checkpoint(&self.kernel)?],
             )?;
         }
         Ok(())
@@ -2332,29 +2342,84 @@ impl Store {
     }
 }
 
+fn checkpoint_codec() -> impl bincode::Options {
+    use bincode::Options;
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+}
+
+fn encode_checkpoint(kernel: &Kernel) -> bincode::Result<Vec<u8>> {
+    use bincode::Options;
+    checkpoint_codec().serialize(&(kernel, &kernel.edits))
+}
+
+fn decode_checkpoint(data: &[u8]) -> bincode::Result<Kernel> {
+    use bincode::Options;
+    let (mut kernel, edits): (Kernel, EditIndex) = checkpoint_codec().deserialize(data)?;
+    kernel.edits = edits;
+    Ok(kernel)
+}
+
+#[cfg(test)]
+mod checkpoint_codec_tests {
+    use super::*;
+
+    #[test]
+    fn binary_checkpoint_round_trips_omitted_and_present_thread_refs() -> Result<()> {
+        // Adapter.CheckpointCodecAssumptions.roundTrip: Serde's JSON field
+        // omission must not shift later fields in the positional bincode format.
+        let welcome = WelcomeText::default();
+        let mut kernel = Kernel::default();
+        for event in welcome_facts(welcome.clone())? {
+            kernel.apply(&event);
+        }
+        let sample = Request::root(1, 0);
+        let linked = Request::root(1, 1);
+        let linked_body = Body {
+            text: "See the earlier task".into(),
+            thread_refs: vec![crate::ThreadLink::Task(sample.clone())],
+            ..Body::default()
+        };
+        kernel.apply(&Event::Accept(1, 1, linked_body.clone(), linked.clone()));
+
+        let bytes = encode_checkpoint(&kernel)?;
+        let decoded = decode_checkpoint(&bytes)?;
+        assert_eq!(decoded.jobs[&sample].body, Body::from(welcome.question));
+        assert_eq!(decoded.jobs[&sample].answers, [Body::from(welcome.answer)]);
+        assert_eq!(decoded.jobs[&linked].body, linked_body);
+        assert_eq!(encode_checkpoint(&decoded)?, bytes);
+        Ok(())
+    }
+}
+
 fn read_kernel(db: &Connection) -> Result<(u64, Kernel)> {
-    let snapshot = |sql| -> Result<Option<(u64, Vec<u8>)>> {
-        Ok(db
-            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
-    };
-    let (mut generation, mut kernel) = if let Some((g, data)) =
-        snapshot("SELECT generation,body FROM snapshot_v2 WHERE singleton=1")?
+    // Adapter.recoveryCursor: v1/v2 are derived caches, not a source of facts.
+    // Their positional layout may be shifted even when decoding appears to succeed.
+    let snapshot: Option<(u64, Vec<u8>)> = db
+        .query_row(
+            "SELECT generation,body FROM snapshot_v3 WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut recovered = None;
+    if let Some((generation, data)) = snapshot
+        && let Ok(kernel) = decode_checkpoint(&data)
     {
-        let (mut kernel, edits): (Kernel, EditIndex) = bincode::deserialize(&data)?;
-        kernel.edits = edits;
-        (g, kernel)
-    } else if let Some((g, data)) =
-        snapshot("SELECT generation,body FROM snapshot_v1 WHERE singleton=1")?
-    {
-        (g, bincode::deserialize(&data)?)
-    } else {
-        (0, Kernel::default())
-    };
-    let mut stmt = db.prepare("SELECT body FROM facts WHERE id>? ORDER BY id")?;
-    for row in stmt.query_map([kernel.length], |r| r.get::<_, String>(0))? {
-        let event: Event =
-            serde_json::from_str(&row?).context("Failed to decode committed event")?;
+        let last: u64 = db.query_row("SELECT COALESCE(MAX(id),0) FROM facts", [], |r| r.get(0))?;
+        if kernel.length <= last {
+            recovered = Some((generation, kernel));
+        }
+    }
+    let (mut generation, mut kernel) = recovered.unwrap_or_default();
+    let mut stmt = db.prepare("SELECT id,body FROM facts WHERE id>? ORDER BY id")?;
+    for row in stmt.query_map([kernel.length], |r| {
+        Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, body) = row?;
+        let event: Event = serde_json::from_str(&body)
+            .with_context(|| format!("Failed to decode committed event {id}"))?;
         if matches!(event, Event::Restart) {
             generation += 1;
         }

@@ -10,7 +10,15 @@ fn open_backend(welcome: WelcomeText) -> Result<Backend> {
     let mut backend = Backend::open_local(data_dir()?.as_deref(), welcome)?;
     // The terminal is part of every Session. Only a target without the
     // bundled shell leaves it unavailable; that never blocks the app.
-    if let Err(error) = terminal_options().and_then(|options| backend.configure_terminal(options)) {
+    #[cfg(target_os = "android")]
+    let terminal = crate::android::terminal_options()
+        .and_then(|options| backend.configure_android_terminal(options));
+    #[cfg(not(target_os = "android"))]
+    let terminal = terminal_options().and_then(|options| backend.configure_terminal(options));
+    #[cfg(target_os = "android")]
+    crate::android::report_terminal(&terminal);
+    #[cfg(not(target_os = "android"))]
+    if let Err(error) = terminal {
         eprintln!("DL terminal unavailable: {error:#}");
     }
     Ok(backend)
@@ -37,6 +45,7 @@ fn system_welcome() -> WelcomeText {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn terminal_options() -> Result<dl_backend::TerminalOptions> {
     // Built and embedded by build.rs for this target and profile.
     const BASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dl-bash"));
@@ -49,6 +58,7 @@ fn terminal_options() -> Result<dl_backend::TerminalOptions> {
 }
 
 /// System libraries the bundled shell needs at run time, read-only.
+#[cfg(not(target_os = "android"))]
 fn runtime_reads() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     let paths = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from);
@@ -71,6 +81,12 @@ pub(crate) fn in_memory() -> bool {
     std::env::var_os("DL_IN_MEMORY").is_some_and(|v| v == "1")
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn data_dir() -> Result<Option<PathBuf>> {
+    Ok(Some(crate::android::data_dir()?))
+}
+
+#[cfg(not(target_os = "android"))]
 pub(crate) fn data_dir() -> Result<Option<PathBuf>> {
     let mode = std::env::var_os("DL_IN_MEMORY");
     if mode.as_deref().is_some_and(|v| v == "1") {
@@ -234,6 +250,7 @@ impl LocalApp {
     pub fn new() -> Self {
         let conversation = watch::channel(ConversationRevision::default()).0;
         let welcome = system_welcome();
+        #[cfg(not(target_os = "android"))]
         let opened = open_backend(welcome.clone()).and_then(|mut backend| {
             backend.activate()?;
             crate::connections::apply_all(&mut backend);
@@ -242,6 +259,9 @@ impl LocalApp {
             drive_backend(&backend, conversation.clone())?;
             Ok((backend, directory))
         });
+        #[cfg(target_os = "android")]
+        let opened: Result<(Arc<Mutex<Backend>>, Arc<Snapshot>)> =
+            Err(anyhow::anyhow!("Preparing Android workspace"));
         let initial = opened
             .as_ref()
             .map(|(_, directory)| directory.clone())
@@ -333,11 +353,13 @@ pub(crate) fn submit_message(core: dl_backend::Actor, body: dl_backend::Body) ->
 }
 
 impl Plugin for LocalApp {
-    fn on_resumed(&mut self, _: &PluginContext) -> PluginResult {
+    fn on_resumed(&mut self, _context: &PluginContext) -> PluginResult {
         if self.active {
             return Ok(());
         }
         let result: Result<_> = (|| {
+            #[cfg(target_os = "android")]
+            crate::android::initialize(_context.android_app())?;
             let backend = match &mut self.backend {
                 Some(backend) => backend,
                 slot @ None => {

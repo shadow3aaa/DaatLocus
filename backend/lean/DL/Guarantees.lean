@@ -168,9 +168,14 @@ structure TerminalContract (d : Device) (sandbox : Sandbox.NativePort) : Prop wh
     Terminal.recover true false = .unknown ∧ ¬ Enabled (model d) t (.issue c)
   genuineReceipt : ∀ {s c o}, Reach (model d) s → .receive c o ∈ s →
     .issue c ∈ s ∧ d.receipt c = some o
+  guestHomeReady : ∀ {reexec workspace home uid gid apk tty},
+    Terminal.GuestAssumptions true reexec workspace home uid gid apk tty →
+    Terminal.guestLaunch true = some .direct ∧ reexec ∧ workspace ∧ home ∧
+      uid = Terminal.guestRootId ∧ gid = Terminal.guestRootId ∧ apk
 
 theorem terminalContract (d : Device) (sandbox : Sandbox.NativePort) : TerminalContract d sandbox :=
-  ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine⟩
+  ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
+   fun h => ⟨Terminal.guestLaunchDirect true, h.probeWitness rfl⟩⟩
 
 theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract :=
   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified⟩

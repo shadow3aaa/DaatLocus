@@ -5,8 +5,11 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Scoped filesystem policy and native sandbox process lifecycle."
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tempfile = "3.23.0"
 
 [target.'cfg(windows)'.dependencies]
 appcontainer_common = { git = "https://github.com/shadow3aaa/mxc", rev = "bce006844ce15fd80e41b277a9a636f22f809e11" }

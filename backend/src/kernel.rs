@@ -1,5 +1,5 @@
 //! DL.Model, Runtime.Guard, OwnerView.publicFact. Chronological incremental folds.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Actor = u64;
@@ -57,14 +57,29 @@ impl Request {
         Some(p)
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Body {
     pub text: String,
     pub attachments: Vec<u64>,
     pub constraints: Vec<String>,
     /// Explicit references attached to this request by the host, not parsed from text.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub thread_refs: Vec<crate::ThreadLink>,
+}
+
+impl Serialize for Body {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the journal JSON unchanged; positional checkpoints cannot omit a field.
+        let include_refs = !serializer.is_human_readable() || !self.thread_refs.is_empty();
+        let mut body = serializer.serialize_struct("Body", 3 + usize::from(include_refs))?;
+        body.serialize_field("text", &self.text)?;
+        body.serialize_field("attachments", &self.attachments)?;
+        body.serialize_field("constraints", &self.constraints)?;
+        if include_refs {
+            body.serialize_field("thread_refs", &self.thread_refs)?;
+        }
+        body.end()
+    }
 }
 
 impl Body {
