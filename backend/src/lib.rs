@@ -34,6 +34,7 @@ mod provider_probe;
 mod reasoning;
 mod runner;
 pub mod sandbox;
+mod skills;
 mod store;
 pub use store::WelcomeText;
 mod team;

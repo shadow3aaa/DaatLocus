@@ -103,6 +103,7 @@ pub(crate) fn terminal_options() -> Result<dl_backend::AndroidTerminalOptions> {
         launcher: paths.native.join("libuproot.so"),
         rootfs,
         home,
+        skill_root: paths.files.join("linux-home/.agents/skills"),
         bash_image: BASH,
         general_root: paths.files.join("workspaces"),
     })

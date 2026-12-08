@@ -90,6 +90,7 @@ impl Fixture {
                 bash_image: std::fs::read(bash_image).unwrap().leak(),
                 runtime_reads: runtime_reads(),
                 general_root: root.path().join("general"),
+                skill_root: root.path().join("skills"),
             })
             .unwrap();
         let g = store.generation;

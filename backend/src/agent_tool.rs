@@ -623,6 +623,7 @@ pub(crate) fn append_native_history(
     history: &[crate::mcp::WorkerReceipt],
     journal: &[crate::assistant_history::Turn],
     refusals: &std::collections::BTreeMap<String, String>,
+    skill_updates: &[(usize, crate::skills::Delta)],
 ) -> Result<()> {
     ensure!(
         history
@@ -637,7 +638,7 @@ pub(crate) fn append_native_history(
             .or_insert(row);
     }
     let mut ordered = Vec::new();
-    for assistant in journal {
+    for (index, assistant) in journal.iter().enumerate() {
         let calls = assistant.calls();
         let batch = calls.len() > 1;
         let mut observations = Vec::new();
@@ -665,7 +666,7 @@ pub(crate) fn append_native_history(
                 assistant.permits(binding, scope, &assistant.call_id, &assistant.alias),
                 "Original Provider tool history cannot continue with changed credentials or route"
             );
-            ordered.push((assistant, observations));
+            ordered.push((index, assistant, observations));
         }
     }
     // Old receipts predate the local journal. Retain compatibility without
@@ -688,24 +689,47 @@ pub(crate) fn append_native_history(
             );
         }
     }
-    for (assistant, observations) in ordered {
-        if observations.iter().any(|o| o.3) {
-            let scrubbed = observations
-                .iter()
-                .filter(|o| o.3)
-                .map(|o| o.0)
-                .collect::<std::collections::BTreeSet<_>>();
-            assistant.append_refusals(messages, |id| scrubbed.contains(id));
-        } else {
-            assistant.append(messages);
+    let mut next_update = 0;
+    let mut next_turn = 0;
+    for position in 0..=journal.len() {
+        while skill_updates
+            .get(next_update)
+            .is_some_and(|(after, _)| *after == position)
+        {
+            let (_, delta) = &skill_updates[next_update];
+            messages.push(json!({
+                "role":"user",
+                "content":json!({"host_event":"skills_updated","skills":delta}).to_string()
+            }));
+            next_update += 1;
         }
-        if binding.wire == ProviderWire::Messages {
-            let blocks = observations.into_iter().map(|(id, value, error, _)| json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})).collect::<Vec<_>>();
-            messages.push(json!({"role":"user","content":blocks}));
-        } else {
-            for (id, value, error, _) in observations {
-                append_result(messages, binding.wire, id, &value, error);
+        if let Some((index, assistant, observations)) = ordered.get(next_turn)
+            && *index == position
+        {
+            if observations.iter().any(|o| o.3) {
+                let scrubbed = observations
+                    .iter()
+                    .filter(|o| o.3)
+                    .map(|o| o.0)
+                    .collect::<std::collections::BTreeSet<_>>();
+                assistant.append_refusals(messages, |id| scrubbed.contains(id));
+            } else {
+                assistant.append(messages);
             }
+            if binding.wire == ProviderWire::Messages {
+                let blocks = observations
+                    .iter()
+                    .map(|(id, value, error, _)| {
+                        json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})
+                    })
+                    .collect::<Vec<_>>();
+                messages.push(json!({"role":"user","content":blocks}));
+            } else {
+                for (id, value, error, _) in observations {
+                    append_result(messages, binding.wire, id, value, *error);
+                }
+            }
+            next_turn += 1;
         }
     }
     Ok(())

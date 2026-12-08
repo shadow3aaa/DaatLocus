@@ -59,10 +59,11 @@ fn terminal_options() -> Result<dl_backend::TerminalOptions> {
         bash_image: BASH,
         runtime_reads: runtime_reads(),
         general_root: home.home_dir().join(".daat-locus"),
+        skill_root: home.home_dir().join(".agents/skills"),
     })
 }
 
-/// System libraries the bundled shell needs at run time, read-only.
+/// Read-only runtime paths needed by the shell and user skills.
 #[cfg(not(target_os = "android"))]
 fn runtime_reads() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
@@ -77,6 +78,12 @@ fn runtime_reads() -> Vec<PathBuf> {
         .into_iter()
         .filter_map(|path| path.canonicalize().ok())
         .collect();
+    if let Some(home) = directories::BaseDirs::new() {
+        let skills = home.home_dir().join(".agents/skills");
+        if let Ok(path) = skills.canonicalize() {
+            reads.push(path);
+        }
+    }
     reads.sort();
     reads.dedup();
     reads

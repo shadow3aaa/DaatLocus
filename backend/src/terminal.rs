@@ -45,6 +45,7 @@ pub struct TerminalOptions {
     pub runtime_reads: Vec<PathBuf>,
     /// Parent of the workspaces of Sessions without a project folder.
     pub general_root: PathBuf,
+    pub skill_root: PathBuf,
 }
 
 #[cfg(target_os = "android")]
@@ -52,6 +53,7 @@ pub struct AndroidTerminalOptions {
     pub launcher: PathBuf,
     pub rootfs: PathBuf,
     pub home: PathBuf,
+    pub skill_root: PathBuf,
     pub bash_image: &'static [u8],
     pub general_root: PathBuf,
 }
@@ -85,6 +87,7 @@ pub(crate) struct Host {
     bundle: Arc<CommandPath>,
     runtime_reads: Vec<PathBuf>,
     general_root: PathBuf,
+    skill_root: PathBuf,
     private: Option<PathBuf>,
     probe: probe::Probe,
     #[cfg(target_os = "android")]
@@ -112,6 +115,10 @@ impl Host {
             bundle,
             runtime_reads,
             general_root,
+            skill_root: options
+                .skill_root
+                .canonicalize()
+                .unwrap_or(options.skill_root),
             private,
             probe,
             #[cfg(target_os = "android")]
@@ -132,6 +139,10 @@ impl Host {
             bundle,
             runtime_reads: Vec::new(),
             general_root,
+            skill_root: options
+                .skill_root
+                .canonicalize()
+                .unwrap_or(options.skill_root),
             private,
             guest: Some(guest),
         })
@@ -215,6 +226,40 @@ impl Host {
             SessionBinding::Folder(id) => Self::folder(kernel, id).ok(),
             SessionBinding::Unbound => self.bound_directory(Self::assigned(db, core).ok()??).ok(),
         }
+    }
+
+    pub(crate) fn skill_sources(
+        &self,
+        kernel: &Kernel,
+        core: Actor,
+    ) -> Vec<(PathBuf, String, PathBuf)> {
+        let home = self
+            .skill_root
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(&self.skill_root)
+            .to_owned();
+        let mut sources = vec![(
+            self.skill_root.clone(),
+            if cfg!(target_os = "android") {
+                "/root/.agents/skills".to_owned()
+            } else {
+                self.skill_root.to_string_lossy().into_owned()
+            },
+            home,
+        )];
+        if let Some(SessionBinding::Folder(id)) = Self::binding(kernel, core)
+            && let Ok(root) = Self::folder(kernel, id)
+        {
+            let manifest_root = root.join(".agents/skills");
+            let bash_root = if cfg!(target_os = "android") {
+                "/workspace/.agents/skills".to_owned()
+            } else {
+                manifest_root.to_string_lossy().into_owned()
+            };
+            sources.push((manifest_root, bash_root, root));
+        }
+        sources
     }
 
     fn prepare_workspace(&self, db: &Connection, kernel: &Kernel, core: Actor) -> Result<PathBuf> {
@@ -316,10 +361,17 @@ impl Host {
                 }
             })
             .collect();
+        let mut runtime_reads = self.runtime_reads.clone();
+        if let Ok(skill_root) = self.skill_root.canonicalize()
+            && skill_root.is_dir()
+            && !runtime_reads.contains(&skill_root)
+        {
+            runtime_reads.push(skill_root);
+        }
         let mut access = Access::build(
             self.bundle.clone(),
             root,
-            &self.runtime_reads,
+            &runtime_reads,
             extra,
             self.private.as_deref(),
         )?;

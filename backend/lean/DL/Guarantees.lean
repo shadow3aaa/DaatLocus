@@ -21,6 +21,7 @@ import DL.Terminal
 import DL.Thread
 import DL.AgentProofs
 import DL.ActorBoundary
+import DL.AgentSkills
 
 namespace DL.Runtime
 
@@ -178,8 +179,8 @@ theorem terminalContract (d : Device) (sandbox : Sandbox.NativePort) : TerminalC
   ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
    fun h => ⟨Terminal.guestLaunchDirect true, h.probeWitness rfl⟩⟩
 
-theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract :=
-   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified⟩
+theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract ∧ AgentSkills.Contract :=
+   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified,AgentSkills.verified⟩
 
 namespace Scenario
 
