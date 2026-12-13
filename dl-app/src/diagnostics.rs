@@ -47,7 +47,7 @@ async fn save(core: Actor, backend: Option<Weak<Mutex<Backend>>>) -> anyhow::Res
 }
 
 #[tessera]
-pub(crate) fn export_button(core: Actor) {
+pub(crate) fn export_button(core: Actor, requested: tessera_ui::State<bool>, show_button: bool) {
     let controller = remember(|| DialogController::new(false));
     let state = remember(|| Export::Ready);
     let backend = remember(|| conversation_updates().map(|(backend, _)| backend));
@@ -63,14 +63,21 @@ pub(crate) fn export_button(core: Actor) {
             });
         });
     }
-    button()
-        .variant(ButtonVariant::Text)
-        .accessibility_label(I18N.text("diagnostics-export"))
-        .on_click(move || {
-            state.set(Export::Ready);
-            controller.with_mut(DialogController::open);
-        })
-        .child(|| text(I18N.text("diagnostics-export")));
+    if requested.get() {
+        state.set(Export::Ready);
+        controller.with_mut(DialogController::open);
+        requested.set(false);
+    }
+    if show_button {
+        button()
+            .variant(ButtonVariant::Text)
+            .accessibility_label(I18N.text("diagnostics-export"))
+            .on_click(move || {
+                state.set(Export::Ready);
+                controller.with_mut(DialogController::open);
+            })
+            .child(|| text(I18N.text("diagnostics-export")));
+    }
 
     let dismiss = Callback::new(move || {
         if !saving {

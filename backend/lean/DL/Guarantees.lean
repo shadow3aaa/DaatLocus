@@ -22,10 +22,14 @@ import DL.Thread
 import DL.AgentProofs
 import DL.ActorBoundary
 import DL.AgentSkills
+import DL.SessionAgentReload
 
 namespace DL.Runtime
 
 theorem commandRuntimeVerified : CommandRuntime.FeatureSpec := CommandRuntime.verified
+
+theorem sessionAgentReloadVerified : SessionAgentReload.Contract :=
+  SessionAgentReload.verified
 
 theorem terminalVerified (port : Sandbox.NativePort) : Terminal.FeatureSpec port :=
   Terminal.verified port (Sandbox.verified port) commandRuntimeVerified

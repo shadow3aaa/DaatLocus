@@ -2,11 +2,23 @@ namespace DL.AgentSkills
 
 /-- Discovery discloses metadata and a path in the existing Bash namespace, not the body. -/
 structure Entry where
+  name : String
   description : String
   path : String
   deriving DecidableEq
 
 abbrev Catalog := String → Option Entry
+
+/-- The UI receives searchable metadata, never the manifest path or file body. -/
+structure DisplayEntry where
+  id : String
+  name : String
+  description : String
+  deriving DecidableEq
+
+def display (catalog : Catalog) (id : String) : Option DisplayEntry := do
+  let entry ← catalog id
+  some { id, name := entry.name, description := entry.description }
 
 def overlay (global project : Catalog) : Catalog := fun name => (project name).or (global name)
 
@@ -112,6 +124,8 @@ structure Contract : Prop where
     (replay ((group, updates) :: groups)).drop group.length =
       updates.map Input.skillUpdate ++ replay groups
   ordinaryAuthority : ∀ delta, (Input.skillUpdate delta).wireRole = .user
+  uiMetadataOnly : ∀ catalog id entry, catalog id = some entry →
+    display catalog id = some ⟨id, entry.name, entry.description⟩
 
 theorem verified : Contract where
   pathScope := by intro File platform file admitted; exact platform.safe file admitted
@@ -124,5 +138,6 @@ theorem verified : Contract where
   exact := exactDelta
   chronological := updatesAfterGroup
   ordinaryAuthority := by intro; rfl
+  uiMetadataOnly := by intro catalog id entry found; simp [display, found]
 
 end DL.AgentSkills

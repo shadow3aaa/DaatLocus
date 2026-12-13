@@ -8,10 +8,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct Entry {
-    pub(crate) name: String,
-    pub(crate) description: String,
-    pub(crate) path: String,
+pub struct Entry {
+    pub name: String,
+    pub description: String,
+    pub path: String,
 }
 
 pub(crate) type Catalog = BTreeMap<String, Entry>;

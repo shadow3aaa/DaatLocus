@@ -89,10 +89,6 @@ fn runtime_reads() -> Vec<PathBuf> {
     reads
 }
 
-pub(crate) fn in_memory() -> bool {
-    std::env::var_os("DL_IN_MEMORY").is_some_and(|v| v == "1")
-}
-
 #[cfg(target_os = "android")]
 pub(crate) fn data_dir() -> Result<Option<PathBuf>> {
     Ok(Some(crate::android::data_dir()?))

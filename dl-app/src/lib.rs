@@ -18,6 +18,7 @@ mod providers;
 pub mod res;
 mod settings;
 mod sidebar;
+mod skill_preview;
 mod timeline;
 mod workers_panel;
 

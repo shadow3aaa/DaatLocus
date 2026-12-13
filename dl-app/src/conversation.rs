@@ -321,6 +321,13 @@ fn can_confirm(original: &Body, text: &str) -> bool {
 
 #[tessera]
 pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
+    let reference_query = remember(|| None::<crate::skill_preview::Query>);
+    let reference_selected = remember(|| None::<(char, String)>);
+    let reference_highlighted = remember(|| None::<usize>);
+    let available_skills = remember_with_key(core, || {
+        with_backend(|backend| backend.skills(core)).unwrap_or_default()
+    });
+    let diagnostics_requested = remember(|| false);
     let history = remember(|| {
         with_backend(|backend| conversation_rows(backend, core)).map_err(|e| e.to_string())
     });
@@ -410,6 +417,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let viewport = remember(|| 0.0_f32);
     let viewport_height = remember(|| 0.0_f32);
     let footer_height = remember(|| Px::ZERO);
+    let composer_height = remember(|| Px::ZERO);
     let shown = remember(|| (0_usize, 0_usize, 0_usize));
     let follow = remember(|| Follow {
         active: true,
@@ -618,7 +626,38 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             list.item_with_key(RowKey::End, move || {
                 bottom_sentinel(scroll, viewport, footer_height, follow);
             });
-            // The footer floats over the list. Only its controls paint a surface.
+            // The footer floats over the list. The reference list overlays the
+            // status bar without changing the footer's measured height.
+            let status_bar = RenderSlot::new(move || {
+                conversation_content(move || {
+                    row()
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            crate::workers_panel::workers_status(core, workers);
+                            crate::diagnostics::export_button(core, diagnostics_requested, false);
+                        });
+                });
+            });
+            let composer_slot = RenderSlot::new(move || {
+                let composer_modifier = Modifier::new().fill_max_width();
+                let composer_modifier =
+                    composer_modifier.on_layout_size_changed(move |size: PxSize| {
+                        composer_height.set_if_changed(size.height);
+                    });
+                boxed().modifier(composer_modifier).children(move || {
+                    conversation_content(move || {
+                        composer(
+                            core,
+                            accepted,
+                            reference_query,
+                            reference_selected,
+                            reference_highlighted,
+                            available_skills,
+                            diagnostics_requested,
+                        )
+                    });
+                });
+            });
             column()
                 .modifier(
                     Modifier::new()
@@ -629,18 +668,35 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                         }),
                 )
                 .children(move || {
-                    conversation_content(move || {
-                        row()
-                            .cross_axis_alignment(CrossAxisAlignment::Center)
+                    let status_bar = status_bar.clone();
+                    let composer_slot = composer_slot.clone();
+                    column().children(move || {
+                        let status_bar = status_bar.clone();
+                        boxed()
+                            .modifier(Modifier::new().fill_max_width().height(Dp(48.0)))
                             .children(move || {
-                                crate::workers_panel::workers_status(core, workers);
-                                #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                                if crate::host::in_memory() {
-                                    crate::diagnostics::export_button(core);
+                                status_bar.render();
+                                let available = Px(viewport_height.get() as i32)
+                                    - composer_height.get()
+                                    - Px::from(Dp(56.0));
+                                if available > Px::ZERO
+                                    && let Some(query) = reference_query.get()
+                                    && crate::skill_preview::has_suggestions(
+                                        &query,
+                                        &available_skills.get(),
+                                    )
+                                {
+                                    crate::skill_preview::suggestions(
+                                        query.clone(),
+                                        available_skills.get(),
+                                        reference_selected,
+                                        reference_highlighted,
+                                        available,
+                                    );
                                 }
                             });
+                        composer_slot.render();
                     });
-                    conversation_content(move || composer(core, accepted));
                 });
             crate::workers_panel::workers_sheet(core, workers, detail);
             crate::timeline::tool_sheet(core, detail);

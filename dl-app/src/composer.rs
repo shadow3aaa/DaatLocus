@@ -26,10 +26,15 @@ use tessera_components::{
     row::row,
 };
 use tessera_foundation::modifier::ModifierExt as _;
-use tessera_ui::modifier::FocusModifierExt as _;
+use tessera_ui::modifier::{FocusModifierExt as _, ModifierCapabilityExt as _};
 use tessera_ui::{
-    AxisConstraint, CallbackWith, Color, Dp, LayoutCoordinates, Model, ModelInit, Modifier, State,
-    key, remember, remember_with_key, tessera, use_context,
+    AxisConstraint, CallbackWith, Color, Dp, KeyboardInput, KeyboardInputModifierNode,
+    LayoutCoordinates, Model, ModelInit, Modifier, State, key, remember, remember_with_key,
+    tessera, use_context,
+    winit::{
+        event::ElementState,
+        keyboard::{Key, NamedKey},
+    },
 };
 
 #[derive(Clone, Default)]
@@ -55,11 +60,107 @@ fn edit(model: Model<ComposerModel>, core: Actor, f: impl FnOnce(&mut Draft)) {
     model.with(|m| m.drafts.with_mut(|map| f(map.entry(core).or_default())));
 }
 
-fn send(model: Model<ComposerModel>, core: Actor, accepted: CallbackWith<(u64, Body)>) {
+#[derive(Clone, Copy)]
+struct ReferenceKeyboard {
+    query: State<Option<crate::skill_preview::Query>>,
+    skills: State<Vec<dl_backend::Skill>>,
+    chosen: State<Option<(char, String)>>,
+    highlighted: State<Option<usize>>,
+}
+
+impl KeyboardInputModifierNode for ReferenceKeyboard {
+    fn on_keyboard_input(&self, mut input: KeyboardInput<'_>) {
+        let Some(query) = self.query.get() else {
+            return;
+        };
+        let skills = self.skills.get();
+        let count = crate::skill_preview::reference_count(&query, &skills);
+        if count == 0 {
+            return;
+        }
+        for event in input.keyboard_events.iter() {
+            if event.state != ElementState::Pressed {
+                continue;
+            }
+            let Key::Named(key) = event.logical_key else {
+                continue;
+            };
+            match key {
+                NamedKey::ArrowDown => {
+                    let next = self
+                        .highlighted
+                        .get()
+                        .map_or(0, |index| (index + 1) % count);
+                    self.highlighted.set(Some(next));
+                    input.block_keyboard();
+                    return;
+                }
+                NamedKey::ArrowUp => {
+                    let next = self
+                        .highlighted
+                        .get()
+                        .map_or(count - 1, |index| (index + count - 1) % count);
+                    self.highlighted.set(Some(next));
+                    input.block_keyboard();
+                    return;
+                }
+                NamedKey::Enter => {
+                    let index = self.highlighted.get().unwrap_or(0);
+                    if let Some(reference) =
+                        crate::skill_preview::reference_at(&query, &skills, index)
+                    {
+                        self.chosen
+                            .set(Some((query.trigger, reference.id.to_owned())));
+                        input.block_keyboard();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn send(
+    model: Model<ComposerModel>,
+    core: Actor,
+    accepted: CallbackWith<(u64, Body)>,
+    diagnostics_requested: State<bool>,
+) {
     let draft = model.with(|m| {
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
     });
+    match draft.text.trim() {
+        "/export-diagnostics" => {
+            diagnostics_requested.set(true);
+            edit(model, core, |draft| {
+                *draft = Draft {
+                    revision: draft.revision.wrapping_add(1),
+                    ..Default::default()
+                };
+            });
+            return;
+        }
+        "/reload" => {
+            let result = with_backend(|backend| backend.reload_session_actors(core));
+            edit(model, core, |draft| match result {
+                Ok(()) => {
+                    *draft = Draft {
+                        revision: draft.revision.wrapping_add(1),
+                        ..Default::default()
+                    };
+                }
+                Err(error) => draft.error = Some(error.to_string()),
+            });
+            return;
+        }
+        "/quit" => {
+            tessera_platform::window::close();
+            return;
+        }
+        _ => {}
+    }
     if draft.text.trim().is_empty() && draft.files.is_empty() {
         return;
     }
@@ -142,15 +243,43 @@ pub(crate) fn composer(
     model: Model<ComposerModel>,
     core: Actor,
     accepted: CallbackWith<(u64, Body)>,
+    reference_query: State<Option<crate::skill_preview::Query>>,
+    reference_selected: State<Option<(char, String)>>,
+    reference_highlighted: State<Option<usize>>,
+    available_skills: State<Vec<dl_backend::Skill>>,
+    diagnostics_requested: State<bool>,
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
     let style = chat_style(theme.typography.body_large, prefs);
-    let draft = model.with(|m| {
+    let mut draft = model.with(|m| {
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
     });
+    let input = remember_with_key((draft.revision, prefs.chat_font_size_dp), || {
+        let mut input = tessera_components::md3::text_input::TextInputController::new(
+            style.font_size,
+            style.line_height,
+        );
+        input.set_text(&draft.text);
+        input
+    });
+    if let Some((trigger, id)) = reference_selected.get() {
+        let prefix = draft
+            .text
+            .rsplit_once(trigger)
+            .map_or_else(String::new, |(prefix, _)| prefix.to_owned());
+        let next = format!("{prefix}{trigger}{id} ");
+        input.with_mut(|editor| {
+            editor.set_text(&next);
+            editor.request_focus();
+        });
+        draft.text = next.clone();
+        edit(model, core, |draft| draft.text = next);
+        reference_selected.set(None);
+        reference_query.set(None);
+    }
     let picking = remember(|| false);
     let defaults = remember(|| with_backend(|b| Ok(default_models::load(b))).ok());
     let depth = remember(|| {
@@ -207,18 +336,26 @@ pub(crate) fn composer(
                 .modifier(Modifier::new().fill_max_width().padding_all(Dp(8.0)))
                 .children(move || {
                     key((d.revision, prefs.chat_font_size_dp), || {
+                        let input_modifier = Modifier::new().fill_max_width().constrain(
+                            None,
+                            Some(AxisConstraint::new(
+                                TextFieldDefaults::MIN_HEIGHT.into(),
+                                Some(Dp(136.0).into()),
+                            )),
+                        );
+                        let input_modifier =
+                            input_modifier.push_keyboard_input(ReferenceKeyboard {
+                                query: reference_query,
+                                skills: available_skills,
+                                chosen: reference_selected,
+                                highlighted: reference_highlighted,
+                            });
                         text_field()
-                            .modifier(Modifier::new().fill_max_width().constrain(
-                                None,
-                                Some(AxisConstraint::new(
-                                    TextFieldDefaults::MIN_HEIGHT.into(),
-                                    Some(Dp(136.0).into()),
-                                )),
-                            ))
+                            .modifier(input_modifier)
+                            .controller(input)
                             .min_width(Dp::ZERO)
                             .line_limit(TextFieldLineLimit::MultiLine)
                             .show_scrollbar(true)
-                            .initial_text(d.text.clone())
                             .placeholder(I18N.text("composer-placeholder"))
                             .show_indicator(false)
                             .accessibility_label(I18N.text("workspace-message"))
@@ -232,6 +369,29 @@ pub(crate) fn composer(
                                     d.text = s.clone();
                                     d.error = None;
                                 });
+                                {
+                                    let token = s.split_whitespace().last().unwrap_or_default();
+                                    let query =
+                                        if !s.chars().last().is_some_and(char::is_whitespace) {
+                                            token.chars().next().and_then(|trigger| {
+                                                matches!(trigger, '@' | '/').then(|| {
+                                                    crate::skill_preview::Query {
+                                                        trigger,
+                                                        text: token
+                                                            .strip_prefix(trigger)
+                                                            .unwrap_or(token)
+                                                            .to_ascii_lowercase(),
+                                                    }
+                                                })
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                    if reference_query.get() != query {
+                                        reference_highlighted.set(None);
+                                    }
+                                    reference_query.set(query);
+                                }
                                 s
                             });
                     });
@@ -341,7 +501,7 @@ pub(crate) fn composer(
                                             d.error = result.err().map(|e| e.to_string())
                                         });
                                     } else {
-                                        send(model, core, accepted);
+                                        send(model, core, accepted, diagnostics_requested);
                                     }
                                 });
                         });

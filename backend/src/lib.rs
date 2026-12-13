@@ -138,6 +138,15 @@ pub struct Backend {
     pending_titles: BTreeMap<Actor, u64>,
 }
 
+/// Searchable skill metadata exposed to the front-end. The manifest body is
+/// intentionally not read by this projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
 impl Backend {
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_local(Some(dir), WelcomeText::default())
@@ -246,6 +255,41 @@ impl Backend {
     /// One Worker MCP call and its receipt, if recorded in this Session.
     pub fn mcp_call(&self, core: Actor, id: u64) -> Result<Option<McpCall>> {
         mcp::call(&self.store, core, id)
+    }
+
+    /// Discover the metadata for skills available to this Session. Skill bodies
+    /// remain unopened; returned paths match the AgentSkills Bash namespace.
+    pub fn skills(&self, core: Actor) -> Result<Vec<Skill>> {
+        ensure!(
+            self.store.active_session(core),
+            "Skill target Session is not active"
+        );
+        let sources = self
+            .store
+            .terminal
+            .as_ref()
+            .map(|host| host.skill_sources(&self.store.kernel, core))
+            .unwrap_or_default();
+        Ok(skills::scan(&sources)?
+            .into_iter()
+            .map(|(id, entry)| Skill {
+                id,
+                name: entry.name,
+                description: entry.description,
+            })
+            .collect())
+    }
+
+    /// Interrupt requests, retire this Session's runtime Agents, and close its
+    /// terminal processes while preserving the durable session and history.
+    pub fn reload_session_actors(&mut self, core: Actor) -> Result<()> {
+        ensure!(
+            self.store.active_session(core),
+            "Reload target Session is not active"
+        );
+        let result = self.stop_session(core);
+        self.runner.stop_session_terminals(core);
+        result
     }
 
     /// Install the trusted command runtime. Every active Session then gets its
