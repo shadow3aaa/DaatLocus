@@ -321,7 +321,7 @@ fn can_confirm(original: &Body, text: &str) -> bool {
 
 #[tessera]
 pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
-    let reference_query = remember(|| None::<crate::skill_preview::Query>);
+    let reference_query = remember(|| None::<crate::composer_suggestions::Query>);
     let reference_selected = remember(|| None::<(char, String)>);
     let reference_highlighted = remember(|| None::<usize>);
     let available_skills = remember_with_key(core, || {
@@ -681,7 +681,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                                     - Px::from(Dp(56.0));
                                 if available > Px::ZERO
                                     && let Some(query) = reference_query.get()
-                                    && crate::skill_preview::has_suggestions(
+                                    && crate::composer_suggestions::has_suggestions(
                                         &query,
                                         &available_skills.get(),
                                     )
@@ -695,7 +695,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                                         .children(move || {
                                             let query = query.clone();
                                             conversation_content(move || {
-                                                crate::skill_preview::suggestions(
+                                                crate::composer_suggestions::suggestions(
                                                     query.clone(),
                                                     available_skills.get(),
                                                     reference_selected,

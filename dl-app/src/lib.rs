@@ -5,6 +5,7 @@ mod android;
 mod app;
 mod appearance;
 mod composer;
+mod composer_suggestions;
 mod connections;
 mod conversation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -18,7 +19,6 @@ mod providers;
 pub mod res;
 mod settings;
 mod sidebar;
-mod skill_preview;
 mod timeline;
 mod workers_panel;
 

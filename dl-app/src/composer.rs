@@ -62,7 +62,7 @@ fn edit(model: Model<ComposerModel>, core: Actor, f: impl FnOnce(&mut Draft)) {
 
 #[derive(Clone, Copy)]
 struct ReferenceKeyboard {
-    query: State<Option<crate::skill_preview::Query>>,
+    query: State<Option<crate::composer_suggestions::Query>>,
     skills: State<Vec<dl_backend::Skill>>,
     chosen: State<Option<(char, String)>>,
     highlighted: State<Option<usize>>,
@@ -74,7 +74,7 @@ impl KeyboardInputModifierNode for ReferenceKeyboard {
             return;
         };
         let skills = self.skills.get();
-        let count = crate::skill_preview::reference_count(&query, &skills);
+        let count = crate::composer_suggestions::reference_count(&query, &skills);
         if count == 0 {
             return;
         }
@@ -107,7 +107,7 @@ impl KeyboardInputModifierNode for ReferenceKeyboard {
                 NamedKey::Enter => {
                     let index = self.highlighted.get().unwrap_or(0);
                     if let Some(reference) =
-                        crate::skill_preview::reference_at(&query, &skills, index)
+                        crate::composer_suggestions::reference_at(&query, &skills, index)
                     {
                         self.chosen
                             .set(Some((query.trigger, reference.id.to_owned())));
@@ -243,7 +243,7 @@ pub(crate) fn composer(
     model: Model<ComposerModel>,
     core: Actor,
     accepted: CallbackWith<(u64, Body)>,
-    reference_query: State<Option<crate::skill_preview::Query>>,
+    reference_query: State<Option<crate::composer_suggestions::Query>>,
     reference_selected: State<Option<(char, String)>>,
     reference_highlighted: State<Option<usize>>,
     available_skills: State<Vec<dl_backend::Skill>>,
@@ -375,7 +375,7 @@ pub(crate) fn composer(
                                         if !s.chars().last().is_some_and(char::is_whitespace) {
                                             token.chars().next().and_then(|trigger| {
                                                 matches!(trigger, '@' | '/').then(|| {
-                                                    crate::skill_preview::Query {
+                                                    crate::composer_suggestions::Query {
                                                         trigger,
                                                         text: token
                                                             .strip_prefix(trigger)
