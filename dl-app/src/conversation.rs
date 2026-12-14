@@ -418,7 +418,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let viewport_height = remember(|| 0.0_f32);
     let footer_height = remember(|| Px::ZERO);
     let composer_height = remember(|| Px::ZERO);
-    let shown = remember(|| (0_usize, 0_usize, 0_usize));
+    let shown = remember(|| (0_usize, 0_usize));
     let follow = remember(|| Follow {
         active: true,
         position: 0.0,
@@ -478,13 +478,13 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     boxed()
         .modifier(Modifier::new().fill_max_size())
         .children(move || {
-            // While following, any change in content jumps to the end even if
-            // the end marker is outside the composed range.
+            // New rows or activity can move the end marker outside the composed
+            // range, so following jumps to it directly. Streamed text growth
+            // stays inside the composed range and is followed by the measured
+            // bottom sentinel; jumping here as well would fight that correction.
             let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
-            let streamed =
-                previews.with(|p| p.values().map(|(a, t)| a.len() + t.len()).sum::<usize>());
             let extra = activity.with(|a| a.notices.len() + a.requests.len());
-            let signature = (rows, streamed, extra);
+            let signature = (rows, extra);
             if shown.get() != signature {
                 shown.set(signature);
                 if follow.with(|f| f.active) && viewport_height.get() > 0.0 {
@@ -686,13 +686,24 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                                         &available_skills.get(),
                                     )
                                 {
-                                    crate::skill_preview::suggestions(
-                                        query.clone(),
-                                        available_skills.get(),
-                                        reference_selected,
-                                        reference_highlighted,
-                                        available,
-                                    );
+                                    boxed()
+                                        .modifier(
+                                            Modifier::new()
+                                                .fill_max_width()
+                                                .align(Alignment::BottomCenter),
+                                        )
+                                        .children(move || {
+                                            let query = query.clone();
+                                            conversation_content(move || {
+                                                crate::skill_preview::suggestions(
+                                                    query.clone(),
+                                                    available_skills.get(),
+                                                    reference_selected,
+                                                    reference_highlighted,
+                                                    available,
+                                                );
+                                            });
+                                        });
                                 }
                             });
                         composer_slot.render();

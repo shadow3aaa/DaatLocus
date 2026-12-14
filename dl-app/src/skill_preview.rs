@@ -114,7 +114,6 @@ pub(crate) fn suggestions(
         .modifier(
             Modifier::new()
                 .fill_max_width()
-                .padding_symmetric(Dp(16.0), Dp::ZERO)
                 .required_height(height)
                 .align(Alignment::BottomCenter)
                 .offset(Dp::ZERO, Dp(-8.0)),

@@ -344,7 +344,7 @@ pub(crate) fn composer(
                             )),
                         );
                         let input_modifier =
-                            input_modifier.push_keyboard_input(ReferenceKeyboard {
+                            input_modifier.push_keyboard_preview_input(ReferenceKeyboard {
                                 query: reference_query,
                                 skills: available_skills,
                                 chosen: reference_selected,

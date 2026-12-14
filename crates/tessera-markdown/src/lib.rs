@@ -32,12 +32,11 @@ use tessera_components::{
 };
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
-    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dispatcher, Dp,
-    LayoutPolicy, LayoutResult, MeasurementError, Modifier, Px, PxPosition,
+    AxisConstraint, Callback, CallbackWith, Color, ComputedData, Constraint, Dp, LayoutPolicy,
+    LayoutResult, MeasurementError, Modifier, Px, PxPosition,
     accesskit::Role,
-    key, launch_once,
     layout::{MeasureScope, layout},
-    on, provide_context, remember, remember_with_key, tessera, use_context,
+    provide_context, remember_with_key, tessera, use_context,
 };
 
 use document::{Formula, Node, parse, plain};
@@ -198,13 +197,8 @@ pub fn markdown_document(
                                 on_email_link,
                             },
                             || {
-                                key(
-                                    (document.source.clone(), document.options.bits(), scrollable),
-                                    || {
-                                        parsed_markdown(document.clone(), scrollable)
-                                            .on_link_optional(on_link);
-                                    },
-                                );
+                                parsed_markdown(document.clone(), scrollable)
+                                    .on_link_optional(on_link);
                             },
                         );
                     })
@@ -221,28 +215,27 @@ struct LinkRouting {
 
 #[tessera]
 fn parsed_markdown(document: Document, scrollable: bool, on_link: Option<CallbackWith<String>>) {
-    let parsed = remember(|| None);
-    let input = document.clone();
-    launch_once(async move {
-        let result = on(Dispatcher::Default, async move {
-            let mut nodes = parse(&input);
+    // Parse synchronously and cache by source revision. Streamed answers change
+    // every frame; an asynchronous re-parse keyed by source would be cancelled
+    // by the next revision and only the final text would ever appear.
+    let parsed = remember_with_key(
+        (document.source.clone(), document.options.bits(), scrollable),
+        || {
+            let mut nodes = parse(&document);
             let ids = scrollable.then(|| Arc::new(anchors::assign(&mut nodes)));
             (nodes, ids)
-        })
-        .await;
-        parsed.set(Some(result));
-    });
-    if let Some((nodes, ids)) = parsed.get() {
-        if let Some(ids) = ids {
-            anchors::anchor_viewport(
-                ids,
-                tessera_ui::RenderSlot::new(move || {
-                    blocks(nodes.clone(), Dp(10.0)).on_link_optional(on_link);
-                }),
-            );
-        } else {
-            blocks(nodes, Dp(10.0)).on_link_optional(on_link);
-        }
+        },
+    );
+    let (nodes, ids) = parsed.get();
+    if let Some(ids) = ids {
+        anchors::anchor_viewport(
+            ids,
+            tessera_ui::RenderSlot::new(move || {
+                blocks(nodes.clone(), Dp(10.0)).on_link_optional(on_link);
+            }),
+        );
+    } else {
+        blocks(nodes, Dp(10.0)).on_link_optional(on_link);
     }
 }
 
