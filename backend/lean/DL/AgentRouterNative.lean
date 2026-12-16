@@ -54,6 +54,14 @@ def receipt (row : Report) (request : Request) (settled : Bool) :=
 def receipts (rows : List Report) (request : Request) :=
   rows.filterMap fun row => receipt row request true
 
+/-- A settled `route_workers` receipt confirms only the ended handoff and is
+    not replayed as the newest Provider tool result. Child outcomes resume the
+    Router as separate mailbox events. -/
+def providerReceipt (name : String) : Bool := name != alias
+
+theorem dispatchReceiptNotReplayed : providerReceipt alias = false := by
+  simp [providerReceipt]
+
 theorem includesSettled {rows r row result} (known : row ∈ rows)
     (settled : receipt row r true = some result) : result ∈ receipts rows r := by
   exact List.mem_filterMap.mpr ⟨row, known, settled⟩
@@ -81,6 +89,7 @@ structure Contract : Prop where
   allSettled : ∀ rows r row result, row ∈ rows → receipt row r true = some result →
     result ∈ receipts rows r
   noChildJoin : ∀ row, receipt row row.request true = some (row.correlation,row.children)
+  dispatchNotReplayed : providerReceipt alias = false
 
 theorem verified : Contract := by
   constructor
@@ -119,5 +128,6 @@ theorem verified : Contract := by
     exact ⟨done,(beq_iff_eq.mp req).symm,rfl,rfl⟩
   · intros; apply includesSettled <;> assumption
   · intro row; simp [receipt]
+  exact dispatchReceiptNotReplayed
 
 end DL.AgentRouterNative
