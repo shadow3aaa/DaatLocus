@@ -54,12 +54,20 @@ def receipt (row : Report) (request : Request) (settled : Bool) :=
 def receipts (rows : List Report) (request : Request) :=
   rows.filterMap fun row => receipt row request true
 
-/-- A settled `route_workers` receipt confirms only the ended handoff and is
-    not replayed as the newest Provider tool result. Child outcomes resume the
-    Router as separate mailbox events. -/
-def providerReceipt (name : String) : Bool := name != alias
+/-- Provider transcript order: durable native turns (including their dispatch
+    receipts) precede newer Router mailbox events, which resume the request as
+    a later user input. -/
+def providerTranscript (native mails : List String) : List String :=
+  native ++ mails
 
-theorem dispatchReceiptNotReplayed : providerReceipt alias = false := by
+theorem mailsFollowNative (native mails : List String) :
+    providerTranscript native mails = native ++ mails := rfl
+
+/-- Settled `route_workers` receipts are replayed to the Provider in that
+    native history; their reasoning and tool call are part of the continuation. -/
+def providerReceipt (name : String) : Bool := name == alias
+
+theorem dispatchReceiptReplayed : providerReceipt alias = true := by
   simp [providerReceipt]
 
 theorem includesSettled {rows r row result} (known : row ∈ rows)
@@ -89,7 +97,8 @@ structure Contract : Prop where
   allSettled : ∀ rows r row result, row ∈ rows → receipt row r true = some result →
     result ∈ receipts rows r
   noChildJoin : ∀ row, receipt row row.request true = some (row.correlation,row.children)
-  dispatchNotReplayed : providerReceipt alias = false
+  dispatchReplayed : providerReceipt alias = true
+  mailsAfterNative : ∀ native mails, providerTranscript native mails = native ++ mails
 
 theorem verified : Contract := by
   constructor
@@ -128,6 +137,7 @@ theorem verified : Contract := by
     exact ⟨done,(beq_iff_eq.mp req).symm,rfl,rfl⟩
   · intros; apply includesSettled <;> assumption
   · intro row; simp [receipt]
-  exact dispatchReceiptNotReplayed
+  exact dispatchReceiptReplayed
+  exact mailsFollowNative
 
 end DL.AgentRouterNative
