@@ -9,7 +9,7 @@ use crate::user_profile::{self, UserProfile, UserProfileUpdate};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -674,6 +674,44 @@ impl Store {
         self.active_session(self.kernel.workers.get(&actor).copied().unwrap_or(actor))
     }
 
+    /// DL.AgentWorkerLifecycle.liveWorkerCount: distinct Workers with live
+    /// child requests. Completed jobs remain audit history, never capacity.
+    pub(crate) fn live_worker_count(&self, core: Actor) -> usize {
+        self.kernel
+            .jobs
+            .iter()
+            .filter(|(r, job)| r.core == core && !r.children.is_empty() && job.phase.live())
+            .map(|(_, job)| job.actor)
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    /// DL.AgentWorkerLifecycle.retireReady: no live request remains for this Worker.
+    pub(crate) fn worker_retire_ready(&self, worker: Actor) -> bool {
+        !self
+            .kernel
+            .jobs
+            .values()
+            .any(|job| job.actor == worker && job.phase.live())
+    }
+
+    /// DL.AgentWorkerLifecycle.admitDelegation / maxFanOut / maxLiveWorkers.
+    pub(crate) fn worker_capacity_error(&self, core: Actor, goals: usize) -> Option<String> {
+        use crate::native_delegate::{MAX_GOALS, MAX_LIVE_WORKERS};
+        if goals > MAX_GOALS {
+            return Some(format!(
+                "At most {MAX_GOALS} goals can be delegated at once."
+            ));
+        }
+        let live = self.live_worker_count(core);
+        if live.saturating_add(goals) > MAX_LIVE_WORKERS {
+            return Some(format!(
+                "This Session has {live} live Workers; at most {MAX_LIVE_WORKERS} may run at once. Wait for running tasks to finish before delegating more."
+            ));
+        }
+        None
+    }
+
     pub(crate) fn mcp_db(&self) -> &Connection {
         &self.db
     }
@@ -1159,7 +1197,9 @@ impl Store {
                     }
                     Decision::Tell { .. } => false,
                     Decision::IdleDispatch { .. } => {
-                        self.idle_writer() && !self.conversation_ready(core)
+                        self.idle_writer()
+                            && !self.conversation_ready(core)
+                            && self.worker_capacity_error(core, 1).is_none()
                     }
                 }
         })
@@ -1329,6 +1369,9 @@ impl Store {
         if !self.idle_writer() || self.conversation_ready(key.core) {
             return Ok(None);
         }
+        if self.worker_capacity_error(key.core, 1).is_some() {
+            return Ok(None);
+        }
         let root = Request::root(key.core, self.kernel.length);
         let child = root.child(0);
         let worker = self
@@ -1446,6 +1489,12 @@ impl Store {
                 .is_some_and(|j| j.phase == Phase::Running)
             && crate::team::live(&self.kernel, r, source.actor)
             && self.idle_task_source(r)?.is_none()
+            && self
+                .worker_capacity_error(
+                    r.core,
+                    selection.map_or(1, |selection| selection.goals.len()),
+                )
+                .is_none()
             && crate::native_delegate::available(&self.db, r, source, selection)?)
     }
 
@@ -1456,7 +1505,10 @@ impl Store {
         source: Turn,
         selection: &crate::native_delegate::Selection,
     ) -> Result<bool> {
-        if !crate::native_delegate::valid_goals(&selection.goals)
+        if !crate::native_delegate::admitted_goals(&selection.goals)
+            || self
+                .worker_capacity_error(r.core, selection.goals.len())
+                .is_some()
             || !self.delegate_offer(g, r, source, Some(selection))?
         {
             return Ok(false);
@@ -2107,12 +2159,14 @@ impl Store {
         tasks: &[String],
     ) -> Result<Vec<Event>> {
         let parent = self.kernel.jobs.get(r).context("Missing parent task")?;
+        ensure!(
+            crate::native_delegate::admitted_goals(tasks),
+            "Invalid Worker goals for fan-out"
+        );
+        if let Some(reason) = self.worker_capacity_error(r.core, tasks.len()) {
+            return Err(anyhow::anyhow!(reason));
+        }
         let mut key = 0_u64;
-        let mut workers = self
-            .kernel
-            .workers
-            .iter()
-            .filter_map(|(w, a)| (*a == r.core).then_some(*w));
         let mut highest = self.kernel.highest;
         let mut events = Vec::new();
         for (index, goal) in tasks.iter().enumerate() {
@@ -2122,17 +2176,14 @@ impl Store {
             while self.kernel.jobs.contains_key(&r.child(key)) {
                 key = key.checked_add(1).context("Child key exhausted")?;
             }
-            let worker = if let Some(worker) = workers.next() {
-                worker
-            } else {
-                highest = highest.checked_add(1).context("Actor ID exhausted")?;
-                events.push(Event::Spawn(r.core, highest));
-                highest
-            };
+            // DL.AgentWorkerLifecycle.admitDelegation: every delegated goal gets
+            // a fresh task-scoped Worker; idle Workers are never reused across tasks.
+            highest = highest.checked_add(1).context("Actor ID exhausted")?;
+            events.push(Event::Spawn(r.core, highest));
             events.push(Event::Delegate(
                 r.clone(),
                 r.child(key),
-                worker,
+                highest,
                 parent.body.for_child(goal.clone()),
                 turn,
             ));

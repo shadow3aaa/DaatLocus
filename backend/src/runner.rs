@@ -2166,6 +2166,9 @@ impl Runner {
         if let Err(e) = self.teams.pump(s) {
             error.get_or_insert(e);
         }
+        if let Err(e) = self.retire_idle_workers(s) {
+            error.get_or_insert(e);
+        }
         self.schedule(s, mcp, github, g)?;
         if let Err(e) = self.mailbox.pump(s) {
             error.get_or_insert(e);
@@ -3113,6 +3116,20 @@ impl Runner {
             }
             Step::RouterPlan(plan) => {
                 let epoch = i.router_epoch.context("Missing Router capture")?;
+                // DL.AgentWorkerLifecycle.admitDelegation: reject an over-limit
+                // browser before installing the plan; no Worker is spawned.
+                if let CorePlan::NativeFanOut(decision) = plan
+                    && let Some(reason) = s.worker_capacity_error(r.core, decision.goals.len())
+                {
+                    s.abandon_router_core(g, r.core, epoch)?;
+                    i.router_epoch = None;
+                    return refuse(
+                        s,
+                        crate::native_router::ALIAS,
+                        &decision.correlation,
+                        &reason,
+                    );
+                }
                 // Commit itself fences the active capture; false never applies
                 // model output. Start retries the interrupted page or consumes
                 // the durable local plan, never the Provider reply directly.
@@ -3176,6 +3193,14 @@ impl Runner {
                 Ok(Some(Step::Release))
             }
             Step::NativeDelegate(selection) => {
+                if let Some(reason) = s.worker_capacity_error(r.core, selection.goals.len()) {
+                    return refuse(
+                        s,
+                        crate::native_delegate::ALIAS,
+                        &selection.correlation,
+                        &reason,
+                    );
+                }
                 if s.delegate_native(g, r, t, selection)? {
                     Ok(None)
                 } else if !crate::team::live(&s.kernel, r, t.actor) || !s.kernel.online() {
@@ -3404,10 +3429,45 @@ impl Runner {
                 Ok(Some(Step::Release))
             }
             Step::Release => {
-                s.dispatch(g, Event::EndTurn(t))?;
+                // DL.AgentWorkerLifecycle.retireReady + AgentWorkerDeletion.Stage:
+                // a task-scoped Worker retires once its request settles. Retire
+                // atomically with EndTurn; history and tombstones remain.
+                let retire = !r.children.is_empty()
+                    && s.kernel.jobs.get(r).is_some_and(|job| !job.phase.live())
+                    && s.kernel.workers.get(&t.actor) == Some(&r.core)
+                    && s.worker_retire_ready(t.actor);
+                if retire && s.delete_worker(r.core, t.actor)? {
+                    self.retire_worker(r.core, t.actor);
+                } else {
+                    s.dispatch(g, Event::EndTurn(t))?;
+                }
                 Ok(None)
             }
         }
+    }
+
+    fn retire_idle_workers(&mut self, s: &mut Store) -> Result<()> {
+        let candidates: Vec<(Actor, Actor)> = {
+            let pending = &self.pending;
+            s.kernel
+                .workers
+                .iter()
+                .filter_map(|(&worker, &core)| {
+                    (s.active_session(core)
+                        && s.worker_retire_ready(worker)
+                        && !pending
+                            .iter()
+                            .any(|(i, _)| i.r.core == core && i.t.actor == worker))
+                    .then_some((worker, core))
+                })
+                .collect()
+        };
+        for (worker, core) in candidates {
+            if s.delete_worker(core, worker)? {
+                self.retire_worker(core, worker);
+            }
+        }
+        Ok(())
     }
 
     fn advance_background(

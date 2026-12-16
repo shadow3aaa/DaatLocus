@@ -45,7 +45,9 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
     let mut entries = with_backend(|b| {
         Ok(b.tasks(core)
             .into_iter()
-            .filter(|(r, ..)| !r.children.is_empty())
+            // DL.AgentWorkerLifecycle.liveWorkers: task-scoped Workers appear
+            // only while their request is live; completed history stays in jobs.
+            .filter(|(r, job, _)| !r.children.is_empty() && job.phase.live())
             .map(|(request, job, _)| WorkerEntry {
                 title: b
                     .worker_task_title(&request)
@@ -115,18 +117,14 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
     if entries.is_empty() {
         return;
     }
-    let live = entries.iter().filter(|e| e.phase.live()).count();
-    let label = if live > 0 {
-        I18N.format("workers-running", [("count", (live as i64).into())])
-    } else {
-        I18N.format("workers-count", [("count", (entries.len() as i64).into())])
-    };
+    let live = entries.len();
+    let label = I18N.format("workers-running", [("count", (live as i64).into())]);
     // Apart from the composer: a gap below and an inset from its edge.
     boxed()
         .modifier(Modifier::new().padding(Padding::new(Dp(4.0), Dp::ZERO, Dp(4.0), Dp(8.0))))
         .children(move || {
             let label = label.clone();
-            status_button(label, live > 0, sheet);
+            status_button(label, true, sheet);
         });
 }
 

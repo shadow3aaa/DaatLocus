@@ -10,6 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 pub(crate) const ALIAS: &str = "delegate";
+/// DL.AgentNativeDelegate.maxGoals / DL.AgentWorkerLifecycle.maxFanOut.
+pub(crate) const MAX_GOALS: usize = 8;
+/// DL.AgentWorkerLifecycle.maxLiveWorkers.
+pub(crate) const MAX_LIVE_WORKERS: usize = 8;
 const LEGACY_PARALLEL_ALIAS: &str = "delegate_parallel";
 const MAX_TITLE: usize = 96;
 const MAX_TITLE_CHARS: usize = 32;
@@ -43,7 +47,7 @@ pub(crate) fn schema() -> Value {
     let brief = json!({"type":"object","required":["goal"],"additionalProperties":true,"properties":{"goal":text,"title":title}});
     let item = json!({"anyOf":[text,brief]});
     json!({"type":"object","required":["goal"],"additionalProperties":true,"properties":{
-        "goal":crate::agent_tool::array_first(None, item, [brief,text]),
+        "goal":crate::agent_tool::array_first(Some(MAX_GOALS), item, [brief,text]),
         "title":{ "type":"string", "maxLength":MAX_TITLE_CHARS,
                    "description":"Optional display title for a single goal. For multiple goals, title each item separately if needed." }
     }})
@@ -51,6 +55,11 @@ pub(crate) fn schema() -> Value {
 
 pub(crate) fn valid_goals(goals: &[String]) -> bool {
     !goals.is_empty() && goals.iter().all(|goal| !goal.is_empty())
+}
+
+/// DL.AgentNativeDelegate.admittedGoals / maxGoals.
+pub(crate) fn admitted_goals(goals: &[String]) -> bool {
+    valid_goals(goals) && goals.len() <= MAX_GOALS
 }
 
 pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> {
@@ -61,6 +70,10 @@ pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> 
         .context("Tool arguments must be an object")?;
     let items = crate::agent_tool::goal_items(fields)?;
     ensure!(!items.is_empty(), "Expected at least one goal");
+    ensure!(
+        items.len() <= MAX_GOALS,
+        "At most {MAX_GOALS} goals can be delegated at once"
+    );
     let read_title = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
@@ -99,6 +112,7 @@ pub(crate) fn parse(args: &Value) -> Result<(Vec<String>, Vec<Option<String>>)> 
                 .flatten()
         }));
     }
+    ensure!(admitted_goals(&goals), "Invalid worker delegation goals");
     Ok((goals, titles))
 }
 

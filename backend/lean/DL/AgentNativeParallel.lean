@@ -3,12 +3,12 @@ import DL.AgentNativeDelegate
 namespace DL.AgentNativeParallel
 
 open AgentNativeNote (Ticket Correlation validId)
-open AgentNativeDelegate (validGoal Brief)
+open AgentNativeDelegate (validGoal Brief maxGoals)
 
 def minGoals : Nat := 1
 
 def valid (goals : List String) : Bool :=
-  minGoals ≤ goals.length && goals.all validGoal
+  minGoals ≤ goals.length && AgentNativeDelegate.admittedGoals goals
 
 def decode (name : String) (args : AgentTool.Value) (id : String) : Option (List Brief) :=
   AgentNativeDelegate.decode name AgentNativeDelegate.alias valid args id
@@ -75,6 +75,7 @@ def receipt (row : Row) (parent : Request) (worker : Actor) (phase : Request →
 structure Contract : Prop where
   boundedInput : ∀ name args id tasks, decode name args id = some tasks →
     name = AgentNativeDelegate.alias ∧ validId id = true ∧ valid (tasks.map Brief.goal) = true
+  goalBound : ∀ goals, valid goals = true → goals.length ≤ maxGoals
   atomic : ∀ dev h t goals correlation allowed ok after row,
     Commit dev h t goals correlation allowed ok after (some row) →
     allowed = true ∧ ok = true ∧ valid goals = true ∧
@@ -114,6 +115,10 @@ theorem verified : Contract := by
   · intro name args id goals h
     obtain ⟨name, bounds, id⟩ := AgentNativeDelegate.decodeBound h
     exact ⟨name,id,bounds⟩
+  · intro goals h
+    simp [valid, AgentNativeDelegate.admittedGoals, AgentNativeDelegate.validGoals,
+      Bool.and_eq_true, decide_eq_true_eq] at h
+    exact h.2.2
   · intro dev h t goals correlation allowed ok after row step
     cases step with
     | installed a b valid goal job guarded => exact ⟨a,b,valid,_,_,rfl,goal,job,guarded⟩

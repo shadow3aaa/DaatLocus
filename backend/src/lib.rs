@@ -1217,6 +1217,10 @@ impl Backend {
                         && (q.active.is_some() || (s.kernel.online() && q.pending()))
                 })
                 || (s.kernel.online()
+                    && s.kernel.workers.iter().any(|(worker, core)| {
+                        s.active_session(*core) && s.worker_retire_ready(*worker)
+                    }))
+                || (s.kernel.online()
                     && s.kernel.jobs.iter().any(|(r, j)| {
                         s.active_session(r.core)
                             && match &j.phase {

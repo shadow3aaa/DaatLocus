@@ -6,7 +6,16 @@ open AgentNativeNote (Ticket Correlation validId)
 open AgentTool.NativeInput (items target)
 
 def alias : String := "delegate"
+def maxGoals : Nat := 8
 def validGoal (goal : String) : Bool := !goal.isEmpty
+
+/-- Historical validation: persisted legacy rows may predate the fan-out cap. -/
+def validGoals (goals : List String) : Bool :=
+  !goals.isEmpty && goals.all validGoal
+
+/-- New delegation calls admit at most `maxGoals` fresh task-scoped Workers. -/
+def admittedGoals (goals : List String) : Bool :=
+  validGoals goals && goals.length ≤ maxGoals
 
 structure Brief where
   title : Option String
