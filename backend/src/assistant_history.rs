@@ -1,7 +1,7 @@
 //! Local Provider continuation journal. It is neither a timeline nor a tool ledger.
 use crate::{Actor, Request, agent_tool::McpProviderBinding, provider_auth::ProviderWire};
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -11,7 +11,16 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS native_assistant_tur
     CREATE INDEX IF NOT EXISTS native_assistant_order ON native_assistant_turns(core,request,actor,seq);
     CREATE TABLE IF NOT EXISTS native_batch_refusals(
         core INTEGER NOT NULL, request TEXT NOT NULL, actor INTEGER NOT NULL, call_id TEXT NOT NULL,
-        detail TEXT NOT NULL, PRIMARY KEY(core,request,actor,call_id)) WITHOUT ROWID;";
+        detail TEXT NOT NULL, PRIMARY KEY(core,request,actor,call_id)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS native_context_bases(
+        core INTEGER NOT NULL, request TEXT NOT NULL, actor INTEGER NOT NULL,
+        body TEXT NOT NULL, PRIMARY KEY(core,request,actor)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS native_context_continuations(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, request TEXT NOT NULL,
+        actor INTEGER NOT NULL, after_count INTEGER NOT NULL, body TEXT NOT NULL,
+        visible INTEGER NOT NULL DEFAULT 1);
+    CREATE INDEX IF NOT EXISTS native_context_continuation_order
+        ON native_context_continuations(core,request,actor,seq);";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Turn {
@@ -240,4 +249,106 @@ pub(crate) fn journal(db: &Connection, request: &Request, actor: Actor) -> Resul
         out.push(turn);
     }
     Ok(out)
+}
+
+/// Persist the stable initial user payload for one request/actor. Later calls
+/// reuse the exact stored value so neither mutable task context nor skill/thread
+/// listings rewrite the Provider prefix. The boolean is true when a new base
+/// was inserted.
+pub(crate) fn context_base(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+    build: impl FnOnce() -> Value,
+) -> Result<(Value, bool)> {
+    let key = serde_json::to_string(request)?;
+    if let Some(body) = db
+        .query_row(
+            "SELECT body FROM native_context_bases WHERE (core,request,actor)=(?1,?2,?3)",
+            params![request.core, key, actor],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok((serde_json::from_str(&body)?, false));
+    }
+    let value = build();
+    db.execute(
+        "INSERT INTO native_context_bases(core,request,actor,body) VALUES (?1,?2,?3,?4)",
+        params![request.core, key, actor, serde_json::to_string(&value)?],
+    )?;
+    Ok((value, true))
+}
+
+/// Remember the dynamic part already present in the initial merged payload,
+/// without emitting it as a second user message on the first request.
+pub(crate) fn record_initial_continuation(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+    payload: &Value,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO native_context_continuations(core,request,actor,after_count,body,visible)
+         VALUES (?1,?2,?3,0,?4,0)",
+        params![
+            request.core,
+            serde_json::to_string(request)?,
+            actor,
+            serde_json::to_string(payload)?
+        ],
+    )?;
+    Ok(())
+}
+
+/// Append one immutable continuation payload after the native journal count
+/// visible when it was first produced. Repeating the same payload (Provider
+/// retry or a tool step with unchanged dynamic context) does not add a second
+/// message.
+pub(crate) fn record_continuation(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+    after_count: usize,
+    payload: &Value,
+) -> Result<()> {
+    let key = serde_json::to_string(request)?;
+    let body = serde_json::to_string(payload)?;
+    let last: Option<String> = db
+        .query_row(
+            "SELECT body FROM native_context_continuations
+             WHERE (core,request,actor)=(?1,?2,?3) ORDER BY seq DESC LIMIT 1",
+            params![request.core, key, actor],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if last.as_deref() == Some(body.as_str()) {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO native_context_continuations(core,request,actor,after_count,body,visible)
+         VALUES (?1,?2,?3,?4,?5,1)",
+        params![request.core, key, actor, after_count as i64, body],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn continuations(
+    db: &Connection,
+    request: &Request,
+    actor: Actor,
+) -> Result<Vec<(usize, Value)>> {
+    let mut query = db.prepare_cached(
+        "SELECT after_count,body FROM native_context_continuations
+         WHERE (core,request,actor)=(?1,?2,?3) AND visible=1 ORDER BY seq",
+    )?;
+    let rows = query.query_map(
+        params![request.core, serde_json::to_string(request)?, actor],
+        |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, String>(1)?)),
+    )?;
+    rows.map(|row| {
+        let (after_count, body) = row?;
+        Ok((after_count, serde_json::from_str(&body)?))
+    })
+    .collect()
 }

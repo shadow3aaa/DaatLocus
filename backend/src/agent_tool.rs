@@ -614,6 +614,10 @@ pub(crate) fn append_rejection(
     true
 }
 
+pub(crate) fn append_user_payload(messages: &mut Vec<Value>, _wire: ProviderWire, payload: Value) {
+    messages.push(json!({"role":"user","content":payload.to_string()}));
+}
+
 /// Durable receipts are untrusted data, even inside native result blocks.
 /// Correlation uses Provider call IDs, never an MCP ticket ID.
 pub(crate) fn append_native_history(
@@ -622,6 +626,7 @@ pub(crate) fn append_native_history(
     scope: &[u8; 32],
     history: &[crate::mcp::WorkerReceipt],
     journal: &[crate::assistant_history::Turn],
+    continuations: &[(usize, Value)],
     refusals: &std::collections::BTreeMap<String, String>,
     skill_updates: &[(usize, crate::skills::Delta)],
 ) -> Result<()> {
@@ -691,7 +696,14 @@ pub(crate) fn append_native_history(
     }
     let mut next_update = 0;
     let mut next_turn = 0;
+    let mut next_continuation = 0;
     for position in 0..=journal.len() {
+        while let Some((after, payload)) = continuations.get(next_continuation)
+            && *after == position
+        {
+            append_user_payload(messages, binding.wire, payload.clone());
+            next_continuation += 1;
+        }
         while skill_updates
             .get(next_update)
             .is_some_and(|(after, _)| *after == position)

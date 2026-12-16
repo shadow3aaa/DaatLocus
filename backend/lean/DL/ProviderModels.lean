@@ -350,6 +350,27 @@ example : compactionDue 128000 108799 false true = false ∧
 
 example : inputWindow 128000 64000 = 64000 ∧ inputWindow 0 64000 = 64000 := by decide
 
+/-- Provider message prefixes are append-only: consecutive requests must keep
+    every already-sent item unchanged unless compaction or a system prompt
+    change explicitly replaces the context. -/
+def keepsPrefix {α : Type} (sent next : List α) : Prop :=
+  ∃ extra, next = sent ++ extra
+
+def stablePrefix (systemChanged compacted : Bool) (kept : Prop) : Prop :=
+  systemChanged = true ∨ compacted = true ∨ kept
+
+theorem appendedKeepsPrefix {α : Type} (sent extra : List α) :
+    keepsPrefix sent (sent ++ extra) :=
+  ⟨extra, rfl⟩
+
+theorem noRewriteWithoutReset {α : Type} (sent next : List α)
+    (systemChanged compacted : Bool)
+    (h : stablePrefix systemChanged compacted (keepsPrefix sent next))
+    (sameSystem : systemChanged = false) (noCompaction : compacted = false) :
+    keepsPrefix sent next := by
+  simp [stablePrefix, sameSystem, noCompaction] at h
+  exact h
+
 /-- Runtime fingerprints are an index, not an alternate history source.
     The adapter assumes collision resistance for the configured digest over
     length-delimited route and scope data and the exact prefix bytes. -/
