@@ -21,3 +21,7 @@
 #-renamesourcefileattribute SourceFile
 
 -keep class org.daatlocus.dl.DaatPaths { *; }
+# Tessera's Rust accesskit adapter looks up GameActivity.mSurfaceView and its
+# nested InputEnabledSurfaceView type by JNI name.
+-keep class com.google.androidgamesdk.** { *; }
+-keep class com.tessera.** { *; }
