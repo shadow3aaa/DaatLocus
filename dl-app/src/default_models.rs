@@ -63,6 +63,7 @@ pub(crate) struct Defaults {
     tiers: Arc<[Vec<ReasoningBudget>; 3]>,
     pub(crate) chat_budget: Option<ReasoningBudget>,
     pub(crate) chat_budget_available: bool,
+    pub(crate) chat_available: bool,
     auto_title: bool,
 }
 
@@ -73,6 +74,10 @@ impl Defaults {
 
     pub(crate) fn supports_chat_budget(&self, budget: ReasoningBudget) -> bool {
         self.tiers[0].contains(&budget)
+    }
+
+    pub(crate) fn has_choices(&self) -> bool {
+        !self.choices.is_empty()
     }
 }
 
@@ -119,6 +124,7 @@ pub(crate) fn load(backend: &dl_backend::Backend) -> Defaults {
         ]),
         chat_budget: config.chat_reasoning,
         chat_budget_available: config.chat_supports_reasoning(),
+        chat_available: config.main().is_some(),
         auto_title: config.auto_title,
     }
 }

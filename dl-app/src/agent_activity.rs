@@ -125,6 +125,26 @@ pub(crate) fn notice_row(notice: Arc<ConversationNotice>) {
 }
 
 #[tessera]
+pub(crate) fn model_required_card(open_settings: Callback) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    activity_card(outlined::SMART_TOY_SVG, move || {
+        text(I18N.text("composer-no-model-title"))
+            .style(theme.typography.label_large)
+            .color(theme.color_scheme.on_surface);
+        text(I18N.text("composer-no-model"))
+            .style(theme.typography.body_medium)
+            .color(theme.color_scheme.on_surface_variant);
+    })
+    .actions(move || {
+        button()
+            .variant(ButtonVariant::Tonal)
+            .accessibility_label(I18N.text("composer-open-settings"))
+            .on_click_shared(open_settings.clone())
+            .child(|| text(I18N.text("composer-open-settings")));
+    });
+}
+
+#[tessera]
 pub(crate) fn request_row(core: Actor, application: PermissionApplication, changed: Callback) {
     let PermissionResource::Path(path) = application.scope.resource;
     let id = application.id;

@@ -56,6 +56,8 @@ const SETTINGS_CONTENT_MAX_WIDTH: Dp = Dp(640.0);
 pub(crate) mod default_models;
 #[path = "session_settings.rs"]
 mod session_settings;
+#[path = "web_search_settings.rs"]
+mod web_search_settings;
 pub(crate) use session_settings::ArchivedSessionsPageDestination;
 const SETTINGS_CONTENT_PADDING: Dp = Dp(24.0);
 const SETTINGS_PANE_INSET: Dp = Dp(8.0);
@@ -120,7 +122,7 @@ impl Category {
             Self::General => &[Page::Appearance, Page::ChatDisplay],
             Self::User => &[Page::Profile, Page::Connections],
             Self::Models => &[Page::Defaults, Page::Providers],
-            Self::Agent => &[Page::Prompts, Page::Notes, Page::Mcp],
+            Self::Agent => &[Page::Prompts, Page::Search, Page::Notes, Page::Mcp],
             Self::Automations => &[],
         }
     }
@@ -135,6 +137,7 @@ enum Page {
     Defaults,
     Providers,
     Prompts,
+    Search,
     Notes,
     Mcp,
 }
@@ -149,6 +152,7 @@ impl Page {
             Self::Defaults => "settings-default-models",
             Self::Providers => "settings-providers",
             Self::Prompts => "settings-system-prompts",
+            Self::Search => "settings-web-search",
             Self::Notes => "settings-notes",
             Self::Mcp => "settings-mcp-tools",
         }
@@ -163,6 +167,7 @@ impl Page {
             Self::Defaults => outlined::SMART_TOY_SVG,
             Self::Providers => outlined::DNS_SVG,
             Self::Prompts => outlined::TERMINAL_SVG,
+            Self::Search => filled::SEARCH_SVG,
             Self::Notes => outlined::EDIT_NOTE_SVG,
             Self::Mcp => outlined::EXTENSION_SVG,
         }
@@ -224,6 +229,9 @@ fn settings_subpage(category: Category, page: Page) {
                 }
                 Page::Prompts => {
                     default_models::prompts_form();
+                }
+                Page::Search => {
+                    web_search_settings::content();
                 }
                 Page::Notes => {
                     session_settings::notes_content();

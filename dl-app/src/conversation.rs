@@ -3,6 +3,7 @@ use crate::{
     composer::composer,
     host::{conversation_updates, with_backend},
     res::I18N,
+    settings::SettingsPageDestination,
 };
 use dl_backend::{Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode};
 use std::{collections::BTreeMap, sync::Arc};
@@ -78,6 +79,7 @@ enum RowKey {
     Notice(u64, u32),
     Request(u64),
     Status(u64),
+    ModelRequired,
     End,
 }
 
@@ -328,6 +330,14 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         with_backend(|backend| backend.skills(core)).unwrap_or_default()
     });
     let diagnostics_requested = remember(|| false);
+    let router = tessera_shard::use_router();
+    let open_settings = Callback::new(move || {
+        router.with_mut(|router| {
+            if !router.current_is::<SettingsPageDestination>() {
+                router.push(SettingsPageDestination {});
+            }
+        });
+    });
     let history = remember(|| {
         with_backend(|backend| conversation_rows(backend, core)).map_err(|e| e.to_string())
     });
@@ -483,7 +493,10 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             // stays inside the composed range and is followed by the measured
             // bottom sentinel; jumping here as well would fight that correction.
             let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
-            let extra = activity.with(|a| a.notices.len() + a.requests.len());
+            let model_ready =
+                with_backend(|backend| Ok(backend.config().main().is_some())).unwrap_or(true);
+            let extra =
+                activity.with(|a| a.notices.len() + a.requests.len()) + usize::from(!model_ready);
             let signature = (rows, extra);
             if shown.get() != signature {
                 shown.set(signature);
@@ -623,6 +636,14 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     });
                 },
             );
+            if !model_ready {
+                let open_settings = open_settings.clone();
+                list.item_with_key(RowKey::ModelRequired, move || {
+                    conversation_content(move || {
+                        crate::agent_activity::model_required_card(open_settings.clone());
+                    });
+                });
+            }
             list.item_with_key(RowKey::End, move || {
                 bottom_sentinel(scroll, viewport, footer_height, follow);
             });

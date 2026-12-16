@@ -164,6 +164,12 @@ fn send(
     if draft.text.trim().is_empty() && draft.files.is_empty() {
         return;
     }
+    if !with_backend(|backend| Ok(backend.config().main().is_some())).unwrap_or(false) {
+        edit(model, core, |draft| {
+            draft.error = Some(I18N.text("composer-no-model"));
+        });
+        return;
+    }
     let body = Body {
         text: draft.text,
         attachments: draft.files.iter().map(|f| f.0).collect(),
@@ -428,7 +434,8 @@ pub(crate) fn composer(
                     let has_input = !d.text.trim().is_empty() || !d.files.is_empty();
                     let stop = !has_input
                         && with_backend(|b| Ok(b.can_stop_session(core))).unwrap_or(false);
-                    let can_send = has_input && !picking.get();
+                    let chat_available = defaults.get().is_some_and(|d| d.chat_available);
+                    let can_send = has_input && !picking.get() && chat_available;
                     row()
                         .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -473,7 +480,9 @@ pub(crate) fn composer(
                                 .modifier(Modifier::new().weight(1.0))
                                 .alignment(Alignment::CenterEnd)
                                 .children(move || {
-                                    if let Some(d) = defaults.get() {
+                                    if let Some(d) = defaults.get()
+                                        && d.has_choices()
+                                    {
                                         default_models::model_picker(false, d, update)
                                             .compact(true);
                                     }

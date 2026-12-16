@@ -195,7 +195,10 @@ pub(super) fn open(page: ProviderPage, key: &str, inferred: &[ModelCapability]) 
             serde_json::to_string_pretty(&headers).unwrap_or_default()
         },
         body: model.details.body_json.clone().unwrap_or_default(),
-        compatible: draft.kind == crate::providers::Kind::Compatible,
+        compatible: matches!(
+            draft.kind,
+            crate::providers::Kind::Compatible | crate::providers::Kind::OpenAi
+        ),
         open_code,
         preset_api: provider.model_api(model),
         advanced: false,

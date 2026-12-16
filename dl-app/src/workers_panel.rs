@@ -16,6 +16,7 @@ use tessera_components::{
         icon::icon,
         icon_button::icon_button,
         list_item::{ListItemColors, ListItemDefaults, ListItemVerticalAlignment, list_item},
+        loading_indicator::loading_indicator,
         material_icons::{filled, outlined},
         modifier::ModifierExt as _,
         scrollable::ScrollableController,
@@ -125,12 +126,12 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
         .modifier(Modifier::new().padding_symmetric(Dp(4.0), Dp(8.0)))
         .children(move || {
             let label = label.clone();
-            status_button(label, sheet);
+            status_button(label, live > 0, sheet);
         });
 }
 
 #[tessera]
-fn status_button(label: String, sheet: State<SideSheetController>) {
+fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     button()
         .variant(ButtonVariant::Tonal)
@@ -141,10 +142,14 @@ fn status_button(label: String, sheet: State<SideSheetController>) {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
-                    icon()
-                        .painter(outlined::SMART_TOY_SVG)
-                        .size(Dp(18.0))
-                        .tint(theme.color_scheme.on_secondary_container);
+                    if live {
+                        loading_indicator().modifier(Modifier::new().size(Dp(24.0), Dp(24.0)));
+                    } else {
+                        icon()
+                            .painter(outlined::SMART_TOY_SVG)
+                            .size(Dp(18.0))
+                            .tint(theme.color_scheme.on_secondary_container);
+                    }
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(label.clone());
                 });
@@ -266,8 +271,13 @@ fn status_mark(phase: Phase) {
         .modifier(Modifier::new().size(Dp(40.0), Dp(40.0)))
         .alignment(Alignment::Center)
         .children(move || {
+            if phase.live() {
+                loading_indicator()
+                    .modifier(Modifier::new().size(Dp(32.0), Dp(32.0)))
+                    .paused(matches!(phase, Phase::Queued | Phase::Resumable(_)));
+                return;
+            }
             let (asset, tint) = match &phase {
-                phase if phase.live() => (outlined::SMART_TOY_SVG, scheme.on_surface_variant),
                 Phase::Finished(Outcome::Success(_)) => {
                     (outlined::CHECK_CIRCLE_SVG, scheme.primary)
                 }
@@ -466,4 +476,56 @@ fn goal_toggle(expanded: bool, open: State<bool>) {
                 "worker-task-show-goal"
             }));
         });
+}
+
+#[cfg(all(
+    test,
+    feature = "headless",
+    not(any(target_family = "wasm", target_os = "android"))
+))]
+mod tests {
+    use tessera_components::ComponentsPackage;
+    use tessera_ui::{EntryPoint, headless::HeadlessConfig};
+
+    use super::*;
+
+    #[tessera_ui::entry]
+    fn live_workers_entry() -> EntryPoint {
+        EntryPoint::new(|| {
+            tessera_components::md3::theme::material_theme().child(|| {
+                let sheet = remember(|| SideSheetController::new(false));
+                column()
+                    .modifier(Modifier::new().fill_max_width())
+                    .children(move || {
+                        status_button("2 Workers running".into(), true, sheet);
+                        status_mark(Phase::Running);
+                    });
+            });
+        })
+        .package(ComponentsPackage)
+    }
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn live_workers_render_progress_indicators() {
+        fn progress_indicators(node: &serde_json::Value) -> usize {
+            usize::from(node["accessibility"]["role"] == "ProgressIndicator")
+                + node["children"]
+                    .as_array()
+                    .map(|children| children.iter().map(progress_indicators).sum::<usize>())
+                    .unwrap_or_default()
+        }
+
+        let mut renderer = live_workers_entry()
+            .into_headless(HeadlessConfig {
+                width: 480,
+                height: 240,
+                scale_factor: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
+        renderer.render_frames(4);
+        let snapshot = renderer.snapshot();
+        assert_eq!(progress_indicators(&snapshot["root"]), 2);
+    }
 }
