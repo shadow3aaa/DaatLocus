@@ -66,6 +66,14 @@ fn lookup(name: &str) -> Option<Applet> {
         .find_map(|(key, applet)| (*key == name).then_some(*applet))
 }
 
+/// `DL.CommandRuntime.toolPort`: launch-scoped commands published by the
+/// backend are forwarded before applet lookup. Names are already normalized
+/// by the caller (Windows basename is lowercased and `.exe` removed).
+fn is_tool_command(name: &str) -> bool {
+    matches!(name, "tools" | "github" | "mcp" | "websearch" | "webfetch")
+        || name.starts_with("mcp__")
+}
+
 /// Entry point of the standalone binary. It never parses service CLI options.
 pub fn dispatch_process() -> i32 {
     let mut args = env::args_os().collect::<Vec<_>>();
@@ -80,7 +88,7 @@ pub fn dispatch_process() -> i32 {
     let windows_name = name.to_ascii_lowercase();
     #[cfg(windows)]
     let name = windows_name.strip_suffix(".exe").unwrap_or(&windows_name);
-    if matches!(name, "tools" | "github" | "mcp") || name.starts_with("mcp__") {
+    if is_tool_command(name) {
         return crate::tool_port::invoke(name, &args);
     }
     let Some(applet) = lookup(name) else {

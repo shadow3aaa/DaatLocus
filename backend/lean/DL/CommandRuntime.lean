@@ -1,3 +1,6 @@
+import DL.AgentWebFetch
+import DL.AgentWebSearch
+
 namespace DL.CommandRuntime
 
 inductive Host where | windows | unix
@@ -42,6 +45,16 @@ def normalize : Host → String → String
 
 def dispatch (host : Host) (basename : String) : Option Applet := lookup (normalize host basename)
 
+/-- Bash tool commands are published per launch and dispatched through the
+    launch-private tool port rather than the fixed applet catalog. MCP command
+    names are dynamic, so every `mcp__` alias routes to the port too; the
+    backend still checks whether the command is offered on that launch. -/
+def toolCommands : List String :=
+  ["tools", "github", "mcp", AgentWebSearch.alias, AgentWebFetch.alias]
+
+def toolPort (name : String) : Option String :=
+  if toolCommands.contains name || name.startsWith "mcp__" then some name else none
+
 /-- Publication stages the trusted executable in a fresh private directory,
     then creates one native directory entry per catalog name. A failure
     publishes no handle. The caller keeps the directory owned while in use. -/
@@ -83,19 +96,24 @@ def pipelineApplet (first : String) : Option String :=
 inductive Route where
   | shell (posix : Bool) (args : List String)
   | applet (kind : Applet) (args : List String)
+  | tool (name : String) (args : List String)
   | unknown
   deriving DecidableEq
 
 def route (host : Host) (basename : String) (args : List String) : Route :=
-  match dispatch host basename with
-  | some (.shell posix) =>
-    match args with
-    | first :: rest => match pipelineApplet first with
-      | some utility => .applet (.utility utility) rest
-      | none => .shell posix args
-    | [] => .shell posix []
-  | some applet => .applet applet args
-  | none => .unknown
+  let name := normalize host basename
+  match toolPort name with
+  | some tool => .tool tool args
+  | none =>
+    match lookup name with
+    | some (.shell posix) =>
+      match args with
+      | first :: rest => match pipelineApplet first with
+        | some utility => .applet (.utility utility) rest
+        | none => .shell posix args
+      | [] => .shell posix []
+    | some applet => .applet applet args
+    | none => .unknown
 
 /-- Search uses the ripgrep matcher, printer and ignore-walker libraries, not
     the upstream CLI parser. Search paths default to cwd on a terminal and to
@@ -217,10 +235,22 @@ structure PlatformAssumptions (host : Host) where
 structure FeatureSpec : Prop where
   publishedDispatch : ∀ host entry, entry ∈ catalog →
     dispatch host (filename host entry.1) = some entry.2
-  noUnknownFallback : ∀ host name args, dispatch host name = none → route host name args = .unknown
+  noUnknownFallback : ∀ host name args, dispatch host name = none →
+    toolPort (normalize host name) = none → route host name args = .unknown
   prependsBundle : ∀ dir inherited, commandPath dir inherited = dir :: inherited
   ordinaryAppletArgs : ∀ host name args applet, dispatch host name = some applet →
-    (∀ posix, applet ≠ .shell posix) → route host name args = .applet applet args
+    (∀ posix, applet ≠ .shell posix) → toolPort (normalize host name) = none →
+    route host name args = .applet applet args
+  toolRoutes : ∀ host name args tool, toolPort (normalize host name) = some tool →
+    route host name args = .tool tool args
+  webFetchRoutes : ∀ host args,
+    route host (filename host AgentWebFetch.alias) args =
+      .tool AgentWebFetch.alias args
+  webSearchRoutes : ∀ host args,
+    route host (filename host AgentWebSearch.alias) args =
+      .tool AgentWebSearch.alias args
+  toolsRoute : ∀ host args,
+    route host (filename host "tools") args = .tool "tools" args
   resolvesNative : ∀ host (port : PlatformAssumptions host) entry, entry ∈ catalog →
     port.observed (filename host entry.1) entry.2
   preservesNativeStreams : ∀ host (port : PlatformAssumptions host),
@@ -244,17 +274,47 @@ theorem verified : FeatureSpec := by
     cases host
     · exact pair.1
     · exact pair.2
-  · intro host name args h; simp [route, h]
+  · intro host name args missing noTool
+    cases h : lookup (normalize host name) <;> simp_all [route, dispatch]
   · intros; rfl
-  · intro host name args applet h notShell
-    cases applet <;> simp_all [route]
+  · intro host name args applet found notShell noTool
+    simp only [dispatch] at found
+    simp only [route, noTool]
+    rw [found]
+    cases applet <;> simp_all
+  · intro host name args tool found
+    simp [route, found]
+  · intro host args
+    have port : toolPort AgentWebFetch.alias = some AgentWebFetch.alias := by decide +kernel
+    cases host
+    · have norm : normalize .windows (filename .windows AgentWebFetch.alias) =
+          AgentWebFetch.alias := by decide +kernel
+      simp [route, norm, port]
+    · simp [route, normalize, filename, port]
+  · intro host args
+    have port : toolPort AgentWebSearch.alias = some AgentWebSearch.alias := by decide +kernel
+    cases host
+    · have norm : normalize .windows (filename .windows AgentWebSearch.alias) =
+          AgentWebSearch.alias := by decide +kernel
+      simp [route, norm, port]
+    · simp [route, normalize, filename, port]
+  · intro host args
+    have port : toolPort "tools" = some "tools" := by decide +kernel
+    cases host
+    · have norm : normalize .windows (filename .windows "tools") = "tools" := by
+        decide +kernel
+      simp [route, norm, port]
+    · simp [route, normalize, filename, port]
   · intro host port entry member; exact port.resolvesBundleFirst entry member
   · intro host port; exact ⟨port.sharedStdin, port.childArgv⟩
   · intro host args
-    have win : dispatch .windows "grep.exe" = some .grep := by decide +kernel
+    have noTool : toolPort "grep" = none := by decide +kernel
+    have grepApp : lookup "grep" = some .grep := by decide +kernel
     cases host
-    · simp [route, filename, win]
-    · rfl
+    · have norm : normalize .windows (filename .windows "grep") = "grep" := by
+        decide +kernel
+      simp [route, norm, noTool, grepApp]
+    · simp [route, normalize, filename, noTool, grepApp]
   · intro bundled child toolPort h
     simp [shellAliases, h]
   · intro host port; exact port.grepPipeline

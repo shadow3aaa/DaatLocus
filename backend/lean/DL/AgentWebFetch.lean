@@ -1,5 +1,7 @@
 namespace DL.AgentWebFetch
 
+def alias : String := "webfetch"
+
 /-- Requested output form. HTML input is converted only for markdown/text. -/
 inductive Format where
   | markdown | text | html

@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "08ed2409c982e9e09c4c855f916f14b172802c80806bfc6477bc82f130f650c0"
+source_sha256 = "67c1407f29d88b1a1f3ff698167f35d7d236bbe68cd73df9d8287fa0c3f8aa72"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -122,10 +122,12 @@ contract = "DL.Runtime.verified"
 "../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
 "../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
 "../crates/daat-locus-sandbox/src/psec.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
-"../crates/daat-locus-bash/src/host.rs" = ["CommandRuntime.catalog", "CommandRuntime.dispatch", "CommandRuntime.route", "CommandRuntime.FeatureSpec.grepRoutesIndependently"]
+"../crates/daat-locus-bash/src/host.rs" = ["CommandRuntime.catalog", "CommandRuntime.dispatch", "CommandRuntime.toolCommands", "CommandRuntime.toolPort", "CommandRuntime.route", "CommandRuntime.Route", "CommandRuntime.FeatureSpec.grepRoutesIndependently", "CommandRuntime.FeatureSpec.toolRoutes", "CommandRuntime.FeatureSpec.webFetchRoutes", "CommandRuntime.FeatureSpec.webSearchRoutes", "CommandRuntime.FeatureSpec.toolsRoute"]
 "../crates/daat-locus-bash/src/shell.rs" = ["CommandRuntime.commandPath", "CommandRuntime.shellAliases", "CommandRuntime.FeatureSpec.grepAlias", "CommandRuntime.PlatformAssumptions.expandsPipelineAliases", "CommandRuntime.PlatformAssumptions.relaysGrepPipeline", "Terminal.commandPathArgs", "Terminal.HostCommandAssumption"]
 "../crates/daat-locus-bash/src/grep_applet.rs" = ["CommandRuntime.Grep.dialect", "CommandRuntime.Grep.selectDialect", "CommandRuntime.Grep.inputs", "CommandRuntime.Grep.withFilename", "CommandRuntime.Grep.output", "CommandRuntime.Grep.exit", "CommandRuntime.Grep.accepts", "CommandRuntime.Grep.regexToken"]
 "../crates/daat-locus-bash/src/conpty.rs" = ["Terminal.brokerChildArgs", "Terminal.commandPathArgs", "Terminal.HostCommandAssumption"]
+"src/web_fetch.rs" = ["AgentWebFetch.alias"]
+"src/web_search.rs" = ["AgentWebSearch.alias"]
 "src/permission.rs" = ["AgentPermission.Scope", "AgentPermission.Resource", "AgentPermission.toolId", "AgentPermission.scopeFits", "AgentPermission.launchScopes", "AgentPermission.request", "AgentPermission.review", "AgentPermission.permitted", "AgentPermission.authorize", "AgentPermission.reopen", "AgentAutoReview.policyEnabled", "AgentAutoReview.claim", "AgentAutoReview.current", "AgentAutoReview.effective", "AgentAutoReview.stage", "AgentAutoReview.recover", "AgentAutoReview.setEnabled", "AgentWorkerDeletion.apply", "AgentWorkerDeletion.Stage", "AgentWorkerDeletion.callback"]
 # The writer commits the current REST page and cursor together.
 "src/github.rs" = ["AgentGithub.NativeIngress.fixedBinding", "AgentGithub.NativeIngress.normalize", "AgentGithub.NativeIngress.pullRevision", "AgentGithub.NativeIngress.stage", "AgentGithub.NativeIngress.pageNumber", "AgentGithub.NativeIngress.validNext", "AgentGithub.NativeIngress.commitPoll", "AgentGithub.topic"]
