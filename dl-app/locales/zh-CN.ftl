@@ -520,7 +520,6 @@ tool-github-diff = 改动 diff
 tool-github-reviews = Review
 tool-github-checks = 检查结果
 workers-running = { $count } 个工作智能体运行中
-workers-count = { $count } 个工作智能体
 workers-title = 工作智能体
 workers-back = 返回
 workers-close = 关闭

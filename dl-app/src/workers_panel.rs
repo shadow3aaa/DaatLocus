@@ -106,7 +106,8 @@ async fn watch_worker_updates(
     }
 }
 
-/// Summary above the composer, hidden until the session has a Worker.
+/// Count indicator above the composer while any live Worker task exists.
+/// Hidden when no Worker is working.
 #[tessera]
 pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
     let revision = remember(|| 0_u64);
@@ -124,13 +125,12 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
         .modifier(Modifier::new().padding(Padding::new(Dp(4.0), Dp::ZERO, Dp(4.0), Dp(8.0))))
         .children(move || {
             let label = label.clone();
-            status_button(label, true, sheet);
+            status_button(label, sheet);
         });
 }
 
 #[tessera]
-fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
-    let theme = use_context::<MaterialTheme>().unwrap().get();
+fn status_button(label: String, sheet: State<SideSheetController>) {
     button()
         .variant(ButtonVariant::Tonal)
         .accessibility_label(label.clone())
@@ -140,14 +140,7 @@ fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
             row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
-                    if live {
-                        loading_indicator().modifier(Modifier::new().size(Dp(20.0), Dp(20.0)));
-                    } else {
-                        icon()
-                            .painter(outlined::SMART_TOY_SVG)
-                            .size(Dp(18.0))
-                            .tint(theme.color_scheme.on_secondary_container);
-                    }
+                    loading_indicator().modifier(Modifier::new().size(Dp(20.0), Dp(20.0)));
                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                     text(label.clone());
                 });
@@ -495,7 +488,7 @@ mod tests {
                 column()
                     .modifier(Modifier::new().fill_max_width())
                     .children(move || {
-                        status_button("2 Workers running".into(), true, sheet);
+                        status_button("2 Workers running".into(), sheet);
                         status_mark(Phase::Running);
                     });
             });

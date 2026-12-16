@@ -523,7 +523,6 @@ tool-github-diff = Diff
 tool-github-reviews = Reviews
 tool-github-checks = Checks
 workers-running = { $count } Workers running
-workers-count = { $count } Workers
 workers-title = Workers
 workers-back = Back
 workers-close = Close
