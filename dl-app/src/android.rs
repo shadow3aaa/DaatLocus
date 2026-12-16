@@ -9,6 +9,26 @@ tessera_ui::android::jni_bind! {
     }
 }
 
+tessera_ui::android::jni_bind! {
+    class "org.daatlocus.dl.DaatTheme" as DaatTheme {
+        fn apply(activity: ActivityRef, dark: bool) -> ();
+        fn isNight(activity: ActivityRef) -> bool;
+    }
+}
+
+pub(crate) fn is_night(app: &AndroidApp) -> Result<bool> {
+    DaatTheme::isNight(app, tessera_ui::android::jni::activity(app))
+        .map_err(|error| anyhow::anyhow!("Could not read Android night mode: {error}"))
+}
+
+pub(crate) fn apply_theme(dark: bool) -> Result<()> {
+    let context =
+        tessera_ui::PluginContext::current().context("Android plugin context is unavailable")?;
+    let app = context.android_app();
+    DaatTheme::apply(app, tessera_ui::android::jni::activity(app), dark)
+        .map_err(|error| anyhow::anyhow!("Could not apply Android system bar appearance: {error}"))
+}
+
 struct Paths {
     files: PathBuf,
     native: PathBuf,

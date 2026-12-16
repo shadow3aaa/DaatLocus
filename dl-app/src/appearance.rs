@@ -38,6 +38,15 @@ pub(crate) fn chat_style(mut style: TextStyle, settings: FrontendSettings) -> Te
     style
 }
 
+#[cfg(target_os = "android")]
+fn system_theme() -> Option<Theme> {
+    let context = tessera_ui::PluginContext::current()?;
+    let app = context.android_app();
+    let night = crate::android::is_night(app).ok()?;
+    Some(if night { Theme::Dark } else { Theme::Light })
+}
+
+#[cfg(not(target_os = "android"))]
 fn system_theme() -> Option<Theme> {
     tessera_platform::window::with_desktop(|desktop| desktop.window().theme()).flatten()
 }
@@ -53,16 +62,18 @@ pub(crate) fn app_theme(child: RenderSlot) {
     let system = remember(system_theme);
     let settings = appearance.settings.get();
     let mode = settings.theme_mode;
+    if let Some(theme) = system_theme() {
+        system.set_if_changed(Some(theme));
+    }
+    // This Tessera revision doesn't expose window theme change events.
+    // Sample only while following the system, without repainting unchanged values.
     launch(mode, async move {
-        if mode == ThemeMode::System
-            && let Some(theme) = system_theme()
-        {
-            system.set_if_changed(Some(theme));
-            // This Tessera revision doesn't expose window theme change events.
-            // Sample only while following the system, without repainting unchanged values.
+        if mode == ThemeMode::System {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                system.set_if_changed(system_theme());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Some(theme) = system_theme() {
+                    system.set_if_changed(Some(theme));
+                }
             }
         }
     });
@@ -71,6 +82,12 @@ pub(crate) fn app_theme(child: RenderSlot) {
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
     };
+    #[cfg(target_os = "android")]
+    launch(dark, async move {
+        if let Err(error) = crate::android::apply_theme(dark) {
+            eprintln!("DL Android theme: {error:#}");
+        }
+    });
     let theme = remember_with_key((dark, settings.monet_seed), || {
         crate::fonts::theme(settings.monet_seed, dark)
     })
