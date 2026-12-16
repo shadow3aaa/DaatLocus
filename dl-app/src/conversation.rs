@@ -429,6 +429,11 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let footer_height = remember(|| Px::ZERO);
     let composer_height = remember(|| Px::ZERO);
     let shown = remember(|| (0_usize, 0_usize));
+    // Bumped when the bottom must be revealed after the lazy list has rebuilt
+    // with its new item count. scroll_to_item ignores out-of-range indices, so
+    // a jump requested before that rebuild would be dropped or land on a stale
+    // item offset.
+    let follow_generation = remember(|| 0_u64);
     let follow = remember(|| Follow {
         active: true,
         position: 0.0,
@@ -453,20 +458,19 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     let accepted = CallbackWith::new(move |(key, body): (u64, Body)| {
         history.with_mut(|result| {
             if let Ok(rows) = result {
-                let index = rows
-                    .iter()
-                    .position(|row| row.key() == RowKey::Owner((key, 0)))
-                    .unwrap_or_else(|| {
-                        Arc::make_mut(rows)
-                            .push(MessageRow::Owner(((key, 0), Arc::new(body)), true));
-                        fresh.with_mut(|f| {
-                            Arc::make_mut(f).insert(RowKey::Owner((key, 0)));
-                        });
-                        rows.len() - 1
+                if !rows.iter().any(|row| row.key() == RowKey::Owner((key, 0))) {
+                    Arc::make_mut(rows).push(MessageRow::Owner(((key, 0), Arc::new(body)), true));
+                    fresh.with_mut(|f| {
+                        Arc::make_mut(f).insert(RowKey::Owner((key, 0)));
                     });
-                scroll.with_mut(|s| s.scroll_to_item(index, Dp::ZERO));
+                }
             }
         });
+        // Sending always returns to the newest message even if the reader had
+        // scrolled up. The deferred follow jump reveals the bottom; never align
+        // the new row to the top of the viewport.
+        follow.with_mut(|f| f.active = true);
+        follow_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
     });
     let commit: CommitEdit = CallbackWith::new(move |((key, ordinal), text, mode)| {
         let (root, rows) = with_backend(|backend| {
@@ -500,13 +504,26 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             let signature = (rows, extra);
             if shown.get() != signature {
                 shown.set(signature);
-                if follow.with(|f| f.active) && viewport_height.get() > 0.0 {
-                    let end = rows + extra;
+                if follow.with(|f| f.active) {
+                    follow_generation
+                        .with_mut(|generation| *generation = generation.wrapping_add(1));
+                }
+            }
+            // The reveal runs after one layout pass so the lazy list has
+            // configured its new item count and accepts the end index.
+            let generation = follow_generation.get();
+            let end = rows + extra;
+            tessera_ui::launch(generation, async move {
+                if generation == 0 {
+                    return;
+                }
+                tessera_ui::with_frame_time(|_| ()).await;
+                if follow.with(|f| f.active) {
                     let offset =
                         (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
                     scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
                 }
-            }
+            });
             let list = lazy_column()
                 .modifier(Modifier::new().fill_max_size().on_layout_coordinates(
                     move |c: LayoutCoordinates| {
