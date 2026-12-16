@@ -27,7 +27,7 @@ use tessera_components::{
     row::row,
     spacer::spacer,
 };
-use tessera_foundation::modifier::ModifierExt as _;
+use tessera_foundation::modifier::{ModifierExt as _, Padding};
 use tessera_ui::{Callback, Dp, Modifier, State, key, launch_once, remember, tessera, use_context};
 
 #[derive(Clone, PartialEq)]
@@ -123,7 +123,7 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
     };
     // Apart from the composer: a gap below and an inset from its edge.
     boxed()
-        .modifier(Modifier::new().padding_symmetric(Dp(4.0), Dp(8.0)))
+        .modifier(Modifier::new().padding(Padding::new(Dp(4.0), Dp::ZERO, Dp(4.0), Dp(8.0))))
         .children(move || {
             let label = label.clone();
             status_button(label, live > 0, sheet);
@@ -143,7 +143,7 @@ fn status_button(label: String, live: bool, sheet: State<SideSheetController>) {
                 .cross_axis_alignment(CrossAxisAlignment::Center)
                 .children(move || {
                     if live {
-                        loading_indicator().modifier(Modifier::new().size(Dp(24.0), Dp(24.0)));
+                        loading_indicator().modifier(Modifier::new().size(Dp(20.0), Dp(20.0)));
                     } else {
                         icon()
                             .painter(outlined::SMART_TOY_SVG)
