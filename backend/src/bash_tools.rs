@@ -553,7 +553,7 @@ impl Port {
                 return self.reply(id, web_search::HELP.into(), false);
             }
             let query = web_search::parse_query(argv)?;
-            let key = web_search::configured_key(&s.config.web_search, provider)?;
+            let key = web_search::configured_key(&s.config.web_search, provider);
             self.begin(
                 s,
                 id,
@@ -565,7 +565,7 @@ impl Port {
             std::thread::Builder::new()
                 .name("dl-websearch".into())
                 .spawn(move || {
-                    let _ = tx.send(web_search::run(provider, &key, &query));
+                    let _ = tx.send(web_search::run(provider, key.as_deref(), &query));
                 })?;
             self.pending.insert(id, Pending::Search(rx));
             return Ok(());
