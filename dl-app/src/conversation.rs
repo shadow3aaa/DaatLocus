@@ -434,6 +434,10 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     // a jump requested before that rebuild would be dropped or land on a stale
     // item offset.
     let follow_generation = remember(|| 0_u64);
+    // Adding or removing rows resets the lazy list's measurements, which can
+    // move the scroll position toward the top without any user scroll. Keep
+    // following through that relayout until the bottom is restored.
+    let force_follow = remember(|| false);
     let follow = remember(|| Follow {
         active: true,
         position: 0.0,
@@ -469,6 +473,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         // Sending always returns to the newest message even if the reader had
         // scrolled up. The deferred follow jump reveals the bottom; never align
         // the new row to the top of the viewport.
+        force_follow.set(true);
         follow.with_mut(|f| f.active = true);
         follow_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
     });
@@ -505,6 +510,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
             if shown.get() != signature {
                 shown.set(signature);
                 if follow.with(|f| f.active) {
+                    force_follow.set(true);
                     follow_generation
                         .with_mut(|generation| *generation = generation.wrapping_add(1));
                 }
@@ -518,7 +524,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     return;
                 }
                 tessera_ui::with_frame_time(|_| ()).await;
-                if follow.with(|f| f.active) {
+                if force_follow.get() || follow.with(|f| f.active) {
                     let offset =
                         (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
                     scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
@@ -533,6 +539,10 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     },
                 ))
                 .item_spacing(Dp(12.0))
+                // Row-count changes reset the lazy list's measurements. Without
+                // an estimate every row collapses toward zero, so a bottom
+                // reveal clamps at the top before the new rows are measured.
+                .estimated_item_size(Dp(96.0))
                 .controller(scroll);
             match history.get() {
                 Ok(rows) => {
@@ -662,7 +672,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                 });
             }
             list.item_with_key(RowKey::End, move || {
-                bottom_sentinel(scroll, viewport, footer_height, follow);
+                bottom_sentinel(scroll, viewport, footer_height, follow, force_follow);
             });
             // The footer floats over the list. The reference list overlays the
             // status bar without changing the footer's measured height.
@@ -1720,6 +1730,14 @@ impl Follow {
         };
         Self { active, position }
     }
+
+    fn observe_layout(self, position: f32, below: f32, forced: bool) -> Self {
+        let mut next = self.observe(position, below);
+        if forced {
+            next.active = true;
+        }
+        next
+    }
 }
 
 /// Reserves space for the floating footer at the end of the scroll, without
@@ -1730,6 +1748,7 @@ fn bottom_sentinel(
     viewport: State<f32>,
     footer_height: State<Px>,
     follow: State<Follow>,
+    force_follow: State<bool>,
 ) {
     let inset = footer_height.get();
     spacer().modifier(
@@ -1744,13 +1763,20 @@ fn bottom_sentinel(
                 let bottom = viewport_end - inset.0 as f32;
                 let below = end - bottom;
                 let position = scroll.with(|s| s.scroll_controller().child_position().y);
-                let mut next = follow.get().observe(position, below);
+                let old = follow.get();
+                let forced = force_follow.get();
+                let mut next = old.observe_layout(position, below, forced);
                 if next.active && below > FOLLOW_EPSILON {
                     let offset = Px((-position + below).round() as i32);
                     scroll.with_mut(|s| {
                         s.scroll_to(Dp::ZERO, Dp::from(offset));
                     });
                     next.position = -offset.to_f32();
+                }
+                let at_bottom = below.abs() <= FOLLOW_EPSILON;
+                let short_at_top = position.abs() <= FOLLOW_EPSILON && below < 0.0;
+                if forced && (at_bottom || short_at_top) {
+                    force_follow.set(false);
                 }
                 follow.set_if_changed(next);
             }),
@@ -1781,6 +1807,29 @@ mod follow_tests {
         assert!(
             reading.observe(-108.0, 0.0).active,
             "returning to the end resumes follow"
+        );
+    }
+
+    #[test]
+    fn layout_relayout_does_not_cancel_pending_bottom_follow() {
+        // Adding a row resets the lazy list measurements and can move the
+        // scroll offset toward the top. That is not a user scroll: keep
+        // following until the bottom is restored.
+        let following = Follow {
+            active: true,
+            position: -1815.0,
+        };
+        assert!(
+            !following.observe(-33.0, 1886.0).active,
+            "an unprotected upward jump detaches"
+        );
+        assert!(
+            following.observe_layout(-33.0, 1886.0, true).active,
+            "a pending layout reveal keeps following"
+        );
+        assert!(
+            following.observe_layout(-1919.0, 0.0, false).active,
+            "once settled, returning to the end keeps following"
         );
     }
 }
