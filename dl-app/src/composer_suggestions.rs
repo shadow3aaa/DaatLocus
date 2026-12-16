@@ -27,8 +27,15 @@ pub(crate) struct Reference {
     pub(crate) instruction: bool,
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const COMMANDS: &[(&str, &str)] = &[
     ("export-diagnostics", "diagnostics-export-description"),
+    ("reload", "command-reload-description"),
+    ("quit", "command-quit-description"),
+];
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+const COMMANDS: &[(&str, &str)] = &[
     ("reload", "command-reload-description"),
     ("quit", "command-quit-description"),
 ];

@@ -131,7 +131,10 @@ fn send(
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
     });
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let _ = diagnostics_requested;
     match draft.text.trim() {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         "/export-diagnostics" => {
             diagnostics_requested.set(true);
             edit(model, core, |draft| {

@@ -655,6 +655,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children(move || {
                             crate::workers_panel::workers_status(core, workers);
+                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                             crate::diagnostics::export_button(core, diagnostics_requested, false);
                         });
                 });
