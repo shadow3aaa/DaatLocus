@@ -154,8 +154,9 @@ pub struct TraceCall {
     pub stages: Vec<TraceCall>,
 }
 
-/// DL.AgentTrace.Diagnostic: export the selected session's observed state,
-/// without reading Provider config, attachments, or copying the database.
+/// DL.AgentTrace.Diagnostic.allowed: export the selected session's observed
+/// state, without reading Provider configuration, credentials, attachments, or
+/// copying the database. Storage medium is not a precondition.
 pub(crate) fn diagnostics(
     backend: &crate::Backend,
     core: Actor,
@@ -166,8 +167,8 @@ pub(crate) fn diagnostics(
 
     let s = &backend.store;
     anyhow::ensure!(
-        s.is_in_memory() && s.foreground,
-        "Diagnostics export is only available for the local in-memory session"
+        s.foreground,
+        "Session diagnostics are only available in the foreground"
     );
     let k = &s.kernel;
     let session = k

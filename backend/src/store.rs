@@ -263,10 +263,6 @@ impl Boundary<'_> {
     }
 }
 impl Store {
-    pub(crate) fn is_in_memory(&self) -> bool {
-        self.db.path() == Some("")
-    }
-
     pub fn open(path: &Path, welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open(path)?;
         Self::configure_disk(&db)?;

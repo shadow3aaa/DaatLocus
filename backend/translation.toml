@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "19089d6b2451f8af7b12a05e24633cfd5e13107a621e85d90bcb6689eb5397cb"
+source_sha256 = "c81252a4efed3fd44d7aecf5808b24b8b8fc35ab117794a34d572dc40aeafff2"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -15,7 +15,7 @@ contract = "DL.Runtime.verified"
 # answers and invalidates the timeline on append. Results come from the native
 # ledgers, including settled Router dispatches and observations. A selection
 # rejected before dispatch records only a diagnostic on its own trace call.
-"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxRejectionBytes", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record", "AgentTrace.latestCall", "AgentTrace.rejectLatest", "AgentTrace.Stage", "AgentTrace.beginStageOrder", "AgentTrace.stageError", "AgentTrace.PipeEnds", "AgentTrace.precedes", "AgentTrace.PipePlatform", "AgentTrace.Diagnostic.allowed", "AgentTrace.Diagnostic.taskWindow", "AgentTrace.Diagnostic.terminalWindow", "AgentTrace.Diagnostic.taskComplete", "AgentTrace.Diagnostic.terminalComplete"]
+"src/trace.rs" = ["AgentTrace.Call", "AgentTrace.Row", "AgentTrace.maxRejectionBytes", "AgentTrace.ofRequest", "AgentTrace.admits", "AgentTrace.record", "AgentTrace.latestCall", "AgentTrace.rejectLatest", "AgentTrace.Stage", "AgentTrace.beginStageOrder", "AgentTrace.stageError", "AgentTrace.PipeEnds", "AgentTrace.precedes", "AgentTrace.PipePlatform", "AgentTrace.Diagnostic.allowed", "AgentTrace.Diagnostic.requiresForegroundSession", "AgentTrace.Diagnostic.taskWindow", "AgentTrace.Diagnostic.terminalWindow", "AgentTrace.Diagnostic.taskComplete", "AgentTrace.Diagnostic.terminalComplete"]
 "src/bash_tools.rs" = ["AgentTool.Bash.surface", "AgentTool.Bash.providerOffers", "AgentTool.Bash.commandNotOffered", "AgentTool.Bash.Launch", "AgentTool.Bash.Platform", "AgentTool.Bash.admits", "AgentTool.Bash.verified", "AgentTool.Bash.framesPerPump", "AgentTool.Bash.keepPort", "AgentTool.Bash.awaitPortBeforeInference", "AgentTool.Bash.stageId", "AgentTrace.beginStage", "AgentTrace.stageError", "AgentTrace.PipeEnds", "AgentTrace.PipePlatform", "AgentMcp.WorkerNative.commitCall", "AgentGithubRead.issue", "AgentGithubWrite.issue"]
 # Store::schedule_native admits, then stages the schedule and call row in one
 # transaction; receipts return the schedule ID to the continuation.

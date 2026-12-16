@@ -421,7 +421,7 @@ impl Backend {
         trace::steps(&self.store, request)
     }
 
-    /// Diagnostic data for one in-memory session. The local UI chooses where
+    /// Diagnostic data for one session. The local UI chooses where
     /// to save it. This does not export the database, settings, or attachments.
     pub fn session_diagnostics(&self, core: Actor) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();

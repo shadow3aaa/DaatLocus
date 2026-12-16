@@ -72,7 +72,7 @@ def ofRequest (l : Ledger) (r : Request) : List Row := l.rows.filter (·.request
 
 namespace Diagnostic
 
-def allowed (memory foreground sessionExists : Bool) : Bool := memory && foreground && sessionExists
+def allowed (foreground sessionExists : Bool) : Bool := foreground && sessionExists
 
 /-- Selection is over the indexed session range, newest keys first. A
     diagnostic is a read-only projection, not a store backup. It reads no
@@ -83,9 +83,9 @@ def taskWindow (core : Actor) (newest : List Request) : List Request :=
 def terminalWindow (core : Actor) (newest : List (Actor × Nat)) : List (Actor × Nat) :=
   newest.filter (·.1 = core)
 
-theorem onlyLocalMemory {memory foreground sessionExists} (h : allowed memory foreground sessionExists = true) :
-    memory = true ∧ foreground = true ∧ sessionExists = true := by
-  simpa [allowed, and_assoc] using h
+theorem requiresForegroundSession {foreground sessionExists} (h : allowed foreground sessionExists = true) :
+    foreground = true ∧ sessionExists = true := by
+  simpa [allowed] using h
 
 theorem taskScoped {core newest r} (h : r ∈ taskWindow core newest) : r.core = core := by
   have selected := (List.mem_filter.mp h).2
