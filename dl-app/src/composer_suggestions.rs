@@ -117,6 +117,8 @@ pub(crate) fn suggestions(
     } else {
         "skill-preview-skill-kind"
     });
+    let body_style = theme.typography.body_medium;
+    let description_color = theme.color_scheme.on_surface_variant;
     surface()
         .modifier(
             Modifier::new()
@@ -180,8 +182,8 @@ pub(crate) fn suggestions(
                                     spacer().modifier(Modifier::new().width(Dp(8.0)));
                                     text(content_description)
                                         .modifier(Modifier::new().weight(1.0))
-                                        .style(theme.typography.body_medium)
-                                        .color(theme.color_scheme.on_surface_variant)
+                                        .style(body_style)
+                                        .color(description_color)
                                         .single_line(true);
                                 });
                         })

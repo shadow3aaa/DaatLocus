@@ -37,7 +37,7 @@ use tessera_ui::{
     },
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Draft {
     text: String,
     files: Vec<(u64, String)>,
@@ -262,6 +262,9 @@ pub(crate) fn composer(
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
     let style = chat_style(theme.typography.body_large, prefs);
+    let font_size_dp = prefs.chat_font_size_dp;
+    let error_color = theme.color_scheme.error;
+    let body_small = theme.typography.body_small;
     let mut draft = model.with(|m| {
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
@@ -344,7 +347,7 @@ pub(crate) fn composer(
             column()
                 .modifier(Modifier::new().fill_max_width().padding_all(Dp(8.0)))
                 .children(move || {
-                    key((d.revision, prefs.chat_font_size_dp), || {
+                    key((d.revision, font_size_dp), || {
                         let input_modifier = Modifier::new().fill_max_width().constrain(
                             None,
                             Some(AxisConstraint::new(
@@ -430,8 +433,8 @@ pub(crate) fn composer(
                     }
                     if let Some(error) = &d.error {
                         text(I18N.format("drawer-error", [("reason", error.clone().into())]))
-                            .color(theme.color_scheme.error)
-                            .style(theme.typography.body_small);
+                            .color(error_color)
+                            .style(body_small);
                     }
                     let following = running_task(core).is_some();
                     let has_input = !d.text.trim().is_empty() || !d.files.is_empty();
@@ -483,11 +486,15 @@ pub(crate) fn composer(
                                 .modifier(Modifier::new().weight(1.0))
                                 .alignment(Alignment::CenterEnd)
                                 .children(move || {
-                                    if let Some(d) = defaults.get()
-                                        && d.has_choices()
+                                    if let Some(available_defaults) = defaults.get()
+                                        && available_defaults.has_choices()
                                     {
-                                        default_models::model_picker(false, d, update)
-                                            .compact(true);
+                                        default_models::model_picker(
+                                            false,
+                                            available_defaults,
+                                            update,
+                                        )
+                                        .compact(true);
                                     }
                                 });
                             icon_button()

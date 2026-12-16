@@ -1787,15 +1787,17 @@ fn when_picker(at_ms: u64, draft: State<Option<Draft>>) {
     let (year, month, day, hour, minute) = local_parts(at_ms);
     let picking_date = remember(|| false);
     let picking_time = remember(|| false);
-    let set = move |year: i32, month: u8, day: u8, hour: u8, minute: u8| {
-        if let Some(ms) = local_to_ms(year, month, day, hour, minute) {
-            draft.with_mut(|d| {
-                if let Some(Draft::Timer { at_ms, .. }) = d {
-                    *at_ms = ms;
-                }
-            });
-        }
-    };
+    let set = CallbackWith::new(
+        move |(year, month, day, hour, minute): (i32, u8, u8, u8, u8)| {
+            if let Some(ms) = local_to_ms(year, month, day, hour, minute) {
+                draft.with_mut(|d| {
+                    if let Some(Draft::Timer { at_ms, .. }) = d {
+                        *at_ms = ms;
+                    }
+                });
+            }
+        },
+    );
     flow_row()
         .item_spacing(Dp(8.0))
         .line_spacing(Dp(4.0))
@@ -1847,7 +1849,13 @@ fn when_picker(at_ms: u64, draft: State<Option<Draft>>) {
                                     if let Some(date) =
                                         controller.with(DatePickerController::selected_date)
                                     {
-                                        set(date.year(), date.month(), date.day(), hour, minute);
+                                        set.call((
+                                            date.year(),
+                                            date.month(),
+                                            date.day(),
+                                            hour,
+                                            minute,
+                                        ));
                                         close.call();
                                     }
                                 });
@@ -1875,7 +1883,7 @@ fn when_picker(at_ms: u64, draft: State<Option<Draft>>) {
                             .confirm_button(move || {
                                 picker_action(I18N.text("timer-picker-confirm"), move || {
                                     let (h, m) = controller.with(|c| (c.hour(), c.minute()));
-                                    set(year, month, day, h, m);
+                                    set.call((year, month, day, h, m));
                                     close.call();
                                 });
                             });

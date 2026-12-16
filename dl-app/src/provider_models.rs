@@ -51,7 +51,7 @@ mod editor;
 pub(super) use editor::{EditDraft, edit_sheet};
 
 type Catalog = Arc<BTreeMap<String, DiscoveredModel>>;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadError {
     Catalog(CatalogError),
     BackendUnavailable,

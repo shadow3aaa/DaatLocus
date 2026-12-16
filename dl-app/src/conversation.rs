@@ -117,7 +117,7 @@ impl TaskState {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum MessageRow {
     Owner(Message, bool),
     Core {
@@ -434,9 +434,9 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
     // a jump requested before that rebuild would be dropped or land on a stale
     // item offset.
     let follow_generation = remember(|| 0_u64);
-    // Adding or removing rows resets the lazy list's measurements, which can
-    // move the scroll position toward the top without any user scroll. Keep
-    // following through that relayout until the bottom is restored.
+    // Keep following through the relayout triggered by row-count changes
+    // until the bottom is restored; a transient layout jump is not a user
+    // scroll.
     let force_follow = remember(|| false);
     let follow = remember(|| Follow {
         active: true,
@@ -539,9 +539,8 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     },
                 ))
                 .item_spacing(Dp(12.0))
-                // Row-count changes reset the lazy list's measurements. Without
-                // an estimate every row collapses toward zero, so a bottom
-                // reveal clamps at the top before the new rows are measured.
+                // Give unmeasured rows a rough height until layout records
+                // their real size; measured rows survive row-count changes.
                 .estimated_item_size(Dp(96.0))
                 .controller(scroll);
             match history.get() {
@@ -642,8 +641,10 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                 move |i| RowKey::Notice(keys[i].key.batch, keys[i].key.index),
                 move |i| {
                     let notice = notices[i].clone();
+                    let kind = notice.kind;
+                    let text = notice.text.clone();
                     conversation_content(move || {
-                        crate::agent_activity::notice_row(notice.clone());
+                        crate::agent_activity::notice_row(kind, text.clone());
                     });
                 },
             );
@@ -1812,9 +1813,8 @@ mod follow_tests {
 
     #[test]
     fn layout_relayout_does_not_cancel_pending_bottom_follow() {
-        // Adding a row resets the lazy list measurements and can move the
-        // scroll offset toward the top. That is not a user scroll: keep
-        // following until the bottom is restored.
+        // A relayout that transiently reports an upward jump is not a user
+        // scroll: keep following until the bottom is restored.
         let following = Follow {
             active: true,
             position: -1815.0,

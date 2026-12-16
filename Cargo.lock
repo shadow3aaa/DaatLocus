@@ -21,7 +21,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "accesskit"
 version = "0.25.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "uuid",
 ]
@@ -29,7 +29,7 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -42,7 +42,7 @@ dependencies = [
 [[package]]
 name = "accesskit_consumer"
 version = "0.39.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "hashbrown 0.17.2",
@@ -51,7 +51,7 @@ dependencies = [
 [[package]]
 name = "accesskit_macos"
 version = "0.27.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -64,7 +64,7 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.24.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
@@ -81,7 +81,7 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.35.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -7518,7 +7518,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-android"
 version = "0.9.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -7529,7 +7529,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-ios"
 version = "0.2.3"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -7542,7 +7542,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-winit"
 version = "0.34.3"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7557,7 +7557,7 @@ dependencies = [
 [[package]]
 name = "tessera-android-activity"
 version = "0.6.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "android-properties",
  "bitflags 2.13.2",
@@ -7576,7 +7576,7 @@ dependencies = [
 [[package]]
 name = "tessera-build"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -7597,7 +7597,7 @@ dependencies = [
 [[package]]
 name = "tessera-components"
 version = "4.1.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "bytemuck",
  "encase",
@@ -7632,7 +7632,7 @@ dependencies = [
 [[package]]
 name = "tessera-cosmic-text"
 version = "0.19.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "bitflags 2.13.2",
  "fontdb",
@@ -7655,7 +7655,7 @@ dependencies = [
 [[package]]
 name = "tessera-foundation"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "tessera-ui",
 ]
@@ -7663,7 +7663,7 @@ dependencies = [
 [[package]]
 name = "tessera-glyphon"
 version = "0.12.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "etagere",
  "lru 0.19.2",
@@ -7675,7 +7675,7 @@ dependencies = [
 [[package]]
 name = "tessera-i18n"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "fluent-bundle",
  "fluent-templates",
@@ -7685,7 +7685,7 @@ dependencies = [
 [[package]]
 name = "tessera-macros"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -7723,7 +7723,7 @@ dependencies = [
 [[package]]
 name = "tessera-platform"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "arboard",
  "objc2 0.6.5",
@@ -7739,7 +7739,7 @@ dependencies = [
 [[package]]
 name = "tessera-shard"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "parking_lot 0.13.0",
  "tessera-macros",
@@ -7749,7 +7749,7 @@ dependencies = [
 [[package]]
 name = "tessera-ui"
 version = "4.0.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "accesskit",
  "bumpalo",
@@ -7806,7 +7806,7 @@ dependencies = [
 [[package]]
 name = "tessera-winit"
 version = "0.31.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=27998226f58e29392c52898a91d674d9d6579cc6#27998226f58e29392c52898a91d674d9d6579cc6"
+source = "git+https://github.com/tessera-ui/tessera?rev=766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0#766a2d826e8c671d6aa0d66f46e3a1e6f1b650b0"
 dependencies = [
  "ahash",
  "atomic-waker",

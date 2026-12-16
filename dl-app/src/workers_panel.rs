@@ -323,6 +323,13 @@ fn worker_detail(
 ) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let scheme = theme.color_scheme;
+    let label_large = theme.typography.label_large;
+    let body_medium = theme.typography.body_medium;
+    let body_small = theme.typography.body_small;
+    let on_surface = scheme.on_surface;
+    let on_surface_variant = scheme.on_surface_variant;
+    let primary = scheme.primary;
+    let error_color = scheme.error;
     let back = Callback::new(move || selected.set(None));
     let scroll = remember(ScrollableController::new);
     let error = remember(|| None::<String>);
@@ -357,8 +364,8 @@ fn worker_detail(
                                 status_mark(phase.clone());
                                 spacer().modifier(Modifier::new().width(Dp(8.0)));
                                 text(phase_label(&phase))
-                                    .style(theme.typography.label_large)
-                                    .color(scheme.on_surface_variant);
+                                    .style(label_large)
+                                    .color(on_surface_variant);
                                 spacer().modifier(Modifier::new().weight(1.0));
                                 if has_goal {
                                     goal_toggle(show_goal, goal_open);
@@ -368,23 +375,21 @@ fn worker_detail(
                     if show_goal {
                         spacer().modifier(Modifier::new().height(Dp(8.0)));
                         text(entry.goal.clone())
-                            .style(theme.typography.body_medium)
-                            .color(scheme.on_surface);
+                            .style(body_medium)
+                            .color(on_surface);
                     }
                     match &entry.phase {
                         Phase::Finished(Outcome::Success(body)) if !body.text.is_empty() => {
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
                             text(I18N.text("workers-result"))
-                                .style(theme.typography.label_large)
-                                .color(scheme.primary);
+                                .style(label_large)
+                                .color(primary);
                             spacer().modifier(Modifier::new().height(Dp(4.0)));
                             crate::conversation::message_markdown(body.text.as_str().into());
                         }
                         Phase::Finished(Outcome::Failure(reason)) => {
                             spacer().modifier(Modifier::new().height(Dp(16.0)));
-                            text(reason.clone())
-                                .style(theme.typography.body_medium)
-                                .color(scheme.error);
+                            text(reason.clone()).style(body_medium).color(error_color);
                         }
                         _ => {}
                     }
@@ -395,8 +400,8 @@ fn worker_detail(
                     for note in &entry.notes {
                         spacer().modifier(Modifier::new().height(Dp(8.0)));
                         text(I18N.format("worker-note", [("note", note.clone().into())]))
-                            .style(theme.typography.body_small)
-                            .color(scheme.on_surface_variant);
+                            .style(body_small)
+                            .color(on_surface_variant);
                     }
                     spacer().modifier(Modifier::new().height(Dp(16.0)));
                     let request = request.clone();
@@ -439,9 +444,7 @@ fn worker_detail(
                             }
                         });
                     if let Some(message) = error.get() {
-                        text(message)
-                            .style(theme.typography.body_small)
-                            .color(scheme.error);
+                        text(message).style(body_small).color(error_color);
                     }
                     spacer().modifier(Modifier::new().height(Dp(24.0)));
                 });

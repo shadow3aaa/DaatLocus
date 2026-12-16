@@ -104,22 +104,25 @@ fn activity_card(
 }
 
 #[tessera]
-pub(crate) fn notice_row(notice: Arc<ConversationNotice>) {
-    let (asset, key) = match notice.kind {
+pub(crate) fn notice_row(kind: Notice, notice_text: String) {
+    let (asset, key) = match kind {
         Notice::Progress => (outlined::INFO_SVG, "activity-notice-progress"),
         Notice::Ready => (outlined::TASK_ALT_SVG, "activity-notice-ready"),
         Notice::Decision => (outlined::HELP_SVG, "activity-notice-decision"),
         Notice::Blocked => (outlined::ERROR_SVG, "activity-notice-blocked"),
     };
     let theme = use_context::<MaterialTheme>().unwrap().get();
+    let label_style = theme.typography.label_large;
+    let body_style = theme.typography.body_medium;
+    let on_surface = theme.color_scheme.on_surface;
+    let on_surface_variant = theme.color_scheme.on_surface_variant;
+    let has_text = !notice_text.is_empty();
     activity_card(asset, move || {
-        text(I18N.text(key))
-            .style(theme.typography.label_large)
-            .color(theme.color_scheme.on_surface);
-        if !notice.text.is_empty() {
-            text(notice.text.clone())
-                .style(theme.typography.body_medium)
-                .color(theme.color_scheme.on_surface_variant);
+        text(I18N.text(key)).style(label_style).color(on_surface);
+        if has_text {
+            text(notice_text.clone())
+                .style(body_style)
+                .color(on_surface_variant);
         }
     });
 }

@@ -67,24 +67,39 @@ struct Geometry {
 }
 
 #[derive(Clone)]
+struct GeometryHandle(Arc<Mutex<Geometry>>);
+
+impl PartialEq for GeometryHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for GeometryHandle {
+    type Target = Mutex<Geometry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct AnchorViewport {
     ids: Arc<HashSet<String>>,
     scroll: State<ScrollableController>,
-    geometry: Arc<Mutex<Geometry>>,
+    geometry: GeometryHandle,
 }
 
 impl PartialEq for AnchorViewport {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.geometry, &other.geometry)
-            && self.ids == other.ids
-            && self.scroll == other.scroll
+        self.geometry == other.geometry && self.ids == other.ids && self.scroll == other.scroll
     }
 }
 
 #[tessera]
 pub(crate) fn anchor_viewport(ids: Arc<HashSet<String>>, child: RenderSlot) {
     let scroll = remember(ScrollableController::new);
-    let geometry = remember(|| Arc::new(Mutex::new(Geometry::default()))).get();
+    let geometry = GeometryHandle(remember(|| Arc::new(Mutex::new(Geometry::default()))).get());
     let scope = AnchorViewport {
         ids,
         scroll,

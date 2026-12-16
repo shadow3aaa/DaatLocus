@@ -26,8 +26,8 @@ use tessera_components::{
 };
 use tessera_foundation::modifier::{ClickableArgs, ModifierExt as _};
 use tessera_ui::{
-    Callback, Dp, Modifier, State, accesskit::Role, remember, remember_with_key, tessera,
-    use_context,
+    Callback, CallbackWith, Dp, Modifier, State, accesskit::Role, remember, remember_with_key,
+    tessera, use_context,
 };
 
 /// The call shown in the detail sheet.
@@ -822,16 +822,19 @@ fn terminal_pages(core: Actor, id: String) {
     let state = remember_with_key((core, id.clone()), OutputViewer::default);
     let current = state.get();
     let theme = use_context::<MaterialTheme>().unwrap().get();
-    let read = move |cursor, previous| match crate::host::with_backend(|backend| {
-        backend.read_terminal_output(core, &id, cursor)
-    }) {
-        Ok(page) => state.set(OutputViewer {
-            page: Some(Arc::new(page)),
-            previous,
-            failed: false,
-        }),
-        Err(_) => state.with_mut(|s| s.failed = true),
-    };
+    let read =
+        CallbackWith::new(
+            move |(cursor, previous): (u64, Vec<u64>)| match crate::host::with_backend(|backend| {
+                backend.read_terminal_output(core, &id, cursor)
+            }) {
+                Ok(page) => state.set(OutputViewer {
+                    page: Some(Arc::new(page)),
+                    previous,
+                    failed: false,
+                }),
+                Err(_) => state.with_mut(|s| s.failed = true),
+            },
+        );
     if let Some(page) = current.page {
         spacer().modifier(Modifier::new().height(Dp(12.0)));
         text(I18N.text("terminal-output"))
@@ -856,7 +859,7 @@ fn terminal_pages(core: Actor, id: String) {
                 .enabled(back.is_some())
                 .on_click(move || {
                     if let Some(cursor) = back {
-                        prev_read(cursor, earlier.clone());
+                        prev_read.call((cursor, earlier.clone()));
                     }
                 })
                 .child(|| text(I18N.text("page-previous")));
@@ -868,7 +871,7 @@ fn terminal_pages(core: Actor, id: String) {
             button()
                 .variant(ButtonVariant::Text)
                 .enabled(page.has_more_output)
-                .on_click(move || forward(next, later.clone()))
+                .on_click(move || forward.call((next, later.clone())))
                 .child(|| text(I18N.text("page-next")));
             if !matches!(page.state, TerminalStatus::Exited | TerminalStatus::Failed)
                 || current.failed
@@ -877,14 +880,14 @@ fn terminal_pages(core: Actor, id: String) {
                 let cursors = previous.clone();
                 button()
                     .variant(ButtonVariant::Text)
-                    .on_click(move || refresh(start, cursors.clone()))
+                    .on_click(move || refresh.call((start, cursors.clone())))
                     .child(|| text(I18N.text("terminal-output-refresh")));
             }
         });
     } else {
         button()
             .variant(ButtonVariant::Tonal)
-            .on_click(move || read(0, Vec::new()))
+            .on_click(move || read.call((0, Vec::new())))
             .child(|| text(I18N.text("terminal-output-open")));
     }
     if current.failed {
