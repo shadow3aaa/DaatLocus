@@ -16,7 +16,10 @@ use windows_sys::Win32::{
 };
 use wxc_common::{
     logger::{Logger, Mode},
-    models::{ContainerPolicy, ExecutionRequest, FallbackPolicy, NetworkEgressPolicy, NetworkRule},
+    models::{
+        ContainerPolicy, ExecutionRequest, FallbackPolicy, NetworkAction, NetworkEgressPolicy,
+        NetworkIngressPolicy, NetworkPolicy,
+    },
     sandbox_process::{SandboxBackend, SandboxProcess, StdioMode},
 };
 
@@ -143,12 +146,21 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
         fallback: FallbackPolicy {
             allow_dacl_mutation: false,
         },
-        // An explicit all-destination block requires the SDK to select PSEC;
-        // the SDK rejects instead of using its older SBOX implementation.
+        // DL.Sandbox: the sandbox restricts filesystem writes only. Preserve
+        // host network egress, ingress and loopback. Host loopback requires
+        // PSEC, so the SDK rejects rather than falling back to legacy SBOX.
+        default_network_policy: NetworkPolicy::Allow,
+        allow_local_network: true,
         network_egress: Some(NetworkEgressPolicy {
-            deny: vec![NetworkRule::default()],
+            default: NetworkAction::Allow,
             ..Default::default()
         }),
+        network_ingress: Some(NetworkIngressPolicy {
+            default: NetworkAction::Allow,
+            host_loopback: NetworkAction::Allow,
+        }),
+        network_specified: true,
+        network_mode_specified: true,
         ..Default::default()
     };
     policy.ui.disable = false;

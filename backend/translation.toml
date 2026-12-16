@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "67c1407f29d88b1a1f3ff698167f35d7d236bbe68cd73df9d8287fa0c3f8aa72"
+source_sha256 = "ea2a0b8d15a85e725b155b73bfc1f8463a4a7253290ce66ef20fac5e5312755d"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -118,10 +118,10 @@ contract = "DL.Runtime.verified"
 "src/terminal/android.rs" = ["Terminal.guestLaunch", "Terminal.guestLaunchDirect", "Terminal.guestHome", "Terminal.guestRootId", "Terminal.GuestAssumptions", "TerminalContract.guestHomeReady"]
 "src/terminal/native_tests.rs" = ["Terminal.ModePortAssumptions.fixedProbeDistinguishesWrites", "Terminal.ModePortAssumptions.directBundleAndTransport", "Terminal.HostWorkdirAssumption", "Terminal.HostCommandAssumption"]
 "../crates/daat-locus-sandbox/src/native.rs" = ["Terminal.Launch", "Terminal.launchMode", "Terminal.ModePortAssumptions.directBundleAndTransport", "Terminal.NativeIo", "Terminal.PlatformAssumptions"]
-"../crates/daat-locus-sandbox/src/lib.rs" = ["Sandbox.Policy", "Sandbox.Plan", "Sandbox.permits", "Sandbox.validInvocation", "Sandbox.compile", "Sandbox.commandEnv"]
-"../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
-"../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
-"../crates/daat-locus-sandbox/src/psec.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/lib.rs" = ["Sandbox.Policy", "Sandbox.Plan", "Sandbox.NativePort", "Sandbox.permits", "Sandbox.validInvocation", "Sandbox.compile", "Sandbox.commandEnv", "Sandbox.IsolationFeatures.networkAvailable"]
+"../crates/daat-locus-sandbox/src/namespace.rs" = ["Sandbox.engineFor", "Sandbox.runtimeAlias", "Sandbox.PlatformAssumptions", "Sandbox.PlatformAssumptions.networkUnrestricted", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/seatbelt.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.PlatformAssumptions.networkUnrestricted", "Sandbox.commandEnv"]
+"../crates/daat-locus-sandbox/src/psec.rs" = ["Sandbox.engineFor", "Sandbox.rules", "Sandbox.PlatformAssumptions", "Sandbox.PlatformAssumptions.networkUnrestricted", "Sandbox.commandEnv"]
 "../crates/daat-locus-bash/src/host.rs" = ["CommandRuntime.catalog", "CommandRuntime.dispatch", "CommandRuntime.toolCommands", "CommandRuntime.toolPort", "CommandRuntime.route", "CommandRuntime.Route", "CommandRuntime.FeatureSpec.grepRoutesIndependently", "CommandRuntime.FeatureSpec.toolRoutes", "CommandRuntime.FeatureSpec.webFetchRoutes", "CommandRuntime.FeatureSpec.webSearchRoutes", "CommandRuntime.FeatureSpec.toolsRoute"]
 "../crates/daat-locus-bash/src/shell.rs" = ["CommandRuntime.commandPath", "CommandRuntime.shellAliases", "CommandRuntime.FeatureSpec.grepAlias", "CommandRuntime.PlatformAssumptions.expandsPipelineAliases", "CommandRuntime.PlatformAssumptions.relaysGrepPipeline", "Terminal.commandPathArgs", "Terminal.HostCommandAssumption"]
 "../crates/daat-locus-bash/src/grep_applet.rs" = ["CommandRuntime.Grep.dialect", "CommandRuntime.Grep.selectDialect", "CommandRuntime.Grep.inputs", "CommandRuntime.Grep.withFilename", "CommandRuntime.Grep.output", "CommandRuntime.Grep.exit", "CommandRuntime.Grep.accepts", "CommandRuntime.Grep.regexToken"]

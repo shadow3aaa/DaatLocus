@@ -23,6 +23,8 @@ structure Grant where
   mode : Access
   deriving DecidableEq
 
+/-- Filesystem scopes only: confinement restricts direct host filesystem
+    effects, never network reachability. -/
 structure Policy where
   grants : List Grant
   exclusions : List Object
@@ -198,13 +200,18 @@ structure NativePort where
   /-- Access that the ordinary host filesystem and OS would allow. -/
   hostAllows : Access → Path → Prop
   canAccess : Nat → Access → Path → Prop
+  /-- Network destinations the ordinary host can reach. -/
+  hostReachable : String → Prop
+  /-- Network destinations reachable by a confined process. -/
+  canReach : Nat → String → Prop
 
 /-- Direct filesystem effects concern ordinary local files and directories,
     not sandbox-private objects, IPC, network, or pre-opened handles. The caller
     keeps input bindings stable during materialization and supplies audited
     scopes: no alternate mount, hard-link or other alias may expose a protected
     object under a granted spelling. A read baseline must be fixed by the
-    selected engine and may not cover an explicit exclusion. -/
+    selected engine and may not cover an explicit exclusion. Confinement
+    preserves host network reachability. -/
 structure PlatformAssumptions (port : NativePort) : Prop where
   attachBeforeExec : ∀ plan handle proc, port.admitted plan handle → port.workload handle proc →
     port.confined plan proc
@@ -216,6 +223,8 @@ structure PlatformAssumptions (port : NativePort) : Prop where
     plan.exclusions.any (covers · path) = true → ¬ port.effectOnHost proc a path
   hostReadsAvailable : ∀ plan proc path, port.confined plan proc → plan.hostReads = true →
     port.hostAllows .read path → port.canAccess proc .read path
+  networkUnrestricted : ∀ plan proc target, port.confined plan proc →
+    port.hostReachable target → port.canReach proc target
 
 def Open (port : NativePort) (host : Host) (p : Policy) (cmd : Invocation) (handle : Nat) :=
   ∃ plan, compile host p cmd = .ok plan ∧ port.admitted plan handle
@@ -262,6 +271,9 @@ structure IsolationFeatures (port : NativePort) : Prop where
   availableReads : ∀ host p cmd handle proc path, p.hostReads = true →
     Open port host p cmd handle → Work port handle proc →
     port.hostAllows .read path → port.canAccess proc .read path
+  networkAvailable : ∀ host p cmd handle proc target,
+    Open port host p cmd handle → Work port handle proc →
+    port.hostReachable target → port.canReach proc target
 
 structure FeatureSpec (port : NativePort) : Prop extends PolicyFeatures, LifecycleFeatures where
   isolate : PlatformAssumptions port → IsolationFeatures port
@@ -328,7 +340,7 @@ theorem isolationFeatures {port : NativePort} (platform : PlatformAssumptions po
     induction w with
     | direct began => exact platform.attachBeforeExec _ _ _ h began
     | child _ child ih => exact platform.inheritConfinement _ _ _ ih child
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · rintro host p cmd handle proc path readOnly ⟨plan, h, admitted⟩ work attempted
     have scope := platform.enforceScopes _ _ _ _ (inside admitted work) attempted
     rw [(compiled h).2.1, (compiled h).2.2.2.1, policyFeatures.readOnlyPlan p path readOnly] at scope
@@ -342,6 +354,8 @@ theorem isolationFeatures {port : NativePort} (platform : PlatformAssumptions po
     · exact Or.inr ⟨read, _, (compiled h).1, baseline⟩
   · rintro host p cmd handle proc path readable ⟨plan, h, admitted⟩ work allowed
     exact platform.hostReadsAvailable _ _ _ (inside admitted work) ((compiled h).2.2.2.1.trans readable) allowed
+  · rintro host p cmd handle proc target ⟨plan, h, admitted⟩ work allowed
+    exact platform.networkUnrestricted _ _ _ (inside admitted work) allowed
 
 theorem verified (port : NativePort) : FeatureSpec port :=
   ⟨policyFeatures, lifecycleFeatures, isolationFeatures⟩

@@ -9,6 +9,26 @@ pub(super) fn local_path(path: PathBuf) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+const NETWORK: &str = r#"
+(allow network-outbound)
+(allow network-inbound)
+(allow network-bind (local ip "*:*"))
+(allow network-bind (local unix-socket))
+(allow system-socket
+  (require-all
+    (socket-domain AF_SYSTEM)
+    (socket-protocol 2)))
+(allow mach-lookup
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.networkd")
+  (global-name "com.apple.ocspd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd"))
+"#;
+
 pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box<dyn Process>> {
     let executable = Path::new("/usr/bin/sandbox-exec");
     if !executable.try_exists()? {
@@ -16,9 +36,11 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     }
     let mut command = Command::new(executable);
     command.env_clear().envs(plan.command_env());
+    // The sandbox restricts filesystem writes only; preserve host networking.
     let mut profile = String::from(
         "(version 1)\n(deny default)\n(allow process-fork process-exec sysctl-read)\n",
     );
+    profile.push_str(NETWORK);
     if plan.host_reads {
         profile.push_str("(allow file-read* file-map-executable)\n");
     }

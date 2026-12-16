@@ -319,8 +319,8 @@ theorem sessionReadDoesNotNeedGrant (grants path) :
    writable grant is its Session's canonical `workspace`, plus the launching
    Worker's own reviewed sandbox scopes (AgentPermission.launchScopes); the
    bundle and runtime paths cannot be written; other ordinary files are
-   readable and executable subject to OS permissions. Native network
-   restrictions are unchanged.
+   readable and executable subject to OS permissions. The sandbox restricts
+   filesystem writes only; network access is not restricted.
     The staged bundle is a read-only dependency. Revalidate the canonical
     workspace binding, resolve the selected workdir to an existing canonical
     directory without shell expansion, then admit it under the same sandbox

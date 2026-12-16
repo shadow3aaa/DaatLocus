@@ -43,11 +43,11 @@ pub(super) fn launch(plan: &Plan, transport: crate::Transport) -> io::Result<Box
     let mut command = Command::new(helper()?);
     // The new PID namespace has a reaper, with no authority to create nested
     // user namespaces. Do not expose host kernel or device filesystems.
+    // Keep the host network namespace: the sandbox restricts writes only.
     command.env_clear().args([
         "--unshare-user",
         "--unshare-pid",
         "--unshare-ipc",
-        "--unshare-net",
         "--unshare-uts",
         "--disable-userns",
         "--cap-drop",
