@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "cf1064558e12492f6a89c2935f3c4fbf90220e1d23f319fa52150b2a02332719"
+source_sha256 = "08ed2409c982e9e09c4c855f916f14b172802c80806bfc6477bc82f130f650c0"
 contract = "DL.Runtime.verified"
 
 [modules]

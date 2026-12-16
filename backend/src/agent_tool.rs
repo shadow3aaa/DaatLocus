@@ -715,33 +715,41 @@ pub(crate) fn append_native_history(
             }));
             next_update += 1;
         }
-        if let Some((index, assistant, observations)) = ordered.get(next_turn)
-            && *index == position
-        {
-            if observations.iter().any(|o| o.3) {
-                let scrubbed = observations
-                    .iter()
-                    .filter(|o| o.3)
-                    .map(|o| o.0)
-                    .collect::<std::collections::BTreeSet<_>>();
-                assistant.append_refusals(messages, |id| scrubbed.contains(id));
-            } else {
-                assistant.append(messages);
-            }
-            if binding.wire == ProviderWire::Messages {
-                let blocks = observations
-                    .iter()
-                    .map(|(id, value, error, _)| {
-                        json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})
-                    })
-                    .collect::<Vec<_>>();
-                messages.push(json!({"role":"user","content":blocks}));
-            } else {
-                for (id, value, error, _) in observations {
-                    append_result(messages, binding.wire, id, value, *error);
+        if let Some(turn) = journal.get(position) {
+            if turn.is_reply() {
+                ensure!(
+                    turn.permits_reply(binding, scope),
+                    "Original Provider reply history cannot continue with changed credentials or route"
+                );
+                turn.append(messages);
+            } else if let Some((index, assistant, observations)) = ordered.get(next_turn)
+                && *index == position
+            {
+                if observations.iter().any(|o| o.3) {
+                    let scrubbed = observations
+                        .iter()
+                        .filter(|o| o.3)
+                        .map(|o| o.0)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assistant.append_refusals(messages, |id| scrubbed.contains(id));
+                } else {
+                    assistant.append(messages);
                 }
+                if binding.wire == ProviderWire::Messages {
+                    let blocks = observations
+                        .iter()
+                        .map(|(id, value, error, _)| {
+                            json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})
+                        })
+                        .collect::<Vec<_>>();
+                    messages.push(json!({"role":"user","content":blocks}));
+                } else {
+                    for (id, value, error, _) in observations {
+                        append_result(messages, binding.wire, id, value, *error);
+                    }
+                }
+                next_turn += 1;
             }
-            next_turn += 1;
         }
     }
     Ok(())

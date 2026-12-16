@@ -28,6 +28,10 @@ pub(crate) struct Turn {
     scope: [u8; 32],
     pub(crate) call_id: String,
     pub(crate) alias: String,
+    /// A completed assistant text reply (no tool call). Provider thinking
+    /// fields remain verbatim in `items` and must be replayed with it.
+    #[serde(default)]
+    reply: bool,
     items: Vec<Value>,
 }
 
@@ -50,9 +54,7 @@ impl Turn {
                 })).collect::<Vec<_>>();
                 let mut message =
                     json!({"role":"assistant","content":source["content"],"tool_calls":calls});
-                if let Some(value @ Value::String(_)) = source.get("reasoning_content") {
-                    message["reasoning_content"] = value.clone();
-                }
+                copy_reasoning(source, &mut message);
                 vec![message]
             }
             ProviderWire::Messages => {
@@ -94,9 +96,87 @@ impl Turn {
             scope,
             call_id,
             alias,
+            reply: false,
             items,
         };
         turn.matches_call().then_some(turn)
+    }
+
+    /// Capture a completed assistant text reply. Requests carrying tools must
+    /// pass back every prior assistant reasoning item, including turns that
+    /// made no tool call.
+    pub(crate) fn capture_reply(
+        binding: McpProviderBinding,
+        scope: [u8; 32],
+        prefix: &[Value],
+        response: &Value,
+    ) -> Option<Self> {
+        let items = match binding.wire {
+            ProviderWire::ChatCompletions => {
+                let source = &response["choices"][0]["message"];
+                if source["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    return None;
+                }
+                let mut message = json!({
+                    "role": "assistant",
+                    "content": source["content"].clone(),
+                });
+                copy_reasoning(source, &mut message);
+                vec![message]
+            }
+            ProviderWire::Messages => {
+                let mut items = prefix.to_vec();
+                let content = response["content"]
+                    .as_array()?
+                    .iter()
+                    .filter(|block| {
+                        matches!(
+                            block["type"].as_str(),
+                            Some(
+                                "thinking"
+                                    | "redacted_thinking"
+                                    | "text"
+                                    | "server_tool_use"
+                                    | "web_search_tool_result"
+                            )
+                        )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                items.push(json!({"role":"assistant","content":content}));
+                items
+            }
+            ProviderWire::Responses | ProviderWire::CodexEvents => response["output"]
+                .as_array()?
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item["type"].as_str(),
+                        Some("reasoning" | "message" | "web_search_call")
+                    )
+                })
+                .cloned()
+                .collect(),
+        };
+        Some(Self {
+            binding,
+            scope,
+            call_id: format!("reply-{}", uuid::Uuid::new_v4()),
+            alias: String::new(),
+            reply: true,
+            items,
+        })
+    }
+
+    pub(crate) fn is_reply(&self) -> bool {
+        self.reply
+    }
+
+    pub(crate) fn permits_reply(&self, binding: &McpProviderBinding, scope: &[u8; 32]) -> bool {
+        self.reply && self.binding.permits_history(binding) && &self.scope == scope
     }
 
     fn matches_call(&self) -> bool {
@@ -187,6 +267,14 @@ impl Turn {
     }
 }
 
+fn copy_reasoning(source: &Value, message: &mut Value) {
+    for field in ["reasoning_content", "reasoning"] {
+        if let Some(value @ Value::String(_)) = source.get(field) {
+            message[field] = value.clone();
+        }
+    }
+}
+
 pub(crate) fn refuse(
     db: &Connection,
     request: &Request,
@@ -243,7 +331,7 @@ pub(crate) fn journal(db: &Connection, request: &Request, actor: Actor) -> Resul
     while let Some(row) = rows.next()? {
         let turn: Turn = serde_json::from_str(&row.get::<_, String>(1)?)?;
         ensure!(
-            row.get::<_, String>(0)? == turn.call_id && turn.matches_call(),
+            row.get::<_, String>(0)? == turn.call_id && (turn.reply || turn.matches_call()),
             "Invalid Provider assistant journal row"
         );
         out.push(turn);

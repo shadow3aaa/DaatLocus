@@ -139,9 +139,14 @@ theorem rejectionPairBound {candidate route used id}
       simp_all [rejectionContext]
 
 /-- Provider-native replay is not the trace and does not grant execution.
-    The adapter captures ordered wire items before dispatch. A separate
-    receipt ledger authorizes pairing, including an explicit unknown result.
-    The route key binds the wire, model, endpoint and current credential scope. -/
+    The adapter captures ordered wire items before dispatch, for tool-call
+    turns and for plain assistant replies alike. Provider-required reasoning
+    fields (Chat Completions `reasoning_content`, Messages `thinking` blocks
+    with signatures, Responses `reasoning` items) live inside those wire items
+    and replay verbatim; omitting them from a tool-bearing request is invalid.
+    A separate receipt ledger authorizes pairing, including an explicit
+    unknown result. The route key binds the wire, model, endpoint and current
+    credential scope. -/
 structure AssistantSelection (Wire : Type) where
   request : Request
   actor : Actor

@@ -611,6 +611,15 @@ fn ask_config(
         && native.as_ref().is_ok_and(|calls| !calls.is_empty())
     {
         *i.assistant = captured.clone();
+    } else if let Some(i) = &mut interactive
+        && native.as_ref().is_ok_and(|calls| calls.is_empty())
+    {
+        *i.assistant = crate::assistant_history::Turn::capture_reply(
+            binding.clone(),
+            replay_scope,
+            &paused_search,
+            &value,
+        );
     }
     let validation_error = native.as_ref().err().map(|error| {
         let detail = match trace_calls.first() {
