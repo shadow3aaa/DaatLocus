@@ -145,7 +145,10 @@ impl Provider {
     pub(crate) fn model_wire(&self, model: &Model) -> ProviderWire {
         match (self, self.model_api(model)) {
             (
-                Self::OpenaiCompatible { .. } | Self::OpenCodeZen { .. } | Self::OpenCodeGo { .. },
+                Self::Openai { .. }
+                | Self::OpenaiCompatible { .. }
+                | Self::OpenCodeZen { .. }
+                | Self::OpenCodeGo { .. },
                 ModelApi::Responses,
             ) => ProviderWire::Responses,
             (Self::OpenCodeZen { .. } | Self::OpenCodeGo { .. }, ModelApi::Messages) => {
@@ -207,6 +210,38 @@ impl ModelApi {
     }
 }
 
+/// DL.AgentWebSearch.Choice
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebSearchProvider {
+    #[default]
+    Auto,
+    Off,
+    Native,
+    Exa,
+    Parallel,
+    Tavily,
+    Firecrawl,
+    Tinyfish,
+}
+
+/// DL.AgentWebSearch.Settings
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebSearchSettings {
+    pub provider: WebSearchProvider,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub exa_api_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub parallel_api_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tavily_api_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub firecrawl_api_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tinyfish_api_key: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelDetails {
@@ -237,7 +272,7 @@ pub struct ModelUpdate {
     pub max_completion_tokens: Option<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Model {
     pub provider: String,
@@ -252,17 +287,6 @@ pub struct Model {
 impl ModelDetails {
     fn is_default(&self) -> bool {
         *self == Self::default()
-    }
-}
-impl Default for Model {
-    fn default() -> Self {
-        Self {
-            provider: "openai".into(),
-            model_id: "gpt-4.1".into(),
-            temperature: None,
-            max_completion_tokens: None,
-            details: ModelDetails::default(),
-        }
     }
 }
 impl Model {
@@ -343,19 +367,17 @@ pub struct AppConfig {
     pub auto_title: bool,
     #[serde(skip_serializing_if = "crate::PromptSettings::is_default")]
     pub prompts: crate::PromptSettings,
+    #[serde(default)]
+    pub web_search: WebSearchSettings,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        let provider = Provider::default();
-        let mut model = Model::default();
-        let reference = crate::model_discovery::bundled_model(&provider, &model.model_id);
-        model.initialize_request_options(&provider, reference.max_output_tokens);
         Self {
             locale: Locale::ZhCn,
-            providers: BTreeMap::from([("openai".into(), provider)]),
-            models: BTreeMap::from([("default".into(), model)]),
-            main_model: "default".into(),
+            providers: BTreeMap::new(),
+            models: BTreeMap::new(),
+            main_model: String::new(),
             fast_model: None,
             fast_reasoning: None,
             worker_model: None,
@@ -363,6 +385,7 @@ impl Default for AppConfig {
             chat_reasoning: None,
             auto_title: true,
             prompts: Default::default(),
+            web_search: Default::default(),
         }
     }
 }
@@ -388,6 +411,7 @@ impl AppConfig {
             initialized_request_options,
             config: mut c,
         } = toml::from_str(&fs::read_to_string(path)?)?;
+        let migrated = c.remove_legacy_default_seed();
         if !explicit_model_parameters {
             for model in c.models.values_mut() {
                 if model.temperature == Some(1.0) && model.max_completion_tokens == Some(8192) {
@@ -406,9 +430,42 @@ impl AppConfig {
                     model.initialize_request_options(provider, reference.max_output_tokens);
                 }
             }
+        }
+        if migrated || !initialized_request_options {
             c.save(dir)?;
         }
         Ok(c)
+    }
+
+    /// Earlier builds seeded a keyless `openai` provider and `gpt-4.1` model.
+    /// The adapter contract has no hidden default model, so drop exactly that
+    /// untouched seed and leave every user-configured provider or model alone.
+    fn remove_legacy_default_seed(&mut self) -> bool {
+        let seeded = self.providers.get("openai").is_some_and(|provider| {
+            matches!(
+                provider,
+                Provider::Openai { api_key, base_url } if api_key.is_empty() && base_url.is_none()
+            )
+        }) && self
+            .models
+            .get("default")
+            .is_some_and(|model| model.provider == "openai" && model.model_id == "gpt-4.1");
+        if !seeded {
+            return false;
+        }
+        self.models.remove("default");
+        if !self.models.values().any(|model| model.provider == "openai") {
+            self.providers.remove("openai");
+        }
+        if self.configured_model(&self.main_model).is_none() {
+            self.main_model = self
+                .models
+                .iter()
+                .find(|(_, model)| self.providers.contains_key(&model.provider))
+                .map(|(key, _)| key.clone())
+                .unwrap_or_default();
+        }
+        true
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
         #[derive(Serialize)]
@@ -537,7 +594,10 @@ impl AppConfig {
                     && update.details.opencode_preset.is_none()
                     && (update.details.api == ModelApi::ChatCompletions
                         || (update.details.api == ModelApi::Responses
-                            && matches!(source, Provider::OpenaiCompatible { .. })))),
+                            && matches!(
+                                source,
+                                Provider::Openai { .. } | Provider::OpenaiCompatible { .. }
+                            )))),
             "this provider does not accept a model API override"
         );
         update
@@ -549,6 +609,7 @@ impl AppConfig {
         Ok(())
     }
     pub fn validate(&self) -> Result<()> {
+        crate::web_search::validate_settings(&self.web_search)?;
         if self.models.is_empty() {
             return Ok(());
         }

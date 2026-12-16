@@ -411,6 +411,6 @@ theorem verified : Contract :=
     AgentAutoReview.verified, AgentWorkerDeletion.verified,
     AgentTool.verified, AgentTool.Bash.verified, AgentMcp.verified, AgentMcp.StdioHost.verified, AgentMcp.StreamableHttp.verified,
      AgentMcp.WorkerNative.verified, AgentGithub.verified, AgentGithub.NativeIngress.verified, AgentGithubRead.verified,
-     AgentGithubWrite.verified, Terminal.verified⟩
+     AgentGithubWrite.verified, AgentWebFetch.verified, AgentWebSearch.verified, Terminal.verified⟩
 
 end DL.SuperAgent

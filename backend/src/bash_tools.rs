@@ -6,6 +6,7 @@ use crate::{
     kernel::{Call, Turn},
     mcp, runner,
     store::Store,
+    web_fetch, web_search,
 };
 use anyhow::{Context, Result, ensure};
 use daat_locus_bash::tool_port::{self, Frame, Operation, PipeEnds, Reader, Reply};
@@ -59,6 +60,8 @@ const MCP_HELP: &str = "mcp status | reconnect | remove | add -\n\
 
 pub(crate) struct Catalog {
     pub mcp: Vec<mcp::WorkerOffer>,
+    pub webfetch: bool,
+    pub websearch: Option<web_search::ThirdParty>,
     pub mcp_config: bool,
     pub github: Vec<github::read::ReadTarget>,
     pub github_account: Option<String>,
@@ -73,8 +76,17 @@ pub(crate) fn available(
     r: &Request,
     t: Turn,
 ) -> Result<Catalog> {
+    let eligible = !r.children.is_empty();
+    let websearch = s
+        .config
+        .execution_model(eligible)
+        .and_then(|(provider, model)| {
+            web_search::selection_for(&s.config.web_search, provider, model, eligible).command
+        });
     Ok(Catalog {
         mcp: mcp.worker_offers(s, s.generation, r, t),
+        webfetch: true,
+        websearch,
         mcp_config: mcp.has_settings(),
         github: github.read_offers(s, r, t.actor)?,
         github_account: github.account_read_offer(s, r, t)?,
@@ -85,6 +97,8 @@ pub(crate) fn available(
 
 pub(crate) fn offered(o: &Catalog) -> bool {
     !o.mcp.is_empty()
+        || o.webfetch
+        || o.websearch.is_some()
         || o.mcp_config
         || !o.github.is_empty()
         || o.github_account.is_some()
@@ -196,6 +210,8 @@ enum Pending {
     Github(github::read::Pending),
     GithubWrite(mpsc::Receiver<(Value, bool)>),
     Mcp(McpCorrelation),
+    Fetch(mpsc::Receiver<std::result::Result<Value, String>>),
+    Search(mpsc::Receiver<std::result::Result<Value, String>>),
 }
 
 impl Port {
@@ -251,6 +267,12 @@ impl Port {
             .cloned()
             .collect();
         names.push("tools".into());
+        if self.offers.webfetch {
+            names.push(web_fetch::ALIAS.into());
+        }
+        if self.offers.websearch.is_some() {
+            names.push(web_search::ALIAS.into());
+        }
         if self.offers.mcp_config {
             names.push("mcp".into());
         }
@@ -372,7 +394,16 @@ impl Port {
                                 .map(|def| {
                                     (def.alias.clone(), def.mcp.as_ref().map(|o| o.name.clone()))
                                 })
-                                .unwrap_or_else(|| ("bash".into(), None));
+                                .unwrap_or_else(|| {
+                                    let alias = if name == web_fetch::ALIAS {
+                                        web_fetch::ALIAS.into()
+                                    } else if name == web_search::ALIAS {
+                                        web_search::ALIAS.into()
+                                    } else {
+                                        "bash".into()
+                                    };
+                                    (alias, None)
+                                });
                             self.begin(
                                 s,
                                 id,
@@ -437,6 +468,24 @@ impl Port {
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => Some(github::write::unknown(None)),
                 },
+                Pending::Fetch(rx) => match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Ok(Ok(value)) => Some((value, false)),
+                    Ok(Err(error)) => Some((json!({"error": error}), true)),
+                    Err(mpsc::TryRecvError::Disconnected) => Some((
+                        json!({"error": "Web fetch worker stopped before returning a result"}),
+                        true,
+                    )),
+                },
+                Pending::Search(rx) => match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Ok(Ok(value)) => Some((value, false)),
+                    Ok(Err(error)) => Some((json!({"error": error}), true)),
+                    Err(mpsc::TryRecvError::Disconnected) => Some((
+                        json!({"error": "Web search worker stopped before returning a result"}),
+                        true,
+                    )),
+                },
             };
             if let Some((value, error)) = outcome {
                 self.pending.remove(&id);
@@ -465,6 +514,62 @@ impl Port {
         mut argv: &[String],
         input: Option<&str>,
     ) -> Result<()> {
+        if name == web_fetch::ALIAS && self.offers.webfetch {
+            if argv.is_empty() || argv == ["--help"] {
+                self.begin(
+                    s,
+                    id,
+                    web_fetch::ALIAS,
+                    None,
+                    &json!({"cmd":"webfetch --help"}),
+                )?;
+                self.settle(s, id, &json!({"output":web_fetch::HELP}), false)?;
+                return self.reply(id, web_fetch::HELP.into(), false);
+            }
+            let request = web_fetch::parse_args(argv, input)?;
+            let arguments = request.json();
+            self.begin(s, id, web_fetch::ALIAS, None, &arguments)?;
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("dl-webfetch".into())
+                .spawn(move || {
+                    let _ = tx.send(web_fetch::run(&request));
+                })?;
+            self.pending.insert(id, Pending::Fetch(rx));
+            return Ok(());
+        }
+        if name == web_search::ALIAS
+            && let Some(provider) = self.offers.websearch
+        {
+            if argv.is_empty() || argv == ["--help"] {
+                self.begin(
+                    s,
+                    id,
+                    web_search::ALIAS,
+                    None,
+                    &json!({"cmd": "websearch --help"}),
+                )?;
+                self.settle(s, id, &json!({"output": web_search::HELP}), false)?;
+                return self.reply(id, web_search::HELP.into(), false);
+            }
+            let query = web_search::parse_query(argv)?;
+            let key = web_search::configured_key(&s.config.web_search, provider)?;
+            self.begin(
+                s,
+                id,
+                web_search::ALIAS,
+                None,
+                &json!({"query": query, "provider": provider.id()}),
+            )?;
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("dl-websearch".into())
+                .spawn(move || {
+                    let _ = tx.send(web_search::run(provider, &key, &query));
+                })?;
+            self.pending.insert(id, Pending::Search(rx));
+            return Ok(());
+        }
         if name == "tools" {
             let result = self.search(argv)?;
             self.begin(
@@ -593,6 +698,14 @@ impl Port {
             .definitions
             .iter()
             .map(|(name, def)| (name.as_str(), def.description.as_str()))
+            .chain(self.offers.webfetch.then_some((
+                web_fetch::ALIAS,
+                "Fetch an http(s) URL as Markdown, text, or raw HTML",
+            )))
+            .chain(self.offers.websearch.is_some().then_some((
+                web_search::ALIAS,
+                "Search the web with the configured search provider",
+            )))
             .chain(self.offers.mcp_config.then_some((
                 "mcp",
                 "Add, configure, reconnect or remove the app-wide MCP server",

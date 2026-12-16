@@ -44,10 +44,13 @@ pub use terminal::AndroidTerminalOptions;
 mod threads;
 pub mod timer;
 mod user_profile;
+mod web_fetch;
+mod web_search;
 
 use anyhow::{Context, Result, ensure};
 pub use config::{
     AppConfig, Locale, Model, ModelApi, ModelDetails, ModelUpdate, Provider, ReasoningBudget,
+    WebSearchProvider, WebSearchSettings,
 };
 pub use fork::{ForkPoint, InheritedTurn};
 pub use frontend_settings::{FrontendSettings, FrontendSettingsUpdate, ThemeMode};

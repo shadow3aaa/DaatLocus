@@ -21,6 +21,8 @@ import DL.AgentDispatchOutbox
 import DL.AgentNoticeOutbox
 import DL.AgentGithubRead
 import DL.AgentGithubWrite
+import DL.AgentWebFetch
+import DL.AgentWebSearch
 import DL.AgentPermission
 import DL.AgentAutoReview
 import DL.AgentWorkerDeletion
@@ -75,6 +77,8 @@ structure Contract : Prop where
   githubIngress : AgentGithub.NativeIngress.Contract
   githubRead : AgentGithubRead.Contract
   githubWrite : AgentGithubWrite.Contract
+  webFetch : AgentWebFetch.Contract
+  webSearch : AgentWebSearch.Contract
   terminal : ∀ port, Sandbox.FeatureSpec port → CommandRuntime.FeatureSpec → Terminal.FeatureSpec port
 
 end DL.SuperAgent

@@ -27,7 +27,7 @@ def isOpenCode : Native.ProviderKind → Bool
 
 def selectableAPI (kind : Native.ProviderKind) (api : ModelAPI) : Bool :=
   isOpenCode kind || (match kind, api with
-    | .openAICompatible, .responses | _, .chatCompletions => true
+    | .openAICompatible, .responses | .openAI, .responses | _, .chatCompletions => true
     | _, _ => false)
 
 /-- Manual choice, reported API for the same catalog/model, then the bundled
@@ -39,7 +39,8 @@ def nativeAPI (manual reported bundled : Option ModelAPI) : ModelAPI :=
 /-- Selecting the wire never changes the provider's credential realm. -/
 def modelRoute (kind : Native.ProviderKind) (api : ModelAPI) : Wire × Option Realm :=
   match kind, api with
-  | .openAICompatible, .responses | .openCodeZen, .responses | .openCodeGo, .responses =>
+  | .openAI, .responses | .openAICompatible, .responses | .openCodeZen, .responses
+  | .openCodeGo, .responses =>
     (.responses, (route kind).2)
   | .openCodeZen, .messages | .openCodeGo, .messages => (.messages, (route kind).2)
   | _, _ => route kind
@@ -48,7 +49,8 @@ theorem modelRouteKeepsRealm (kind : Native.ProviderKind) (api : ModelAPI) :
     (modelRoute kind api).2 = (route kind).2 := by cases kind <;> cases api <;> rfl
 
 theorem onlyCompatibleSelects {kind : Native.ProviderKind} (api : ModelAPI)
-    (fixed : kind ≠ .openAICompatible) (other : isOpenCode kind = false) :
+    (fixed : kind ≠ .openAICompatible) (direct : kind ≠ .openAI)
+    (other : isOpenCode kind = false) :
     modelRoute kind api = route kind := by
   cases kind <;> cases api <;> simp_all [isOpenCode, modelRoute]
 

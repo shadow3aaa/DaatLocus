@@ -28,6 +28,7 @@ impl Turn {
         scope: [u8; 32],
         call_id: String,
         alias: String,
+        prefix: &[Value],
         response: &Value,
     ) -> Option<Self> {
         let items = match binding.wire {
@@ -46,17 +47,26 @@ impl Turn {
                 vec![message]
             }
             ProviderWire::Messages => {
+                let mut items = prefix.to_vec();
                 let content = response["content"]
                     .as_array()?
                     .iter()
                     .filter(|block| {
                         matches!(
                             block["type"].as_str(),
-                            Some("thinking" | "redacted_thinking" | "text" | "tool_use")
+                            Some(
+                                "thinking"
+                                    | "redacted_thinking"
+                                    | "text"
+                                    | "tool_use"
+                                    | "server_tool_use"
+                                    | "web_search_tool_result"
+                            )
                         )
                     })
                     .collect::<Vec<_>>();
-                vec![json!({"role":"assistant","content":content})]
+                items.push(json!({"role":"assistant","content":content}));
+                items
             }
             ProviderWire::Responses | ProviderWire::CodexEvents => response["output"]
                 .as_array()?
@@ -64,7 +74,7 @@ impl Turn {
                 .filter(|item| {
                     matches!(
                         item["type"].as_str(),
-                        Some("reasoning" | "message" | "function_call")
+                        Some("reasoning" | "message" | "function_call" | "web_search_call")
                     )
                 })
                 .cloned()
@@ -96,9 +106,8 @@ impl Turn {
                 .collect(),
             ProviderWire::Messages => self
                 .items
-                .first()
-                .and_then(|m| m["content"].as_array())
-                .into_iter()
+                .iter()
+                .filter_map(|message| message["content"].as_array())
                 .flatten()
                 .filter(|item| item["type"] == "tool_use")
                 .filter_map(|call| Some((call["id"].as_str()?, call["name"].as_str()?)))
@@ -146,9 +155,9 @@ impl Turn {
                 }
             }
             ProviderWire::Messages => {
-                for call in items[0]["content"]
-                    .as_array_mut()
-                    .into_iter()
+                for call in items
+                    .iter_mut()
+                    .filter_map(|message| message["content"].as_array_mut())
                     .flatten()
                     .filter(|item| {
                         item["type"] == "tool_use" && item["id"].as_str().is_some_and(&scrub)
