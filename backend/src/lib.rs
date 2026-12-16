@@ -1213,14 +1213,12 @@ impl Backend {
                 || s.next_router_local(None).is_ok_and(|head| head.is_some())
                 || s.feed_len().is_ok_and(|n| self.cursor < n)
                 || s.kernel.queues.iter().any(|(actor, q)| {
-                    q.active.is_some()
-                        || (s.kernel.online()
-                            && q.pending()
-                            && (s.kernel.workers.contains_key(actor) || s.active_session(*actor)))
+                    s.active_actor(*actor)
+                        && (q.active.is_some() || (s.kernel.online() && q.pending()))
                 })
                 || (s.kernel.online()
                     && s.kernel.jobs.iter().any(|(r, j)| {
-                        (!r.children.is_empty() || s.active_session(r.core))
+                        s.active_session(r.core)
                             && match &j.phase {
                                 Phase::Running => true,
                                 Phase::Waiting(why) => j

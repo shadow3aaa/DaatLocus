@@ -2196,13 +2196,15 @@ impl Runner {
             return Ok(());
         }
         let owns = s.kernel.owns(&i.r, i.t);
-        let live_core = !i.r.children.is_empty()
-            || (s.active_session(i.r.core)
-                && s.kernel.online()
-                && s.kernel
-                    .jobs
-                    .get(&i.r)
-                    .is_some_and(|job| job.phase == Phase::Running));
+        // DL.AgentPump.ownsCore / DL.AgentCompletion.schedulable: an archived
+        // Session releases its turns instead of scheduling further model work.
+        let live_core = s.active_session(i.r.core)
+            && (!i.r.children.is_empty()
+                || (s.kernel.online()
+                    && s.kernel
+                        .jobs
+                        .get(&i.r)
+                        .is_some_and(|job| job.phase == Phase::Running)));
         if let Some(ticket) = i.worker_mail.as_deref().copied() {
             match s.finish_worker_task_mail(ticket, &i.r, i.t, i.worker_mail_usable) {
                 Ok(acknowledged) => {
@@ -2466,38 +2468,48 @@ impl Runner {
         if !s.kernel.online() {
             return Ok(());
         }
-        let wakes = s
-            .kernel
-            .jobs
-            .iter()
-            .filter_map(|(r, j)| {
-                if (r.children.is_empty() && !s.active_session(r.core))
-                    || (!r.children.is_empty() && s.kernel.workers.get(&j.actor) != Some(&r.core))
-                {
-                    return None;
-                }
-                let cause = match &j.phase {
-                    Phase::Running
-                        if !s.kernel.queues[&j.actor]
-                            .active
-                            .is_some_and(|t| s.kernel.owns(r, t)) =>
-                    {
-                        Cause::Interrupted
-                    }
-                    Phase::Waiting(why) => Cause::Signal(j.wait.as_ref()?.0, why.clone()),
-                    _ => return None,
-                };
-                let e = Event::Wake(
-                    r.clone(),
-                    j.actor,
-                    j.slot,
-                    s.kernel.queues[&j.actor].tail(),
-                    cause,
-                );
-                s.kernel.allows(&e, &s.boundary()).then_some(e)
-            })
-            .next();
-        if let Some(e) = wakes {
+        // DL.AgentCompletion.notify + ActorBoundary.ready: every live mailbox
+        // completion must wake its waiting root, regardless of job order or
+        // interrupted jobs in other Sessions. Drain all currently enabled wakes
+        // before selecting the next Actor tick.
+        loop {
+            let wake = {
+                let boundary = s.boundary();
+                s.kernel
+                    .jobs
+                    .iter()
+                    .filter_map(|(r, j)| {
+                        // DL.AgentCompletion.schedulable: archived Sessions and
+                        // their Workers are not scheduled.
+                        if !s.active_session(r.core)
+                            || (!r.children.is_empty()
+                                && s.kernel.workers.get(&j.actor) != Some(&r.core))
+                        {
+                            return None;
+                        }
+                        let cause = match &j.phase {
+                            Phase::Running
+                                if !s.kernel.queues[&j.actor]
+                                    .active
+                                    .is_some_and(|t| s.kernel.owns(r, t)) =>
+                            {
+                                Cause::Interrupted
+                            }
+                            Phase::Waiting(why) => Cause::Signal(j.wait.as_ref()?.0, why.clone()),
+                            _ => return None,
+                        };
+                        let e = Event::Wake(
+                            r.clone(),
+                            j.actor,
+                            j.slot,
+                            s.kernel.queues[&j.actor].tail(),
+                            cause,
+                        );
+                        s.kernel.allows(&e, &boundary).then_some(e)
+                    })
+                    .next()
+            };
+            let Some(e) = wake else { break };
             s.dispatch(g, e)?;
         }
         // Freeze each finite round: newly arriving Actors cannot extend it indefinitely.
@@ -2507,9 +2519,7 @@ impl Runner {
                     .queues
                     .iter()
                     .filter(|(a, q)| {
-                        q.pending()
-                            && !self.mailbox.holds(**a, g)
-                            && (s.kernel.workers.contains_key(a) || s.active_session(**a))
+                        q.pending() && !self.mailbox.holds(**a, g) && s.active_actor(**a)
                     })
                     .map(|(a, _)| *a),
             );
@@ -2517,7 +2527,7 @@ impl Runner {
         if let Some(a) = self.round.pop_front() {
             if !s.kernel.queues.get(&a).is_some_and(Queue::pending)
                 || self.mailbox.holds(a, g)
-                || (!s.kernel.workers.contains_key(&a) && !s.active_session(a))
+                || !s.active_actor(a)
             {
                 return Ok(());
             }

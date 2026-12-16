@@ -668,6 +668,12 @@ impl Store {
             .is_some_and(|s| s.status == SessionStatus::Active)
     }
 
+    /// DL.AgentCompletion.actorActive: a Worker queue follows its Core
+    /// Session's status. Archived Sessions schedule neither roots nor Workers.
+    pub(crate) fn active_actor(&self, actor: Actor) -> bool {
+        self.active_session(self.kernel.workers.get(&actor).copied().unwrap_or(actor))
+    }
+
     pub(crate) fn mcp_db(&self) -> &Connection {
         &self.db
     }

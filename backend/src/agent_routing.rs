@@ -584,6 +584,8 @@ pub(crate) fn stage_owner_ingress(
             (request, body)
         }
         crate::Event::Publish(request, _, crate::Notice::Result(outcome), turn) => {
+            // DL.AgentCompletion.notify: direct-child completion becomes scoped
+            // Router mailbox mail even though the main Router turn has ended.
             return stage_child_wake(tx, kernel, request, turn.actor, position, outcome);
         }
         crate::Event::CancelAck(request) => {
@@ -600,6 +602,7 @@ pub(crate) fn stage_owner_ingress(
             return Ok(());
         }
         crate::Event::Cancel(request) if request.children.is_empty() => {
+            // DL.AgentCompletion.cancelRoot: cancelling a root drops its scoped mail.
             tx.execute(
                 "DELETE FROM agent_router_queue WHERE core=?1 AND request_key=?2",
                 params![request.core, request.key],
@@ -659,6 +662,10 @@ pub(crate) fn stage_owner_ingress(
     Ok(())
 }
 
+/// DL.AgentCompletion.notify / directParent / eligibleParent / completionTrigger:
+/// a direct child of a live interactive root reports its result or cancellation
+/// as Worker mailbox mail for that root. Duplicate source keys are ignored by
+/// `AgentRouting.ingest`, so notification is idempotent.
 fn stage_child_wake(
     db: &Connection,
     kernel: &Kernel,
@@ -1330,6 +1337,8 @@ pub(crate) fn core_capture_current(db: &Connection, core: Actor, epoch: u64) -> 
     )?)
 }
 
+/// DL.AgentCompletion.mailFor: pending mailbox mail matches either a global row
+/// (`request_key IS NULL`) or mail scoped to this root request key.
 pub(crate) fn has_pending(db: &Connection, request: &Request) -> Result<bool> {
     Ok(db
         .prepare_cached(
