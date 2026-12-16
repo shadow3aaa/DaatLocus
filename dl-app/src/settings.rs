@@ -122,7 +122,13 @@ impl Category {
             Self::General => &[Page::Appearance, Page::ChatDisplay],
             Self::User => &[Page::Profile, Page::Connections],
             Self::Models => &[Page::Defaults, Page::Providers],
-            Self::Agent => &[Page::Prompts, Page::Search, Page::Notes, Page::Mcp],
+            Self::Agent => &[
+                Page::Prompts,
+                Page::Search,
+                Page::SearchProviders,
+                Page::Notes,
+                Page::Mcp,
+            ],
             Self::Automations => &[],
         }
     }
@@ -138,6 +144,7 @@ enum Page {
     Providers,
     Prompts,
     Search,
+    SearchProviders,
     Notes,
     Mcp,
 }
@@ -153,6 +160,7 @@ impl Page {
             Self::Providers => "settings-providers",
             Self::Prompts => "settings-system-prompts",
             Self::Search => "settings-web-search",
+            Self::SearchProviders => "settings-web-search-providers",
             Self::Notes => "settings-notes",
             Self::Mcp => "settings-mcp-tools",
         }
@@ -168,6 +176,7 @@ impl Page {
             Self::Providers => outlined::DNS_SVG,
             Self::Prompts => outlined::TERMINAL_SVG,
             Self::Search => filled::SEARCH_SVG,
+            Self::SearchProviders => outlined::DNS_SVG,
             Self::Notes => outlined::EDIT_NOTE_SVG,
             Self::Mcp => outlined::EXTENSION_SVG,
         }
@@ -232,6 +241,9 @@ fn settings_subpage(category: Category, page: Page) {
                 }
                 Page::Search => {
                     web_search_settings::content();
+                }
+                Page::SearchProviders => {
+                    web_search_settings::providers_content();
                 }
                 Page::Notes => {
                     session_settings::notes_content();
