@@ -218,6 +218,7 @@ providers-cleared = All providers cleared
 providers-add-title = Add a provider
 providers-openai-compatible = OpenAI compatible
 providers-anthropic-compatible = Anthropic compatible
+providers-gemini-compatible = Gemini compatible
 providers-empty = No providers yet
 providers-no-results = No matching providers
 providers-load-error = Could not load providers

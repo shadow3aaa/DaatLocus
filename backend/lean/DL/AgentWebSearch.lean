@@ -26,7 +26,7 @@ def nativeForm (wire : Wire) : NativeForm :=
   match wire with
   | .messages => .messages
   | .responses | .codexEvents => .responses
-  | .chatCompletions => .unsupported
+  | .chatCompletions | .gemini => .unsupported
 
 /-- OpenCode's hosted gateways execute hosted search only on upstream model
     families that support it. Other models accept or silently drop the tool, so
@@ -37,7 +37,7 @@ def nativeModelAllowed (kind : ProviderKind) (wire : Wire) (modelId : String) : 
     match wire with
     | .messages => modelId.startsWith "claude-"
     | .responses => modelId.startsWith "gpt-" || modelId.startsWith "grok-"
-    | .chatCompletions | .codexEvents => false
+    | .chatCompletions | .codexEvents | .gemini => false
   | _ => true
 
 def nativeSupported (kind : ProviderKind) (wire : Wire) (modelId : String) : Bool :=
@@ -220,6 +220,9 @@ theorem gatewayNotAutoNative : officialHost "opencode.ai" = false := by
 theorem goKimiNativeUnsupported :
     nativeSupported .openCodeGo .chatCompletions "kimi-k3" = false := by
   native_decide
+
+theorem geminiNoNative :
+    nativeSupported .gemini .gemini "gemini-4-neon" = false := rfl
 
 theorem ineligibleNoSearch (settings : Settings) (kind : ProviderKind) (wire : Wire)
     (modelId : String) (official : Bool) :
@@ -408,6 +411,7 @@ structure Contract : Prop where
   goQwenNativeRejected : nativeSupported .openCodeGo .messages "qwen3.8-max" = false
   gatewayNotAutoNative : officialHost "opencode.ai" = false
   goKimiNativeUnsupported : nativeSupported .openCodeGo .chatCompletions "kimi-k3" = false
+  geminiNoNative : nativeSupported .gemini .gemini "gemini-4-neon" = false
   ineligibleNoSearch : ∀ settings kind wire modelId official,
     select settings kind wire modelId official false = {}
   offNoSearch : ∀ settings kind wire modelId official,
@@ -460,6 +464,7 @@ theorem verified : Contract where
   goQwenNativeRejected := goQwenNativeRejected
   gatewayNotAutoNative := gatewayNotAutoNative
   goKimiNativeUnsupported := goKimiNativeUnsupported
+  geminiNoNative := geminiNoNative
   ineligibleNoSearch := ineligibleNoSearch
   offNoSearch := offNoSearch
   autoNativeFirst := autoNativeFirst

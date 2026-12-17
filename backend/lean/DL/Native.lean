@@ -11,6 +11,7 @@ inductive ProviderKind where
   | codexApiKey
   | openCodeZen
   | openCodeGo
+  | gemini
   deriving DecidableEq
 
 /-- Provider credentials and model discovery are external

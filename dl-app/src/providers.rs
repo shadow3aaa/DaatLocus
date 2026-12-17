@@ -67,6 +67,7 @@ enum Kind {
     OpenAi,
     Compatible,
     Anthropic,
+    Gemini,
     Copilot,
     LegacyCodexKey,
     Codex,
@@ -76,10 +77,11 @@ enum Kind {
 
 impl Kind {
     // Keep legacy API-key configurations editable, but don't offer them for new providers.
-    const ADDABLE: [Self; 7] = [
+    const ADDABLE: [Self; 8] = [
         Self::OpenAi,
         Self::Compatible,
         Self::Anthropic,
+        Self::Gemini,
         Self::Copilot,
         Self::Codex,
         Self::Zen,
@@ -91,6 +93,7 @@ impl Kind {
             Self::OpenAi => "OpenAI".into(),
             Self::Compatible => I18N.text("providers-openai-compatible"),
             Self::Anthropic => I18N.text("providers-anthropic-compatible"),
+            Self::Gemini => I18N.text("providers-gemini-compatible"),
             Self::Copilot => "GitHub Copilot".into(),
             Self::LegacyCodexKey | Self::Codex => "Codex".into(),
             Self::Zen => "OpenCode Zen".into(),
@@ -115,7 +118,7 @@ impl Kind {
         }
     }
     fn requires_url(self) -> bool {
-        matches!(self, Self::Compatible | Self::Anthropic)
+        matches!(self, Self::Compatible | Self::Anthropic | Self::Gemini)
     }
 }
 
@@ -125,6 +128,7 @@ impl From<&Provider> for Kind {
             Provider::Openai { .. } => Self::OpenAi,
             Provider::OpenaiCompatible { .. } => Self::Compatible,
             Provider::AnthropicCompatible { .. } => Self::Anthropic,
+            Provider::GeminiCompatible { .. } => Self::Gemini,
             Provider::GithubCopilot { .. } => Self::Copilot,
             Provider::Codex {
                 api_key: Some(_), ..
@@ -175,7 +179,8 @@ impl Draft {
                 ..
             } => base_url.as_deref(),
             Provider::OpenaiCompatible { base_url, .. }
-            | Provider::AnthropicCompatible { base_url, .. } => Some(base_url.as_str()),
+            | Provider::AnthropicCompatible { base_url, .. }
+            | Provider::GeminiCompatible { base_url, .. } => Some(base_url.as_str()),
             _ => None,
         };
         Some(Self {
@@ -210,6 +215,10 @@ impl Draft {
                 api_key: key,
             },
             Kind::Anthropic => Provider::AnthropicCompatible {
+                base_url: base,
+                api_key: key,
+            },
+            Kind::Gemini => Provider::GeminiCompatible {
                 base_url: base,
                 api_key: key,
             },
@@ -1043,6 +1052,11 @@ fn provider_type_mark(kind: Kind, size: Option<Dp>) {
         }
         Kind::Copilot => (COPILOT_SVG, foreground, TintMode::Solid),
         Kind::Anthropic => (CLAUDE_SVG, Color::WHITE, TintMode::Multiply),
+        Kind::Gemini => (
+            crate::res::model_marks::GEMINI_PNG,
+            Color::WHITE,
+            TintMode::Multiply,
+        ),
         Kind::Zen | Kind::Go => {
             let asset = if background.r < foreground.r {
                 OPENCODE_DARK_SVG

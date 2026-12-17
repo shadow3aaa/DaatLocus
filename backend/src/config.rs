@@ -49,6 +49,10 @@ pub enum Provider {
         base_url: String,
         api_key: String,
     },
+    GeminiCompatible {
+        base_url: String,
+        api_key: String,
+    },
     GithubCopilot {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         github_token: String,
@@ -82,7 +86,8 @@ impl Provider {
                 .clone()
                 .unwrap_or_else(|| "https://api.openai.com/v1".into()),
             Self::OpenaiCompatible { base_url, .. }
-            | Self::AnthropicCompatible { base_url, .. } => base_url.clone(),
+            | Self::AnthropicCompatible { base_url, .. }
+            | Self::GeminiCompatible { base_url, .. } => base_url.clone(),
             Self::GithubCopilot { .. } => crate::provider_auth::COPILOT_DEFAULT_BASE.into(),
             Self::Codex { api_key: None, .. } => "https://chatgpt.com/backend-api/codex".into(),
             Self::Codex { base_url, .. } => base_url
@@ -96,7 +101,8 @@ impl Provider {
         match self {
             Self::Openai { api_key, .. }
             | Self::OpenaiCompatible { api_key, .. }
-            | Self::AnthropicCompatible { api_key, .. } => Some(api_key.clone()),
+            | Self::AnthropicCompatible { api_key, .. }
+            | Self::GeminiCompatible { api_key, .. } => Some(api_key.clone()),
             Self::Codex { api_key, .. } => api_key.clone(),
             Self::GithubCopilot { github_token, .. } => Some(github_token.clone()),
             Self::OpenCodeZen { .. } | Self::OpenCodeGo { .. } => None,
@@ -111,6 +117,7 @@ impl Provider {
             Self::Openai { .. } => ProviderKind::Openai,
             Self::OpenaiCompatible { .. } => ProviderKind::OpenaiCompatible,
             Self::AnthropicCompatible { .. } => ProviderKind::Anthropic,
+            Self::GeminiCompatible { .. } => ProviderKind::Gemini,
             Self::GithubCopilot { .. } => ProviderKind::GithubCopilot,
             Self::Codex {
                 api_key: Some(_), ..
@@ -162,7 +169,15 @@ impl Provider {
         &self,
         wire: ProviderWire,
         resolved_base: Option<&str>,
+        model_id: &str,
+        streamed: bool,
     ) -> Option<String> {
+        if wire == ProviderWire::Gemini {
+            let configured = resolved_base
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.base_url());
+            return crate::provider_auth::gemini_endpoint(&configured, model_id, streamed);
+        }
         let configured = if let Some(plan) = self.open_code_plan() {
             let plan = if plan == "go" { "/go" } else { "" };
             let family = if wire == ProviderWire::Messages {
@@ -186,6 +201,7 @@ impl Provider {
             }
             ProviderWire::ChatCompletions => format!("{base}/chat/completions"),
             ProviderWire::Responses | ProviderWire::CodexEvents => format!("{base}/responses"),
+            ProviderWire::Gemini => return None,
         })
     }
 }
@@ -636,6 +652,7 @@ impl AppConfig {
             Provider::Openai { .. } => Ok("openai"),
             Provider::OpenaiCompatible { .. } => Ok("openai-compatible"),
             Provider::AnthropicCompatible { .. } => Ok("anthropic"),
+            Provider::GeminiCompatible { .. } => Ok("gemini"),
             Provider::GithubCopilot { .. } => Ok("github-copilot"),
             Provider::Codex {
                 api_key: Some(_), ..
@@ -741,6 +758,10 @@ impl AppConfig {
     ) {
         let p = match kind {
             "anthropic" => Provider::AnthropicCompatible {
+                base_url: base,
+                api_key: key,
+            },
+            "gemini" => Provider::GeminiCompatible {
                 base_url: base,
                 api_key: key,
             },

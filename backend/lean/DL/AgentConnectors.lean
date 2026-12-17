@@ -530,7 +530,7 @@ def resume : Status → Resume
   | .unknown => .outcomeUnknown
   | .settled => .returnReceipt
 
-inductive Wire where | chatCompletions | messages | responses | codexEvents
+inductive Wire where | chatCompletions | messages | responses | codexEvents | gemini
   deriving DecidableEq
 
 /-- Correlation IDs are all from decoded Provider calls, never MCP RPC IDs.

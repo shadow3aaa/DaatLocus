@@ -600,6 +600,7 @@ impl Backend {
             "openai" => AuthProviderKind::Openai,
             "openai-compatible" => AuthProviderKind::OpenaiCompatible,
             "anthropic" => AuthProviderKind::Anthropic,
+            "gemini" => AuthProviderKind::Gemini,
             "github-copilot" => AuthProviderKind::GithubCopilot,
             "codex-api-key" => AuthProviderKind::CodexApiKey,
             "codex" => AuthProviderKind::Codex,

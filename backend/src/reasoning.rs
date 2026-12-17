@@ -191,6 +191,9 @@ impl Profile {
     pub(crate) fn for_model(provider: &Provider, model: &Model) -> Self {
         use ProviderWire::*;
         let wire = provider.model_wire(model);
+        if wire == ProviderWire::Gemini {
+            return Self::default();
+        }
         let id = model.model_id.as_str();
         let entries = catalog();
         let (adapter, metadata) = if let Some(scope) = scope(provider) {
@@ -254,6 +257,7 @@ impl Profile {
                 ChatCompletions if !router => "reasoning_effort",
                 ChatCompletions | Responses | CodexEvents => "reasoning.effort",
                 Messages => "output_config.effort",
+                Gemini => "generationConfig.thinkingConfig.thinkingLevel",
             });
         Self {
             efforts: metadata.efforts,

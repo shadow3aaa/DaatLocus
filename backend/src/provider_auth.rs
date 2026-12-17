@@ -22,6 +22,7 @@ pub enum ProviderWire {
     Messages,
     Responses,
     CodexEvents,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub enum ProviderKind {
     CodexApiKey,
     OpenCodeZen,
     OpenCodeGo,
+    Gemini,
 }
 
 impl ProviderKind {
@@ -61,6 +63,7 @@ impl ProviderKind {
             Self::OpenCodeZen | Self::OpenCodeGo => {
                 (ProviderWire::ChatCompletions, Some(AuthRealm::OpenCode))
             }
+            Self::Gemini => (ProviderWire::Gemini, None),
         }
     }
 }
@@ -423,6 +426,43 @@ const COPILOT_EDITOR_VERSION: &str = "vscode/1.96.2";
 const COPILOT_API_VERSION: &str = "2025-04-01";
 const COPILOT_EXCHANGE_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 pub(crate) const COPILOT_DEFAULT_BASE: &str = "https://api.individual.githubcopilot.com";
+
+/// DL.ProviderAuth.geminiBase
+pub(crate) fn gemini_base(configured: &str) -> String {
+    let base = configured.trim().trim_end_matches('/');
+    if base.is_empty() || base.ends_with("/v1beta") {
+        base.to_owned()
+    } else {
+        format!("{base}/v1beta")
+    }
+}
+
+/// DL.ProviderAuth.geminiEndpoint
+pub(crate) fn gemini_endpoint(configured: &str, model: &str, streamed: bool) -> Option<String> {
+    let base = gemini_base(configured);
+    if base.is_empty() {
+        return None;
+    }
+    let method = if streamed {
+        "streamGenerateContent?alt=sse"
+    } else {
+        "generateContent"
+    };
+    Some(format!("{base}/models/{model}:{method}"))
+}
+
+/// DL.ProviderAuth.inferenceAuthHeader
+pub(crate) fn inference_auth_header(
+    kind: ProviderKind,
+    token: Option<&str>,
+) -> Option<(&'static str, String)> {
+    let token = token.filter(|value| !value.is_empty())?;
+    match kind {
+        ProviderKind::Anthropic => Some(("x-api-key", token.to_owned())),
+        ProviderKind::Gemini => Some(("x-goog-api-key", token.to_owned())),
+        _ => Some(("Authorization", format!("Bearer {token}"))),
+    }
+}
 
 /// The debug fixture swaps only the transport for fixed Copilot URLs. It is
 /// unavailable in release builds and accepts only an explicit loopback port.
@@ -898,7 +938,8 @@ fn resolve_auth(
     match provider {
         Provider::Openai { api_key, .. }
         | Provider::OpenaiCompatible { api_key, .. }
-        | Provider::AnthropicCompatible { api_key, .. } => Ok(ResolvedAuth {
+        | Provider::AnthropicCompatible { api_key, .. }
+        | Provider::GeminiCompatible { api_key, .. } => Ok(ResolvedAuth {
             token: (!api_key.trim().is_empty()).then(|| api_key.clone()),
             base_url: None,
             headers: vec![],

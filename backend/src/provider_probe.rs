@@ -87,7 +87,6 @@ fn run(
     let copilot = matches!(provider, Provider::GithubCopilot { .. });
     let open_code = provider.open_code_plan().is_some();
     let wire = provider.model_wire(model);
-    let endpoint = provider.inference_endpoint(wire, None);
     let extras = model.details.request_extras(open_code);
     let model_id = &model.model_id;
     let provider_key = provider.token();
@@ -125,9 +124,6 @@ fn run(
             let mut detail = None;
             let mut request_secrets = secrets.clone();
             let result = (|| -> Result<ProbeResponse> {
-                let url = endpoint
-                    .as_deref()
-                    .context("No API endpoint is configured")?;
                 ensure!(!model_id.trim().is_empty(), "No model ID is configured");
                 let extras = extras.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                 let auth = auth
@@ -138,25 +134,20 @@ fn run(
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("Authorization: {e:#}"))?;
                 let streamed = codex || check == ProbeCheck::Stream;
-                let copilot_url = if copilot {
-                    Some(
-                        provider
-                            .inference_endpoint(wire, auth.base_url.as_deref())
-                            .context("No Copilot session endpoint is available")?,
-                    )
+                let endpoint = provider
+                    .inference_endpoint(wire, auth.base_url.as_deref(), model_id, streamed)
+                    .context("No API endpoint is configured")?;
+                let transport = if copilot {
+                    copilot_transport(&endpoint)
                 } else {
-                    None
+                    std::borrow::Cow::Borrowed(endpoint.as_str())
                 };
-                let transport = copilot_url
-                    .as_deref()
-                    .map_or_else(|| url.into(), copilot_transport);
                 let mut req = agent.post(transport.as_ref());
-                if let Some(token) = auth.token.as_deref().filter(|s| !s.is_empty()) {
-                    req = if provider.anthropic() {
-                        req.header("x-api-key", token)
-                    } else {
-                        req.header("Authorization", format!("Bearer {token}"))
-                    };
+                if let Some((name, value)) = crate::provider_auth::inference_auth_header(
+                    provider.kind(),
+                    auth.token.as_deref(),
+                ) {
+                    req = req.header(name, value);
                 }
                 if wire == ProviderWire::Messages {
                     req = req.header("anthropic-version", "2023-06-01");
@@ -410,24 +401,45 @@ fn payload(wire: ProviderWire, model: &str, check: ProbeCheck, stream: bool) -> 
         CodexEvents => {
             json!({"model":model,"input":messages,"stream":true,"store":false,"instructions":"Connection diagnostic."})
         }
+        Gemini => json!({
+            "contents":[{"role":"user","parts":[{"text":prompt}]}]
+        }),
     };
     if tool {
-        let (tools, choice) = match wire {
-            ChatCompletions => (
-                json!([{"type":"function","function":{"name":TOOL,"description":"Inert connectivity check","parameters":schema}}]),
-                json!({"type":"function","function":{"name":TOOL}}),
-            ),
-            Messages => (
-                json!([{"name":TOOL,"description":"Inert connectivity check","input_schema":schema}]),
-                json!({"type":"tool","name":TOOL}),
-            ),
-            Responses | CodexEvents => (
-                json!([{"type":"function","name":TOOL,"description":"Inert connectivity check","parameters":schema}]),
-                json!({"type":"function","name":TOOL}),
-            ),
-        };
-        body["tools"] = tools;
-        body["tool_choice"] = choice;
+        match wire {
+            Gemini => {
+                body["tools"] = json!([{"functionDeclarations":[{
+                    "name": TOOL,
+                    "description": "Inert connectivity check",
+                    "parameters": crate::agent_tool::gemini_schema(&schema),
+                }]}]);
+                body["toolConfig"] = json!({
+                    "functionCallingConfig": {
+                        "mode": "ANY",
+                        "allowedFunctionNames": [TOOL],
+                    }
+                });
+            }
+            _ => {
+                let (tools, choice) = match wire {
+                    ChatCompletions => (
+                        json!([{"type":"function","function":{"name":TOOL,"description":"Inert connectivity check","parameters":schema}}]),
+                        json!({"type":"function","function":{"name":TOOL}}),
+                    ),
+                    Messages => (
+                        json!([{"name":TOOL,"description":"Inert connectivity check","input_schema":schema}]),
+                        json!({"type":"tool","name":TOOL}),
+                    ),
+                    Responses | CodexEvents => (
+                        json!([{"type":"function","name":TOOL,"description":"Inert connectivity check","parameters":schema}]),
+                        json!({"type":"function","name":TOOL}),
+                    ),
+                    Gemini => unreachable!(),
+                };
+                body["tools"] = tools;
+                body["tool_choice"] = choice;
+            }
+        }
     }
     body
 }
@@ -485,6 +497,24 @@ fn json_evidence(wire: ProviderWire, v: &Value) -> Evidence {
             tool: items(&v["output"])
                 .any(|item| item["type"] == "function_call" && item["name"] == TOOL),
         },
+        Gemini => {
+            let candidate = &v["candidates"][0];
+            let parts = candidate["content"]["parts"].as_array();
+            Evidence {
+                terminal: matches!(
+                    candidate["finishReason"].as_str(),
+                    Some("STOP" | "MAX_TOKENS")
+                ),
+                text: parts
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["thought"].as_bool() != Some(true) && text(&part["text"])),
+                tool: parts
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part["functionCall"]["name"] == TOOL),
+            }
+        }
     }
 }
 
@@ -512,10 +542,12 @@ fn sse(wire: ProviderWire, body: &str) -> Result<Evidence> {
         if data.is_empty() {
             continue;
         }
-        ensure!(
-            !e.terminal,
-            "Stream contained data after the completion event"
-        );
+        if wire != Gemini {
+            ensure!(
+                !e.terminal,
+                "Stream contained data after the completion event"
+            );
+        }
         if wire == ChatCompletions && data == "[DONE]" {
             e.terminal = finished;
             continue;
@@ -547,7 +579,22 @@ fn sse(wire: ProviderWire, body: &str) -> Result<Evidence> {
                 "response.completed" => e = json_evidence(wire, &v["response"]),
                 _ => {}
             },
+            Gemini => {
+                for candidate in items(&v["candidates"]) {
+                    for part in items(&candidate["content"]["parts"]) {
+                        e.text |= part["thought"].as_bool() != Some(true) && text(&part["text"]);
+                        e.tool |= part["functionCall"]["name"] == TOOL;
+                    }
+                    finished |= matches!(
+                        candidate["finishReason"].as_str(),
+                        Some("STOP" | "MAX_TOKENS")
+                    );
+                }
+            }
         }
+    }
+    if wire == Gemini {
+        e.terminal = finished;
     }
     Ok(e)
 }

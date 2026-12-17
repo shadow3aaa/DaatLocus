@@ -218,6 +218,7 @@ providers-cleared = 已清空提供商
 providers-add-title = 添加提供商
 providers-openai-compatible = OpenAI 兼容
 providers-anthropic-compatible = Anthropic 兼容
+providers-gemini-compatible = Gemini 兼容
 providers-empty = 还没有提供商
 providers-no-results = 没有匹配的提供商
 providers-load-error = 无法加载提供商

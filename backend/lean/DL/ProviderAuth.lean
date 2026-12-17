@@ -7,7 +7,7 @@ namespace DL.Runtime.ProviderAuth
 inductive Realm where | codex | openCode | copilot
   deriving DecidableEq
 
-inductive Wire where | chatCompletions | messages | responses | codexEvents
+inductive Wire where | chatCompletions | messages | responses | codexEvents | gemini
   deriving DecidableEq
 
 inductive ModelAPI where | chatCompletions | responses | messages
@@ -20,6 +20,7 @@ def route : Native.ProviderKind → Wire × Option Realm
   | .codexApiKey => (.responses, none)
   | .openCodeZen | .openCodeGo => (.chatCompletions, some .openCode)
   | .githubCopilot => (.chatCompletions, some .copilot)
+  | .gemini => (.gemini, none)
 
 def isOpenCode : Native.ProviderKind → Bool
   | .openCodeZen | .openCodeGo => true
@@ -59,6 +60,7 @@ def outputLimitField : Wire → Option String
   | .responses => some "max_output_tokens"
   | .messages => some "max_tokens"
   | .codexEvents => none
+  | .gemini => some "generationConfig.maxOutputTokens"
 
 /-- HTTP adapter projects only `output_text` content blocks on `message`
     items, not reasoning summaries or function calls. -/
@@ -236,6 +238,30 @@ def fixedInference : Native.ProviderKind → Option String
 def inferenceBase (kind : Native.ProviderKind) (configured : String) : String :=
   (fixedInference kind).getD configured
 
+/-- Gemini's v1beta base is normalized without duplicating an explicit suffix. -/
+def geminiBase (configured : String) : String :=
+  let trimmed := configured.trimAscii.toString
+  let base := String.ofList ((trimmed.toList.reverse.dropWhile (fun c => c = '/')).reverse)
+  if base.isEmpty || base.endsWith "/v1beta" then base else base ++ "/v1beta"
+
+/-- Gemini selects the streaming method in the model path, not a body flag. -/
+def geminiEndpoint (configured model : String) (streamed : Bool) : Option String :=
+  let base := geminiBase configured
+  if base.isEmpty then none
+  else some (base ++ "/models/" ++ model ++
+    (if streamed then ":streamGenerateContent?alt=sse" else ":generateContent"))
+
+/-- API-key inference headers. OAuth realms supply their own transport headers. -/
+def inferenceAuthHeader (kind : Native.ProviderKind) (token : Option String) : List (String × String) :=
+  match token with
+  | none => []
+  | some value =>
+    if value.isEmpty then [] else
+    match kind with
+    | .anthropic => [("x-api-key", value)]
+    | .gemini => [("x-goog-api-key", value)]
+    | _ => [("Authorization", "Bearer " ++ value)]
+
 def codexAccountHeaderName : String := "chatgpt-account-id"
 
 def validCodexAccount (account : String) : Bool :=
@@ -272,7 +298,8 @@ def openCodeEndpoint (go : Bool) (wire : Wire) : String :=
     (match wire with
     | .messages => "/anthropic/v1/messages"
     | .responses | .codexEvents => "/openai/v1/responses"
-    | .chatCompletions => "/openai/v1/chat/completions")
+    | .chatCompletions => "/openai/v1/chat/completions"
+    | .gemini => "/v1beta")
 
 def messagesUsesAPIKey (kind : Native.ProviderKind) : Bool := decide (kind = .anthropic)
 
@@ -424,6 +451,18 @@ structure Contract : Prop where
   consoleCompletePreferred : ∀ url plain fallback, consoleVerification (some url) plain fallback = url
   optionalAuthOnlyZen : optionalInferenceAuth .openCodeZen = true ∧
     (∀ kind, kind ≠ .openCodeZen → optionalInferenceAuth kind = false)
+  geminiRoute : route .gemini = (.gemini, none)
+  geminiOutput : outputLimitField .gemini = some "generationConfig.maxOutputTokens"
+  geminiNoDevice : deviceKind .gemini = false
+  geminiBaseAppends : geminiBase "https://anyrouter.top" = "https://anyrouter.top/v1beta"
+  geminiBaseIdempotent : geminiBase "https://anyrouter.top/v1beta" = "https://anyrouter.top/v1beta"
+  geminiBaseTrailingSlash : geminiBase "https://anyrouter.top/v1beta/" = "https://anyrouter.top/v1beta"
+  geminiContentEndpoint : geminiEndpoint "https://anyrouter.top" "gemini-4-neon" false =
+    some "https://anyrouter.top/v1beta/models/gemini-4-neon:generateContent"
+  geminiStreamEndpoint : geminiEndpoint "https://anyrouter.top" "gemini-4-neon" true =
+    some "https://anyrouter.top/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse"
+  geminiEmptyEndpoint : geminiEndpoint "" "gemini-4-neon" false = none
+  geminiAuthHeader : inferenceAuthHeader .gemini (some "k") = [("x-goog-api-key", "k")]
 
 theorem verified : Contract := by
   constructor
@@ -468,5 +507,15 @@ theorem verified : Contract := by
   · refine ⟨rfl, ?_⟩
     intro kind h
     cases kind <;> simp_all [optionalInferenceAuth]
+  · rfl
+  · rfl
+  · rfl
+  · native_decide
+  · native_decide
+  · native_decide
+  · native_decide
+  · native_decide
+  · native_decide
+  · native_decide
 
 end DL.Runtime.ProviderAuth

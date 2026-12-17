@@ -62,6 +62,7 @@ def endpointSuffix : Wire → String
   | .chatCompletions => "/chat/completions"
   | .messages => "/v1/messages"
   | .responses | .codexEvents => "/responses"
+  | .gemini => "/models"
 
 /-- Only the model identifier comes from the caller. Authentication and the
     endpoint are adapter inputs, never returned with a diagnostic result. -/

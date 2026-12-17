@@ -32,6 +32,45 @@ pub(crate) fn goal_items(object: &Map<String, Value>) -> Result<&[Value]> {
     })
 }
 
+/// Gemini function declarations use the v1beta schema subset: no
+/// `additionalProperties` and uppercase type names, with nested unions kept.
+pub(crate) fn gemini_schema(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let mut out = Map::new();
+            for (key, item) in fields {
+                if key == "additionalProperties" {
+                    continue;
+                }
+                let transformed = if key == "type" {
+                    item.as_str()
+                        .map(|kind| Value::String(kind.to_ascii_uppercase()))
+                        .unwrap_or_else(|| item.clone())
+                } else {
+                    gemini_schema(item)
+                };
+                out.insert(key.clone(), transformed);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Gemini functionCall args and functionResponse payloads are JSON objects.
+pub(crate) fn gemini_args_value(value: &Value) -> Value {
+    let parsed = match value {
+        Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    if parsed.is_object() {
+        parsed
+    } else {
+        json!({})
+    }
+}
+
 /// Some providers emit stringified batches when the text branch comes first.
 pub(crate) fn array_first(
     max: Option<usize>,
@@ -157,7 +196,8 @@ pub(crate) fn offer(wire: ProviderWire, offered: &Offers) -> Value {
             ProviderWire::Messages => json!({"name":alias,"description":description,"input_schema":schema}),
             ProviderWire::Responses | ProviderWire::CodexEvents =>
                 json!({"type":"function","name":alias,"description":description,"parameters":schema,"strict":false}),
-            _ => json!({"type":"function","function":{"name":alias,"description":description,"parameters":schema}}),
+            ProviderWire::Gemini => json!({"name":alias,"description":description,"parameters":gemini_schema(&schema)}),
+            ProviderWire::ChatCompletions => json!({"type":"function","function":{"name":alias,"description":description,"parameters":schema}}),
         }
     }).collect())
 }
@@ -610,7 +650,14 @@ pub(crate) fn append_rejection(
             &json!({}),
         );
     }
-    append_result(messages, call.binding.wire, &call.call_id, failure, true);
+    append_result(
+        messages,
+        call.binding.wire,
+        &call.call_id,
+        &call.alias,
+        failure,
+        true,
+    );
     true
 }
 
@@ -654,7 +701,7 @@ pub(crate) fn append_native_history(
                 "Provider assistant reply does not match its tool receipt"
             );
             if let Some(row) = row {
-                observations.push((id, row.result.clone(), row.error, false));
+                observations.push((id, alias, row.result.clone(), row.error, false));
             } else if batch {
                 let refusal = refusals.get(id);
                 let result = match refusal {
@@ -663,7 +710,7 @@ pub(crate) fn append_native_history(
                         json!({"code":"outcome_unknown","message":"No verified receipt is available. Do not resend this call."})
                     }
                 };
-                observations.push((id, result, true, refusal.is_some()));
+                observations.push((id, alias, result, true, refusal.is_some()));
             }
         }
         if !observations.is_empty() {
@@ -689,6 +736,7 @@ pub(crate) fn append_native_history(
                 messages,
                 binding.wire,
                 &row.correlation.call_id,
+                &row.alias,
                 &row.result,
                 row.error,
             );
@@ -725,10 +773,10 @@ pub(crate) fn append_native_history(
             } else if let Some((index, assistant, observations)) = ordered.get(next_turn)
                 && *index == position
             {
-                if observations.iter().any(|o| o.3) {
+                if observations.iter().any(|o| o.4) {
                     let scrubbed = observations
                         .iter()
-                        .filter(|o| o.3)
+                        .filter(|o| o.4)
                         .map(|o| o.0)
                         .collect::<std::collections::BTreeSet<_>>();
                     assistant.append_refusals(messages, |id| scrubbed.contains(id));
@@ -738,14 +786,14 @@ pub(crate) fn append_native_history(
                 if binding.wire == ProviderWire::Messages {
                     let blocks = observations
                         .iter()
-                        .map(|(id, value, error, _)| {
+                        .map(|(id, _, value, error, _)| {
                             json!({"type":"tool_result","tool_use_id":id,"content":value.to_string(),"is_error":error})
                         })
                         .collect::<Vec<_>>();
                     messages.push(json!({"role":"user","content":blocks}));
                 } else {
-                    for (id, value, error, _) in observations {
-                        append_result(messages, binding.wire, id, value, *error);
+                    for (id, alias, value, error, _) in observations {
+                        append_result(messages, binding.wire, id, alias, value, *error);
                     }
                 }
                 next_turn += 1;
@@ -760,6 +808,14 @@ fn append_call(messages: &mut Vec<Value>, wire: ProviderWire, id: &str, name: &s
         ProviderWire::ChatCompletions => json!({"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
         ProviderWire::Messages => json!({"role":"assistant","content":[{"type":"tool_use","id":id,"name":name,"input":args}]}),
         ProviderWire::Responses | ProviderWire::CodexEvents => json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}),
+        ProviderWire::Gemini => {
+            let parsed = gemini_args_value(args);
+            json!({
+                "role":"assistant",
+                "tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":parsed.to_string()}}],
+                "gemini_parts":[{"functionCall":{"name":name,"args":parsed,"id":id}}]
+            })
+        }
     });
 }
 
@@ -767,6 +823,7 @@ fn append_result(
     messages: &mut Vec<Value>,
     wire: ProviderWire,
     id: &str,
+    name: &str,
     result: &Value,
     error: bool,
 ) {
@@ -775,6 +832,7 @@ fn append_result(
         ProviderWire::ChatCompletions => json!({"role":"tool","tool_call_id":id,"content":output}),
         ProviderWire::Messages => json!({"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":output,"is_error":error}]}),
         ProviderWire::Responses | ProviderWire::CodexEvents => json!({"type":"function_call_output","call_id":id,"output":output}),
+        ProviderWire::Gemini => json!({"role":"tool","tool_call_id":id,"name":name,"content":output}),
     });
 }
 

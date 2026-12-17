@@ -11,7 +11,7 @@ use crate::{
     permission::{Advice, AutoTicket},
     provider_auth::{
         OAuthBinding, ProviderKind, ProviderWire, ResolvedAuth, copilot_transport,
-        resolve_request_auth,
+        inference_auth_header, resolve_request_auth,
     },
     store::Store,
     terminal,
@@ -325,14 +325,24 @@ fn stop_reason(value: &Value, wire: ProviderWire) -> Option<&str> {
     match wire {
         ProviderWire::Messages => value["stop_reason"].as_str(),
         ProviderWire::Responses | ProviderWire::CodexEvents => value["status"].as_str(),
-        ProviderWire::ChatCompletions => value["choices"][0]["finish_reason"].as_str(),
+        ProviderWire::ChatCompletions | ProviderWire::Gemini => {
+            value["choices"][0]["finish_reason"].as_str()
+        }
     }
 }
 
 fn require_complete(value: &Value, wire: ProviderWire) -> Result<()> {
     if let Some(
-        reason @ ("length" | "max_tokens" | "content_filter" | "incomplete" | "failed"
-        | "cancelled" | "in_progress" | "queued" | "pause_turn"),
+        reason @ ("length"
+        | "max_tokens"
+        | "content_filter"
+        | "incomplete"
+        | "failed"
+        | "cancelled"
+        | "in_progress"
+        | "queued"
+        | "pause_turn"
+        | "malformed_function_call"),
     ) = stop_reason(value, wire)
     {
         anyhow::bail!("The provider did not complete the assistant reply ({reason})");
@@ -855,7 +865,7 @@ impl InferenceRoute {
         let wire = provider.model_wire(model);
         let auth = resolve_request_auth(provider, oauth)?;
         let url = provider
-            .inference_endpoint(wire, auth.base_url.as_deref())
+            .inference_endpoint(wire, auth.base_url.as_deref(), &model.model_id, false)
             .context("No API endpoint is configured")?;
         let transport = if provider.kind() == ProviderKind::GithubCopilot {
             copilot_transport(&url)
@@ -912,6 +922,252 @@ fn merge_wire_turns(turns: Vec<&Value>) -> Vec<Value> {
         }
     }
     merged
+}
+
+fn gemini_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
+}
+
+fn gemini_usage(raw: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(n) = raw["promptTokenCount"].as_u64() {
+        out.insert("prompt_tokens".into(), n.into());
+    }
+    if let Some(n) = raw["candidatesTokenCount"].as_u64() {
+        out.insert("completion_tokens".into(), n.into());
+    }
+    if let Some(n) = raw["totalTokenCount"].as_u64() {
+        out.insert("total_tokens".into(), n.into());
+    }
+    Value::Object(out)
+}
+
+fn gemini_finish(raw: Option<&str>, has_calls: bool) -> Value {
+    match raw {
+        Some("STOP") => Value::String(if has_calls { "tool_calls" } else { "stop" }.into()),
+        Some("MAX_TOKENS") => Value::String("length".into()),
+        Some(
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY",
+        ) => Value::String("content_filter".into()),
+        Some(other) => Value::String(other.to_ascii_lowercase()),
+        None => Value::Null,
+    }
+}
+
+fn gemini_ensure_call_id(part: &mut Value) -> Option<String> {
+    let call = part.get_mut("functionCall")?.as_object_mut()?;
+    if let Some(id) = call
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    let id = gemini_call_id();
+    call.insert("id".into(), Value::String(id.clone()));
+    Some(id)
+}
+
+fn normalize_gemini_parts(parts: &[Value], finish: Option<&str>, usage: Value) -> Value {
+    let mut normalized_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut texts = Vec::new();
+    let mut thoughts = Vec::new();
+    for raw_part in parts {
+        let mut part = raw_part.clone();
+        if let Some(id) = gemini_ensure_call_id(&mut part) {
+            let args = crate::agent_tool::gemini_args_value(
+                part["functionCall"].get("args").unwrap_or(&Value::Null),
+            );
+            part["functionCall"]["args"] = args.clone();
+            let name = part["functionCall"]["name"].as_str().unwrap_or_default();
+            tool_calls.push(json!({
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            }));
+            normalized_parts.push(part);
+            continue;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                thoughts.push(text.to_owned());
+            } else {
+                texts.push(text.to_owned());
+            }
+        }
+        let empty_text = part
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(str::is_empty)
+            && part.get("thoughtSignature").is_none()
+            && part.get("thought").and_then(Value::as_bool) != Some(true);
+        if !empty_text {
+            normalized_parts.push(part);
+        }
+    }
+    let has_calls = !tool_calls.is_empty();
+    let mut message = json!({
+        "role": "assistant",
+        "content": texts.concat(),
+        "gemini_parts": normalized_parts,
+    });
+    if !thoughts.is_empty() {
+        message["reasoning_content"] = Value::String(thoughts.join("\n\n"));
+    }
+    if has_calls {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    json!({
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": gemini_finish(finish, has_calls),
+        }],
+        "usage": usage,
+    })
+}
+
+fn normalize_gemini_response(raw: &Value) -> Result<Value> {
+    if !raw["error"].is_null() {
+        let detail = raw["error"]["message"]
+            .as_str()
+            .or_else(|| raw["error"].as_str())
+            .unwrap_or("Gemini response error");
+        anyhow::bail!("{detail}");
+    }
+    let candidate = &raw["candidates"][0];
+    let parts = candidate["content"]["parts"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let finish = candidate["finishReason"].as_str();
+    let usage = gemini_usage(&raw["usageMetadata"]);
+    Ok(normalize_gemini_parts(parts, finish, usage))
+}
+
+fn gemini_content_parts(content: &Value) -> Vec<Value> {
+    match content {
+        Value::String(text) if text.is_empty() => Vec::new(),
+        Value::String(text) => vec![json!({"text": text})],
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| {
+                if let Some(text) = item.as_str() {
+                    return (!text.is_empty()).then(|| json!({"text": text}));
+                }
+                if item["type"] == "text"
+                    && let Some(text) = item["text"].as_str()
+                {
+                    return (!text.is_empty()).then(|| json!({"text": text}));
+                }
+                Some(json!({"text": item.to_string()}))
+            })
+            .collect(),
+        Value::Null => Vec::new(),
+        other => vec![json!({"text": other.to_string()})],
+    }
+}
+
+fn gemini_request_body(messages: &Value) -> Result<Value> {
+    let items = messages.as_array().context("Missing Gemini messages")?;
+    let mut system_parts = Vec::new();
+    let mut contents: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut call_names = std::collections::HashMap::new();
+    for message in items {
+        let role = message["role"].as_str().unwrap_or("user");
+        if role == "system" {
+            if let Some(text) = message["content"].as_str() {
+                if !text.is_empty() {
+                    system_parts.push(text.to_owned());
+                }
+            } else if let Some(texts) = message["content"].as_array() {
+                let joined = texts
+                    .iter()
+                    .filter_map(|item| item["text"].as_str().or_else(|| item.as_str()))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !joined.is_empty() {
+                    system_parts.push(joined);
+                }
+            }
+            continue;
+        }
+        let (gemini_role, parts) = match role {
+            "assistant" => {
+                let mut parts = Vec::new();
+                if let Some(raw_parts) = message.get("gemini_parts").and_then(Value::as_array) {
+                    for raw in raw_parts {
+                        let mut part = raw.clone();
+                        if let Some(id) = gemini_ensure_call_id(&mut part)
+                            && let Some(name) = part["functionCall"]["name"].as_str()
+                        {
+                            call_names.insert(id, name.to_owned());
+                        }
+                        parts.push(part);
+                    }
+                } else {
+                    parts.extend(gemini_content_parts(&message["content"]));
+                    for call in message["tool_calls"].as_array().into_iter().flatten() {
+                        let id = call["id"].as_str().unwrap_or_default();
+                        let name = call["function"]["name"].as_str().unwrap_or_default();
+                        let args =
+                            crate::agent_tool::gemini_args_value(&call["function"]["arguments"]);
+                        if !id.is_empty() {
+                            call_names.insert(id.to_owned(), name.to_owned());
+                        }
+                        let mut function_call = json!({"name": name, "args": args});
+                        if !id.is_empty() {
+                            function_call["id"] = json!(id);
+                        }
+                        parts.push(json!({"functionCall": function_call}));
+                    }
+                }
+                ("model", parts)
+            }
+            "tool" => {
+                let id = message["tool_call_id"].as_str().unwrap_or_default();
+                let name = message["name"]
+                    .as_str()
+                    .or_else(|| call_names.get(id).map(String::as_str))
+                    .unwrap_or("tool");
+                let content = message["content"].as_str().unwrap_or_default();
+                let parsed = serde_json::from_str::<Value>(content)
+                    .unwrap_or_else(|_| Value::String(content.to_owned()));
+                let response = if parsed.is_object() {
+                    parsed
+                } else {
+                    json!({"result": parsed})
+                };
+                let mut function_response = json!({"name": name, "response": response});
+                if !id.is_empty() {
+                    function_response["id"] = json!(id);
+                }
+                ("user", vec![json!({"functionResponse": function_response})])
+            }
+            _ => ("user", gemini_content_parts(&message["content"])),
+        };
+        if parts.is_empty() {
+            continue;
+        }
+        if let Some((last_role, last_parts)) = contents.last_mut()
+            && last_role == gemini_role
+        {
+            last_parts.extend(parts);
+        } else {
+            contents.push((gemini_role.to_owned(), parts));
+        }
+    }
+    let contents = contents
+        .into_iter()
+        .map(|(role, parts)| json!({"role": role, "parts": parts}))
+        .collect::<Vec<_>>();
+    let mut body = json!({"contents": contents});
+    if !system_parts.is_empty() {
+        body["systemInstruction"] = json!({"parts": [{"text": system_parts.join("\n\n")}]});
+    }
+    Ok(body)
 }
 
 fn request_model(
@@ -995,16 +1251,30 @@ fn send_model(
         .user_agent(ureq::config::AutoHeaderValue::None)
         .build()
         .into();
-    let mut req = agent.post(route.target.as_str());
+    let request_target = if wire == ProviderWire::Gemini {
+        let url = provider
+            .inference_endpoint(
+                wire,
+                resolved.base_url.as_deref(),
+                &model.model_id,
+                streamed,
+            )
+            .context("No API endpoint is configured")?;
+        let parsed = url::Url::parse(&url).context("Invalid inference endpoint")?;
+        anyhow::ensure!(
+            matches!(parsed.scheme(), "http" | "https") && parsed.host().is_some(),
+            "Invalid inference endpoint"
+        );
+        parsed.to_string()
+    } else {
+        route.target.to_string()
+    };
+    let mut req = agent.post(&request_target);
     if streamed {
         req = req.header("Accept", "text/event-stream");
     }
-    if let Some(token) = resolved.token.as_deref().filter(|v| !v.is_empty()) {
-        req = if provider.anthropic() {
-            req.header("x-api-key", token)
-        } else {
-            req.header("Authorization", format!("Bearer {token}"))
-        };
+    if let Some((name, value)) = inference_auth_header(provider.kind(), resolved.token.as_deref()) {
+        req = req.header(name, value);
     }
     if wire == ProviderWire::Messages {
         req = req.header("anthropic-version", "2023-06-01");
@@ -1035,6 +1305,8 @@ fn send_model(
         json!({"model":model.model_id,"input":messages.as_array().context("Missing Codex messages")?.get(1..).context("Missing Codex instructions")?,"instructions":messages[0]["content"],"stream":true,"store":false})
     } else if matches!(wire, ProviderWire::CodexEvents) {
         json!({"model":model.model_id,"input":messages,"stream":false,"store":false})
+    } else if wire == ProviderWire::Gemini {
+        gemini_request_body(&messages)?
     } else if title
         || matches!(
             purpose,
@@ -1045,7 +1317,7 @@ fn send_model(
     } else {
         json!({"model":model.model_id,"messages":messages,"stream":false,"response_format":{"type":"json_object"}})
     };
-    if streamed {
+    if streamed && wire != ProviderWire::Gemini {
         body["stream"] = Value::Bool(true);
         if wire == ProviderWire::ChatCompletions
             && matches!(&purpose, RequestPurpose::Chat { .. })
@@ -1098,6 +1370,7 @@ fn send_model(
         for key in [
             "tools",
             "tool_choice",
+            "toolConfig",
             "functions",
             "function_call",
             "parallel_tool_calls",
@@ -1113,9 +1386,13 @@ fn send_model(
         {
             let tools = offered_tools(wire, offered, native_search);
             if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
-                fields.insert("tools".into(), tools);
-                if !matches!(wire, ProviderWire::Messages) {
-                    fields.insert("parallel_tool_calls".into(), Value::Bool(multiple));
+                if wire == ProviderWire::Gemini {
+                    fields.insert("tools".into(), json!([{"functionDeclarations": tools}]));
+                } else {
+                    fields.insert("tools".into(), tools);
+                    if !matches!(wire, ProviderWire::Messages) {
+                        fields.insert("parallel_tool_calls".into(), Value::Bool(multiple));
+                    }
                 }
             }
         }
@@ -1202,6 +1479,11 @@ fn send_model(
     if context_overflow(&reply) {
         return Err(ContextOverflow.into());
     }
+    let reply = if wire == ProviderWire::Gemini {
+        normalize_gemini_response(&reply)?
+    } else {
+        reply
+    };
     Ok((reply, wire))
 }
 
@@ -3702,6 +3984,7 @@ struct StreamAssembly {
     blocks: BTreeMap<u64, Value>,
     partial: BTreeMap<u64, String>,
     usage: Value,
+    gemini_parts: Vec<Value>,
 }
 
 impl StreamAssembly {
@@ -3876,11 +4159,70 @@ impl StreamAssembly {
                 Some("error") => anyhow::bail!("Provider stream reported an error"),
                 _ => {}
             },
+            ProviderWire::Gemini => {
+                if !event["error"].is_null() {
+                    let detail = event["error"]["message"]
+                        .as_str()
+                        .or_else(|| event["error"].as_str())
+                        .unwrap_or("Provider stream reported an error");
+                    anyhow::bail!("{detail}");
+                }
+                if let Some(candidates) = event["candidates"].as_array() {
+                    for candidate in candidates {
+                        if let Some(parts) = candidate["content"]["parts"].as_array() {
+                            for raw in parts {
+                                let mut part = raw.clone();
+                                let has_call = part.get("functionCall").is_some();
+                                if has_call {
+                                    let _ = gemini_ensure_call_id(&mut part);
+                                }
+                                let text = part["text"].as_str().map(str::to_owned);
+                                if let Some(text) = text.as_deref() {
+                                    if part["thought"].as_bool() == Some(true) {
+                                        think(text);
+                                    } else if !text.is_empty() {
+                                        show(text);
+                                    }
+                                }
+                                let keep = has_call
+                                    || part.get("thoughtSignature").is_some()
+                                    || part["thought"].as_bool() == Some(true)
+                                    || !part["text"].as_str().unwrap_or_default().is_empty();
+                                if keep {
+                                    self.gemini_parts.push(part);
+                                }
+                            }
+                        }
+                        if let Some(reason) = candidate["finishReason"]
+                            .as_str()
+                            .filter(|value| !value.is_empty())
+                        {
+                            self.finish = Value::String(reason.to_owned());
+                        }
+                    }
+                }
+                if event["usageMetadata"].is_object() {
+                    self.usage = gemini_usage(&event["usageMetadata"]);
+                }
+            }
         }
         Ok(None)
     }
 
     fn finish(self, wire: ProviderWire, end_marker: bool) -> Result<(Value, ProviderWire)> {
+        if wire == ProviderWire::Gemini {
+            if !end_marker && self.finish.as_str().is_none() {
+                return Err(ProviderTransient {
+                    reason: "Provider stream disconnected before the assistant reply completed"
+                        .into(),
+                    retry_after: 0,
+                }
+                .into());
+            }
+            let response =
+                normalize_gemini_parts(&self.gemini_parts, self.finish.as_str(), self.usage);
+            return Ok((response, wire));
+        }
         anyhow::ensure!(
             wire == ProviderWire::ChatCompletions,
             "Provider stream ended without a completed response"
@@ -3927,7 +4269,7 @@ fn response_reasoning(value: &Value, wire: ProviderWire) -> String {
                 }
             }
         }
-        ProviderWire::ChatCompletions => {
+        ProviderWire::ChatCompletions | ProviderWire::Gemini => {
             let message = &value["choices"][0]["message"];
             out.extend(message["reasoning_content"].as_str());
             out.extend(message["reasoning"].as_str());

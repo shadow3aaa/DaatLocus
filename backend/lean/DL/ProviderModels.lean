@@ -118,6 +118,7 @@ def reasoningField (router : Bool) (wire : ProviderAuth.Wire) : String :=
   | .chatCompletions => if router then "reasoning.effort" else "reasoning_effort"
   | .responses | .codexEvents => "reasoning.effort"
   | .messages => "output_config.effort"
+  | .gemini => "generationConfig.thinkingConfig.thinkingLevel"
 
 /-- The endpoint adapter, not the model capability flag, supplies the request
     dialect. `nativeMessages` says the scoped catalog entry advertises Messages,
@@ -126,6 +127,7 @@ def reasoningProfile (adapter : ReasoningAdapter) (wire : ProviderAuth.Wire)
     (nativeMessages legacyClaude : Bool) (metadata : ReasoningMetadata) : ReasoningProfile :=
   let messages := wire = .messages
   let chat := wire = .chatCompletions
+  let gemini := wire = .gemini
   let router := adapter = .router
   let anthropic := adapter = .anthropic
   let deepseek := adapter = .deepseek
@@ -149,6 +151,7 @@ def reasoningProfile (adapter : ReasoningAdapter) (wire : ProviderAuth.Wire)
     else if router && !messages then some (.reasoningMaxTokens, range)
     else if dashscope && chat then some (.thinkingBudget, range)
     else none
+  if gemini then {} else
   { efforts := if deepseek && !messages && !chat && metadata.toggle then "none" :: metadata.efforts
                else metadata.efforts
     effortField := if !legacyClaude && (!messages || anthropic || gateway || deepseek) then some (reasoningField router wire) else none
@@ -471,16 +474,17 @@ structure Settings where
   bodyStrings : List String := []
 
 def reservedHeaders : List String :=
-  ["authorization", "proxy-authorization", "x-api-key", "api-key", "cookie", "host",
-   "connection", "proxy-connection", "content-type", "content-length", "content-encoding",
-   "transfer-encoding", "expect", "trailer", "upgrade", "te", "accept", "anthropic-version",
-   ProviderAuth.codexAccountHeaderName]
+  ["authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key",
+   "cookie", "host", "connection", "proxy-connection", "content-type", "content-length",
+   "content-encoding", "transfer-encoding", "expect", "trailer", "upgrade", "te", "accept",
+   "anthropic-version", ProviderAuth.codexAccountHeaderName]
 
 def reservedBody : List String :=
   ["model", "messages", "input", "stream", "stream_options", "tools", "tool_choice",
    "parallel_tool_calls", "functions", "function_call", "response_format", "store",
    "temperature", "max_completion_tokens", "max_output_tokens", "max_tokens", "instructions",
-   "system", "previous_response_id", "conversation"]
+   "system", "previous_response_id", "conversation",
+   "contents", "systemInstruction", "generationConfig", "toolConfig"]
 
 /-- Header *values* are templates, not arbitrary strings. A session token is
     eligible only where the request has a gateway session (Zen/Go); unknown or
@@ -513,8 +517,9 @@ def contextWindow (saved reference : Option Nat) : Option Nat :=
 
 /-- `none` temperature means no JSON key (and not JSON `null`). The adapter
     supplies no other sampling defaults. -/
-def samplingFields (temperature : Option α) : List (String × α) :=
-  temperature.toList.map fun value => ("temperature", value)
+def samplingFields (wire : ProviderAuth.Wire) (temperature : Option α) : List (String × α) :=
+  let field := if wire = .gemini then "generationConfig.temperature" else "temperature"
+  temperature.toList.map fun value => (field, value)
 
 /-- Only a stored positive limit is sent, on wires with a limit field. -/
 def effectiveOutput (wire : ProviderAuth.Wire) (saved : Option Nat) : Option Nat :=
@@ -698,7 +703,13 @@ structure Contract : Prop where
   customUserAgentWins : ∀ agent legacy, inferenceUserAgent (some agent) legacy = some agent
   unsetUserAgentOmitted : inferenceUserAgent none none = none
   legacyUserAgentStillWorks : ∀ legacy, inferenceUserAgent none (some legacy) = some legacy
-  unsetTemperatureOmitted : ∀ {α : Type}, @samplingFields α none = []
+  unsetTemperatureOmitted : ∀ {α : Type} (wire : ProviderAuth.Wire), @samplingFields α wire none = []
+  geminiTemperatureNested : @samplingFields Nat .gemini (some 1) = [("generationConfig.temperature", 1)]
+  geminiOutputNested : effectiveOutput .gemini (some 4096) = some 4096
+  geminiNoReasoning : ∀ adapter metadata budget output,
+    reasoningOptions (reasoningProfile adapter .gemini false false metadata) output budget = []
+  geminiHeaderReserved : extensionsAllowed false { headers := [("x-goog-api-key", "k")] } = false
+  geminiBodyReserved : extensionsAllowed false { bodyFields := ["contents"] } = false
   knownOutputInitialized : ∀ n agent, n > 0 →
     initialRequestOptions false .chatCompletions none (some n) none none agent = (some n, some agent)
   unsetOutputOmitted : ∀ wire, effectiveOutput wire none = none
@@ -827,6 +838,12 @@ theorem verified : Contract := by
   · intros; rfl
   · intros; rfl
   · intros; rfl
+  · rfl
+  · native_decide
+  · intro adapter metadata budget output
+    cases budget <;> rfl
+  · native_decide
+  · native_decide
   · intro n agent positive; simp [initialRequestOptions, inferenceUserAgent, positive]
   · intro wire; cases wire <;> rfl
   · intros; rfl

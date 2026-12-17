@@ -163,7 +163,7 @@ fn native_form(wire: ProviderWire) -> NativeForm {
     match wire {
         ProviderWire::Messages => NativeForm::Messages,
         ProviderWire::Responses | ProviderWire::CodexEvents => NativeForm::Responses,
-        ProviderWire::ChatCompletions => NativeForm::Unsupported,
+        ProviderWire::ChatCompletions | ProviderWire::Gemini => NativeForm::Unsupported,
     }
 }
 
@@ -175,7 +175,9 @@ fn native_model_allowed(kind: ProviderKind, wire: ProviderWire, model_id: &str) 
             ProviderWire::Responses => {
                 model_id.starts_with("gpt-") || model_id.starts_with("grok-")
             }
-            ProviderWire::ChatCompletions | ProviderWire::CodexEvents => false,
+            ProviderWire::ChatCompletions | ProviderWire::CodexEvents | ProviderWire::Gemini => {
+                false
+            }
         },
         _ => true,
     }

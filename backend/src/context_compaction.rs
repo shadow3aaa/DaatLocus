@@ -96,11 +96,19 @@ pub(crate) fn estimate(value: &Value) -> usize {
 }
 
 pub(crate) fn prompt_estimate(body: &Value) -> usize {
-    ["messages", "input", "system", "instructions", "tools"]
-        .into_iter()
-        .filter_map(|field| body.get(field))
-        .map(estimate)
-        .sum()
+    [
+        "messages",
+        "contents",
+        "input",
+        "system",
+        "systemInstruction",
+        "instructions",
+        "tools",
+    ]
+    .into_iter()
+    .filter_map(|field| body.get(field))
+    .map(estimate)
+    .sum()
 }
 
 #[derive(Default)]
@@ -132,7 +140,7 @@ impl Usage {
         // Chat and Responses input totals already include cached tokens.
         // Messages reports uncached input and cache read/write separately.
         let input = match wire {
-            ProviderWire::ChatCompletions => tokens("prompt_tokens"),
+            ProviderWire::ChatCompletions | ProviderWire::Gemini => tokens("prompt_tokens"),
             ProviderWire::Responses | ProviderWire::CodexEvents => tokens("input_tokens"),
             ProviderWire::Messages => tokens("input_tokens")
                 .saturating_add(tokens("cache_read_input_tokens"))

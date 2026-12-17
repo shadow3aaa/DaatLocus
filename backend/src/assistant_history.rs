@@ -90,6 +90,33 @@ impl Turn {
                 })
                 .cloned()
                 .collect(),
+            ProviderWire::Gemini => {
+                let source = &response["choices"][0]["message"];
+                let calls = source["tool_calls"]
+                    .as_array()?
+                    .iter()
+                    .map(|call| {
+                        json!({
+                            "id": call["id"],
+                            "type": "function",
+                            "function": {
+                                "name": call["function"]["name"],
+                                "arguments": call["function"]["arguments"]
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let mut message = json!({
+                    "role": "assistant",
+                    "content": source["content"],
+                    "tool_calls": calls,
+                });
+                if let Some(parts) = source.get("gemini_parts") {
+                    message["gemini_parts"] = parts.clone();
+                }
+                copy_reasoning(source, &mut message);
+                vec![message]
+            }
         };
         let turn = Self {
             binding,
@@ -160,6 +187,24 @@ impl Turn {
                 })
                 .cloned()
                 .collect(),
+            ProviderWire::Gemini => {
+                let source = &response["choices"][0]["message"];
+                if source["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                {
+                    return None;
+                }
+                let mut message = json!({
+                    "role": "assistant",
+                    "content": source["content"],
+                });
+                if let Some(parts) = source.get("gemini_parts") {
+                    message["gemini_parts"] = parts.clone();
+                }
+                copy_reasoning(source, &mut message);
+                vec![message]
+            }
         };
         Some(Self {
             binding,
@@ -185,7 +230,7 @@ impl Turn {
 
     pub(crate) fn calls(&self) -> Vec<(&str, &str)> {
         match self.binding.wire {
-            ProviderWire::ChatCompletions => self
+            ProviderWire::ChatCompletions | ProviderWire::Gemini => self
                 .items
                 .first()
                 .and_then(|m| m["tool_calls"].as_array())
@@ -236,10 +281,22 @@ impl Turn {
     pub(crate) fn append_refusals(&self, messages: &mut Vec<Value>, scrub: impl Fn(&str) -> bool) {
         let mut items = self.items.clone();
         match self.binding.wire {
-            ProviderWire::ChatCompletions => {
+            ProviderWire::ChatCompletions | ProviderWire::Gemini => {
                 for call in items[0]["tool_calls"].as_array_mut().into_iter().flatten() {
                     if call["id"].as_str().is_some_and(&scrub) {
                         call["function"]["arguments"] = json!("{}");
+                    }
+                }
+                if self.binding.wire == ProviderWire::Gemini {
+                    for part in items
+                        .iter_mut()
+                        .filter_map(|message| message["gemini_parts"].as_array_mut())
+                        .flatten()
+                    {
+                        let call = &mut part["functionCall"];
+                        if call["id"].as_str().is_some_and(&scrub) {
+                            call["args"] = json!({});
+                        }
                     }
                 }
             }

@@ -4,7 +4,7 @@ namespace DL.Runtime.ModelDiscovery
 
 open DL.Native (ProviderKind)
 
-inductive Format where | openAI | anthropic | codex
+inductive Format where | openAI | anthropic | codex | gemini
   deriving DecidableEq
 inductive Authentication where | anonymous | draftKey | savedAccount
   deriving DecidableEq
@@ -23,6 +23,9 @@ def route (kind : ProviderKind) (base : String) : Option Route :=
   | .codex => some ⟨"https://chatgpt.com/backend-api/codex", "/models?client_version=0.162.0", .codex, .savedAccount⟩
   | .githubCopilot => (ProviderAuth.copilotBase (some base)).map (fun target => ⟨target, "/models", .openAI, .savedAccount⟩)
   | .anthropic => if base.isEmpty then none else some ⟨base, "/v1/models", .anthropic, .draftKey⟩
+  | .gemini =>
+    let target := ProviderAuth.geminiBase base
+    if target.isEmpty then none else some ⟨target, "/models", .gemini, .draftKey⟩
   | _ => if base.isEmpty then none else some ⟨base, "/models", .openAI, .draftKey⟩
 
 def pageLimit : Nat := 8
@@ -176,6 +179,9 @@ structure Contract : Prop where
     ∀ record, record ∈ matching snapshot id → cap ∈ record
   preservesStatus : ∀ stage status, ¬ (200 ≤ status ∧ status < 300) →
     httpFailure stage status = some (.http stage status)
+  geminiRoute : route .gemini "https://anyrouter.top" =
+    some ⟨"https://anyrouter.top/v1beta", "/models", .gemini, .draftKey⟩
+  geminiRequiresBase : route .gemini "" = none
 
 theorem verified : Contract := by
   constructor
@@ -208,5 +214,7 @@ theorem verified : Contract := by
     have candidates := (List.mem_filter.mp member).2
     simpa using (List.all_eq_true.mp candidates) record exactMatch
   · exact preservesHttpStatus
+  · native_decide
+  · native_decide
 
 end DL.Runtime.ModelDiscovery

@@ -8,16 +8,25 @@ use ureq::http::{HeaderMap, HeaderName, HeaderValue, header::USER_AGENT};
 pub(crate) fn apply_generation_options(body: &mut Value, model: &Model, wire: ProviderWire) {
     use ProviderWire::*;
     if let Some(temperature) = model.temperature {
-        body["temperature"] = Value::from(temperature);
+        if wire == Gemini {
+            body["generationConfig"]["temperature"] = Value::from(temperature);
+        } else {
+            body["temperature"] = Value::from(temperature);
+        }
     }
     let field = match wire {
         ChatCompletions => "max_completion_tokens",
         Messages => "max_tokens",
         Responses => "max_output_tokens",
         CodexEvents => return,
+        Gemini => "generationConfig.maxOutputTokens",
     };
     if let Some(limit) = model.max_completion_tokens.filter(|&n| n > 0) {
-        body[field] = Value::from(limit);
+        if wire == Gemini {
+            body["generationConfig"]["maxOutputTokens"] = Value::from(limit);
+        } else {
+            body[field] = Value::from(limit);
+        }
     }
 }
 
@@ -26,6 +35,7 @@ const HEADERS: &[&str] = &[
     "proxy-authorization",
     "x-api-key",
     "api-key",
+    "x-goog-api-key",
     "cookie",
     "host",
     "connection",
@@ -63,6 +73,10 @@ const BODY: &[&str] = &[
     "system",
     "previous_response_id",
     "conversation",
+    "contents",
+    "systemInstruction",
+    "generationConfig",
+    "toolConfig",
 ];
 
 pub(crate) struct RequestExtras {

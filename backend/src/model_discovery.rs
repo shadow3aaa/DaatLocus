@@ -47,6 +47,7 @@ enum Format {
     OpenAi,
     Anthropic,
     Codex,
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +175,13 @@ impl ModelDiscovery {
                     false,
                 )
             }
+            Provider::GeminiCompatible { .. } => {
+                let target = crate::provider_auth::gemini_base(base);
+                if target.is_empty() {
+                    return Err(CatalogError::MissingEndpoint);
+                }
+                (format!("{target}/models"), Format::Gemini, false)
+            }
             _ => {
                 if base.is_empty() {
                     return Err(CatalogError::MissingEndpoint);
@@ -226,12 +234,11 @@ impl ModelDiscovery {
                 .get(transport.as_ref())
                 .header("Accept", "application/json");
             if let Some(auth) = &auth {
-                if let Some(token) = auth.token.as_deref().filter(|s| !s.is_empty()) {
-                    request = if format == Format::Anthropic {
-                        request.header("x-api-key", token)
-                    } else {
-                        request.header("Authorization", format!("Bearer {token}"))
-                    };
+                if let Some((name, value)) = crate::provider_auth::inference_auth_header(
+                    provider.kind(),
+                    auth.token.as_deref(),
+                ) {
+                    request = request.header(name, value);
                 }
                 for (key, value) in &auth.headers {
                     request = request.header(key, value);
@@ -262,7 +269,7 @@ impl ModelDiscovery {
                     ureq::Error::Json(_) => CatalogError::InvalidJson,
                     e => transport_error(CatalogStage::Catalog, &e),
                 })?;
-            let field = if format == Format::Codex {
+            let field = if matches!(format, Format::Codex | Format::Gemini) {
                 "models"
             } else {
                 "data"
@@ -313,18 +320,21 @@ fn decode(
     open_code: bool,
 ) -> Option<DiscoveredModel> {
     let id = clean(
-        &row[if format == Format::Codex {
-            "slug"
-        } else {
-            "id"
+        &row[match format {
+            Format::Codex => "slug",
+            Format::Gemini => "name",
+            _ => "id",
         }],
     )?;
     let metadata = reference.lookup(catalog, id).unwrap_or_default();
+    let decoded_name = if format == Format::Gemini {
+        clean(&row["displayName"]).or_else(|| clean(&row["display_name"]))
+    } else {
+        clean(&row["name"]).or_else(|| clean(&row["display_name"]))
+    };
     Some(DiscoveredModel {
         id: id.to_owned(),
-        name: clean(&row["name"])
-            .or_else(|| clean(&row["display_name"]))
-            .map(str::to_owned),
+        name: decoded_name.map(str::to_owned),
         family: clean(&row["canonical_id"])
             .or_else(|| clean(&row["family"]))
             .map(str::to_owned),
