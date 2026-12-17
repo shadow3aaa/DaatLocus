@@ -328,7 +328,12 @@ pub(crate) fn composer(
             tick.with_mut(|n| *n = n.wrapping_add(1));
         }
     });
+    // Task phase lives in the backend; read the update counter here so the
+    // render slot's captured values change when task state changes.
     let _ = tick.get();
+    let has_input = !draft.text.trim().is_empty() || !draft.files.is_empty();
+    let following = running_task(core).is_some();
+    let stop = !has_input && with_backend(|b| Ok(b.can_stop_session(core))).unwrap_or(false);
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if picking.get() {
         tessera_ui::launch_once(async move {
@@ -436,10 +441,6 @@ pub(crate) fn composer(
                             .color(error_color)
                             .style(body_small);
                     }
-                    let following = running_task(core).is_some();
-                    let has_input = !d.text.trim().is_empty() || !d.files.is_empty();
-                    let stop = !has_input
-                        && with_backend(|b| Ok(b.can_stop_session(core))).unwrap_or(false);
                     let chat_available = defaults.get().is_some_and(|d| d.chat_available);
                     let can_send = has_input && !picking.get() && chat_available;
                     row()
