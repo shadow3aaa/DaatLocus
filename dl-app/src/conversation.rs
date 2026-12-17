@@ -19,6 +19,7 @@ use tessera_components::{
         loading_indicator::loading_indicator,
         material_icons::{filled, outlined},
         menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
+        scrollable::ScrollableController,
         split_buttons::{
             SplitButtonSize, split_button_layout, split_leading_button, split_trailing_button,
         },
@@ -422,6 +423,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         }
     });
     let scroll = remember(LazyListController::new);
+    let viewport_scroll = remember(ScrollableController::new);
     // Window y of the list's bottom edge, and whether to keep the newest
     // output in view as it grows.
     let viewport = remember(|| 0.0_f32);
@@ -522,7 +524,14 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     let offset =
                         (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
                     scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
-                    let position = scroll.with(|s| s.scroll_controller().child_position().y);
+                    // scroll_to_item keeps a pending index anchor until that
+                    // item is measured. Appending rows shifts the End item's
+                    // index, so clear the anchor at the resolved position; the
+                    // sentinel keeps following later layout changes.
+                    let target = viewport_scroll.with(|s| s.child_position());
+                    let offset = Px((-target.y).max(0.0).round() as i32);
+                    scroll.with_mut(|s| s.scroll_to(Dp::ZERO, Dp::from(offset)));
+                    let position = viewport_scroll.with(|s| s.child_position().y);
                     follow.with_mut(|f| f.position = position);
                 }
             });
@@ -535,7 +544,11 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                     },
                 ))
                 .item_spacing(Dp(12.0))
-                .controller(scroll);
+                // Unmeasured rows need a real extent so appending a row does
+                // not clamp the viewport before that row is measured.
+                .estimated_item_size(Dp(96.0))
+                .controller(scroll)
+                .viewport_controller(viewport_scroll);
             match history.get() {
                 Ok(rows) => {
                     let keys = rows.clone();
@@ -666,7 +679,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                 });
             }
             list.item_with_key(RowKey::End, move || {
-                bottom_sentinel(scroll, viewport, footer_height, follow);
+                bottom_sentinel(scroll, viewport_scroll, viewport, footer_height, follow);
             });
             // The footer floats over the list. The reference list overlays the
             // status bar without changing the footer's measured height.
@@ -1731,6 +1744,7 @@ impl Follow {
 #[tessera]
 fn bottom_sentinel(
     scroll: State<LazyListController>,
+    viewport_scroll: State<ScrollableController>,
     viewport: State<f32>,
     footer_height: State<Px>,
     follow: State<Follow>,
@@ -1747,7 +1761,11 @@ fn bottom_sentinel(
                 }
                 let bottom = viewport_end - inset.0 as f32;
                 let below = end - bottom;
-                let position = scroll.with(|s| s.scroll_controller().child_position().y);
+                // Read the viewport controller rather than LazyListController's
+                // build-time sync copy: wheel smoothing moves the viewport
+                // between builds, and comparing its stale position would
+                // misread the user's scroll up as content growth.
+                let position = viewport_scroll.with(|s| s.child_position().y);
                 let mut next = follow.get().observe(position, below);
                 if next.active && below > FOLLOW_EPSILON {
                     let offset = Px((-position + below).round() as i32);
