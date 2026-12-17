@@ -1,11 +1,9 @@
-use std::time::Duration;
-
 pub(crate) use dl_backend::ThemeMode;
 use dl_backend::{FrontendSettings, FrontendSettingsUpdate};
 use tessera_components::md3::theme::TextStyle;
 use tessera_ui::{
-    Dp, RenderSlot, State, launch, provide_context, remember, remember_with_key, tessera,
-    winit::window::Theme,
+    Dp, RenderSlot, State, SystemBarsAppearance, SystemBarsController, SystemTheme,
+    SystemThemeController, provide_context, remember, remember_with_key, tessera,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,19 +36,6 @@ pub(crate) fn chat_style(mut style: TextStyle, settings: FrontendSettings) -> Te
     style
 }
 
-#[cfg(target_os = "android")]
-fn system_theme() -> Option<Theme> {
-    let context = tessera_ui::PluginContext::current()?;
-    let app = context.android_app();
-    let night = crate::android::is_night(app).ok()?;
-    Some(if night { Theme::Dark } else { Theme::Light })
-}
-
-#[cfg(not(target_os = "android"))]
-fn system_theme() -> Option<Theme> {
-    tessera_platform::window::with_desktop(|desktop| desktop.window().theme()).flatten()
-}
-
 #[tessera]
 pub(crate) fn app_theme(child: RenderSlot) {
     let appearance = Appearance {
@@ -59,34 +44,16 @@ pub(crate) fn app_theme(child: RenderSlot) {
         }),
         save_failed: remember(|| false),
     };
-    let system = remember(system_theme);
     let settings = appearance.settings.get();
-    let mode = settings.theme_mode;
-    if let Some(theme) = system_theme() {
-        system.set_if_changed(Some(theme));
-    }
-    // This Tessera revision doesn't expose window theme change events.
-    // Sample only while following the system, without repainting unchanged values.
-    launch(mode, async move {
-        if mode == ThemeMode::System {
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Some(theme) = system_theme() {
-                    system.set_if_changed(Some(theme));
-                }
-            }
-        }
-    });
-    let dark = match mode {
-        ThemeMode::System => system.get() == Some(Theme::Dark),
+    let dark = match settings.theme_mode {
+        ThemeMode::System => SystemThemeController::current().theme() == Some(SystemTheme::Dark),
         ThemeMode::Light => false,
         ThemeMode::Dark => true,
     };
-    #[cfg(target_os = "android")]
-    launch(dark, async move {
-        if let Err(error) = crate::android::apply_theme(dark) {
-            eprintln!("DL Android theme: {error:#}");
-        }
+    SystemBarsController::current().set_appearance(if dark {
+        SystemBarsAppearance::Dark
+    } else {
+        SystemBarsAppearance::Light
     });
     let theme = remember_with_key((dark, settings.monet_seed), || {
         crate::fonts::theme(settings.monet_seed, dark)
