@@ -92,6 +92,7 @@ enum TaskState {
     Working,
     Mailbox,
     Waiting(&'static str),
+    Retrying { attempt: usize, reason: String },
     Failed(String),
     Stopped,
 }
@@ -195,7 +196,16 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
     let mut statuses = BTreeMap::new();
     for (r, job, _) in backend.tasks(core) {
         if r.children.is_empty() {
-            let state = TaskState::of(&job.phase);
+            let state = match job.phase {
+                dl_backend::Phase::Running => backend
+                    .provider_retry(&r)
+                    .map(|retry| TaskState::Retrying {
+                        attempt: retry.attempt,
+                        reason: retry.reason,
+                    })
+                    .or_else(|| TaskState::of(&job.phase)),
+                _ => TaskState::of(&job.phase),
+            };
             let steps = crate::timeline::visible_steps(&backend.trace(&r).unwrap_or_default());
             let mut steps = (!steps.is_empty()).then(|| Arc::new(steps));
             for (ordinal, body) in std::iter::once(job.body).chain(job.inbox).enumerate() {
@@ -1615,11 +1625,18 @@ fn task_status(state: TaskState, generating: bool) {
             .color(scheme.on_surface_variant);
         return;
     }
-    let failed = matches!(state, TaskState::Failed(_));
+    let failed = matches!(state, TaskState::Failed(_) | TaskState::Retrying { .. });
     let label = match &state {
         TaskState::Failed(reason) => {
             I18N.format("task-failed", [("reason", reason.clone().into())])
         }
+        TaskState::Retrying { attempt, reason } => I18N.format(
+            "task-retrying",
+            [
+                ("attempt", (*attempt as i64).into()),
+                ("reason", reason.clone().into()),
+            ],
+        ),
         _ => I18N.text("task-stopped"),
     };
     row()

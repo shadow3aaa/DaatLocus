@@ -191,23 +191,26 @@ impl Profile {
     pub(crate) fn for_model(provider: &Provider, model: &Model) -> Self {
         use ProviderWire::*;
         let wire = provider.model_wire(model);
-        if wire == ProviderWire::Gemini {
-            return Self::default();
-        }
         let id = model.model_id.as_str();
         let entries = catalog();
         let (adapter, metadata) = if let Some(scope) = scope(provider) {
             (adapter(scope), entries.get(&(scope, id)).copied())
-        } else if !matches!(wire, Messages) {
+        } else {
+            // Unindexed compatible bases expose only the canonical family's
+            // effort levels from models.dev; toggle and token dialects stay
+            // scoped to a known provider.
+            let source = match wire {
+                Messages => return Self::default(),
+                Gemini => "google",
+                _ => "openai",
+            };
             (
                 Adapter::Standard,
-                entries.get(&("openai", id)).map(|m| Metadata {
+                entries.get(&(source, id)).copied().map(|m| Metadata {
                     efforts: m.efforts,
                     ..Metadata::default()
                 }),
             )
-        } else {
-            return Self::default();
         };
         let Some(metadata) = metadata else {
             return Self::default();
@@ -314,11 +317,14 @@ impl Profile {
             if let Some(s) = switch.filter(|&s| enabled && s != Switch::ReasoningEnabled) {
                 s.apply(body, true);
             }
-            if let Some((group, key)) = field.split_once('.') {
-                body[group][key] = effort.into();
-            } else {
-                body[field] = effort.into();
+            let mut target = body;
+            for part in field.split('.') {
+                if !target.is_object() {
+                    *target = serde_json::json!({});
+                }
+                target = &mut target[part];
             }
+            *target = effort.into();
             return;
         }
         if enabled && let Some((field, range)) = self.tokens {

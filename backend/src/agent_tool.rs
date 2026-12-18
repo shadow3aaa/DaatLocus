@@ -33,29 +33,57 @@ pub(crate) fn goal_items(object: &Map<String, Value>) -> Result<&[Value]> {
 }
 
 /// Gemini function declarations use the v1beta schema subset: no
-/// `additionalProperties` and uppercase type names, with nested unions kept.
+/// `additionalProperties` and uppercase type names. A bare `required`
+/// `anyOf` branch inherits its enclosing object shape so every branch has the
+/// OBJECT type and declared properties Gemini requires.
 pub(crate) fn gemini_schema(value: &Value) -> Value {
-    match value {
-        Value::Object(fields) => {
-            let mut out = Map::new();
-            for (key, item) in fields {
-                if key == "additionalProperties" {
-                    continue;
-                }
-                let transformed = if key == "type" {
-                    item.as_str()
-                        .map(|kind| Value::String(kind.to_ascii_uppercase()))
-                        .unwrap_or_else(|| item.clone())
-                } else {
-                    gemini_schema(item)
-                };
-                out.insert(key.clone(), transformed);
-            }
-            Value::Object(out)
+    let Value::Object(fields) = value else {
+        return match value {
+            Value::Array(items) => Value::Array(items.iter().map(gemini_schema).collect()),
+            other => other.clone(),
+        };
+    };
+    let base_type = fields.get("type").and_then(Value::as_str);
+    let properties = fields.get("properties");
+    let mut out = Map::new();
+    for (key, item) in fields {
+        if key == "additionalProperties" {
+            continue;
         }
-        Value::Array(items) => Value::Array(items.iter().map(gemini_schema).collect()),
-        other => other.clone(),
+        if key == "anyOf"
+            && let Value::Array(branches) = item
+        {
+            let branches = branches
+                .iter()
+                .map(|branch| {
+                    let mut branch = gemini_schema(branch);
+                    if let Value::Object(branch_fields) = &mut branch
+                        && !branch_fields.contains_key("type")
+                        && base_type.is_some_and(|kind| kind.eq_ignore_ascii_case("object"))
+                    {
+                        branch_fields.insert("type".into(), Value::String("OBJECT".into()));
+                        if let Some(properties) = properties {
+                            branch_fields
+                                .entry("properties")
+                                .or_insert_with(|| gemini_schema(properties));
+                        }
+                    }
+                    branch
+                })
+                .collect();
+            out.insert(key.clone(), Value::Array(branches));
+            continue;
+        }
+        let transformed = if key == "type" {
+            item.as_str()
+                .map(|kind| Value::String(kind.to_ascii_uppercase()))
+                .unwrap_or_else(|| item.clone())
+        } else {
+            gemini_schema(item)
+        };
+        out.insert(key.clone(), transformed);
     }
+    Value::Object(out)
 }
 
 /// Gemini functionCall args and functionResponse payloads are JSON objects.

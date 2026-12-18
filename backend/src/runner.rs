@@ -1554,11 +1554,30 @@ impl TitleRequest {
     }
 }
 
+/// A retryable inference failure waiting on the next Provider attempt, or the
+/// retry attempt currently in flight. `retry_in_ms` is the remaining backoff
+/// and is absent while that retry request is in flight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRetry {
+    /// One-based retry number, at most five.
+    pub attempt: usize,
+    pub retry_in_ms: Option<u64>,
+    pub reason: String,
+}
+
+struct RetryWait {
+    attempt: usize,
+    deadline: Option<Instant>,
+    reason: String,
+}
+
 pub struct Runner {
     tx: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
     round: VecDeque<Actor>,
     pending: VecDeque<(Invocation, Step)>,
+    retry_wait: BTreeMap<Request, RetryWait>,
+    retry_generation: u64,
     batches: BTreeMap<Request, NativeBatch>,
     teams: TeamRunner,
     terminal: terminal::Terminal,
@@ -2278,6 +2297,8 @@ impl Default for Runner {
             trace_rx,
             round: VecDeque::new(),
             pending: VecDeque::new(),
+            retry_wait: BTreeMap::new(),
+            retry_generation: 0,
             batches: BTreeMap::new(),
             teams: TeamRunner::default(),
             terminal: terminal::Terminal::default(),
@@ -2295,6 +2316,34 @@ impl Default for Runner {
     }
 }
 impl Runner {
+    pub fn retry_revision(&self) -> u64 {
+        self.retry_generation
+    }
+
+    pub fn provider_retry(&self, r: &Request) -> Option<ProviderRetry> {
+        self.retry_wait.get(r).map(|wait| ProviderRetry {
+            attempt: wait.attempt,
+            retry_in_ms: wait.deadline.map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            }),
+            reason: wait.reason.clone(),
+        })
+    }
+
+    fn set_retry(&mut self, r: Request, wait: RetryWait) {
+        self.retry_wait.insert(r, wait);
+        self.retry_generation = self.retry_generation.wrapping_add(1);
+    }
+
+    fn clear_retry(&mut self, r: &Request) {
+        if self.retry_wait.remove(r).is_some() {
+            self.retry_generation = self.retry_generation.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn team_needs_pump(&self, s: &Store) -> bool {
         self.teams.needs_pump(s)
     }
@@ -2380,6 +2429,12 @@ impl Runner {
             return Ok(false);
         }
         let g = s.generation;
+        let retrying = self.retry_wait.len();
+        self.retry_wait
+            .retain(|r, _| s.kernel.jobs.get(r).is_some_and(|j| j.phase.live()));
+        if self.retry_wait.len() != retrying {
+            self.retry_generation = self.retry_generation.wrapping_add(1);
+        }
         self.batches
             .retain(|r, batch| batch.generation == g && batch_live(s, r, batch.actor));
         self.terminal.fence(|owner, request, root, launch| {
@@ -2437,11 +2492,18 @@ impl Runner {
                 && let Some(base) = PROVIDER_BACKOFF.get(i.provider_retries)
             {
                 let delay = (*base).max(transient.retry_after).min(PROVIDER_BACKOFF[4]);
+                let attempt = i.provider_retries + 1;
+                let deadline = Instant::now() + Duration::from_secs(delay);
                 i.provider_retries += 1;
-                self.pending.push_back((
-                    i,
-                    Step::RetryProvider(Instant::now() + Duration::from_secs(delay)),
-                ));
+                self.set_retry(
+                    i.r.clone(),
+                    RetryWait {
+                        attempt,
+                        deadline: Some(deadline),
+                        reason: transient.reason.clone(),
+                    },
+                );
+                self.pending.push_back((i, Step::RetryProvider(deadline)));
                 continue;
             }
             let answer = if transient.is_some() {
@@ -2449,6 +2511,7 @@ impl Runner {
             } else {
                 answer
             };
+            self.clear_retry(&i.r);
             i.provider_retries = 0;
             i.model_returned = true;
             let step = match answer {
@@ -2683,11 +2746,16 @@ impl Runner {
                 if !s.kernel.online()
                     || (!i.r.children.is_empty() && !crate::team::live(&s.kernel, &i.r, i.t.actor))
                 {
+                    self.clear_retry(&i.r);
                     step = Step::Release;
                 } else if Instant::now() < deadline {
                     self.pending.push_back((i, step));
                     return Ok(());
                 } else {
+                    if let Some(wait) = self.retry_wait.get_mut(&i.r) {
+                        wait.deadline = None;
+                        self.retry_generation = self.retry_generation.wrapping_add(1);
+                    }
                     step = Step::Start;
                 }
             }

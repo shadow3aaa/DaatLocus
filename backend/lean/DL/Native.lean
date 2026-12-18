@@ -261,6 +261,29 @@ theorem inferenceRetryBound {failure used after delay} (h : inferenceRetry failu
     subst delay
     exact ⟨List.getElem?_eq_some_iff.mp d |>.1, Nat.min_le_left ..⟩
 
+/-- A retryable inference failure exposes the upcoming one-based retry number
+    and its backoff delay. The reason text is host-supplied Provider detail and
+    does not change this schedule. -/
+structure RetryStatus where
+  attempt : Nat
+  delaySecs : Nat
+  deriving DecidableEq
+
+def retryStatus (failure : ProviderFailure) (used retryAfter : Nat) : Option RetryStatus :=
+  (inferenceRetry failure used retryAfter).map fun delay => ⟨used + 1, delay⟩
+
+theorem retryStatusBound {failure used after status}
+    (h : retryStatus failure used after = some status) :
+    status.attempt = used + 1 ∧ used < 5 ∧ status.delaySecs ≤ 300 := by
+  unfold retryStatus at h
+  cases h' : inferenceRetry failure used after with
+  | none => simp [h'] at h
+  | some delay =>
+    simp [h'] at h
+    cases h
+    have bound := inferenceRetryBound h'
+    exact ⟨rfl, bound.1, bound.2⟩
+
 theorem noPermanentRetry (used after : Nat) : inferenceRetry .permanent used after = none := rfl
 
 theorem defaultBackoff : (List.range 6).map (fun n => inferenceRetry (.http 429) n 0) =
@@ -297,6 +320,8 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   onlyInteractiveCorrects : ∀ used, correctTool false true used = .exhausted
   correctionBound : ∀ used, correctTool true true used = .retry (used + 1) ↔ used < maxToolCorrections
   retryBound : ∀ failure used after delay, inferenceRetry failure used after = some delay → used < 5 ∧ delay ≤ 300
+  retryStatusBound : ∀ failure used after status, retryStatus failure used after = some status →
+    status.attempt = used + 1 ∧ used < 5 ∧ status.delaySecs ≤ 300
   noPermanentFailureRetry : ∀ used after, inferenceRetry .permanent used after = none
   recoveredUnknown : recoveredTool true none = .unknown
   followContents : ∀ read s r p a b, resolvedInbox read r (.follow p a b :: s) =
@@ -327,6 +352,7 @@ theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   by intros; simp [correctTool],
   by intro used; by_cases h : used < maxToolCorrections <;> simp [correctTool, h],
   fun _ _ _ _ => inferenceRetryBound,
+  fun _ _ _ _ => retryStatusBound,
   noPermanentRetry,
   unknownIsNotConfirmed,
   by intros; split <;> simp_all [resolvedInbox],

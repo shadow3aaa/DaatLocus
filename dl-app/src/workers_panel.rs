@@ -5,7 +5,7 @@ use crate::{
     host::{conversation_updates, with_backend},
     res::I18N,
 };
-use dl_backend::{Actor, Outcome, Phase, Request, TraceStep};
+use dl_backend::{Actor, Outcome, Phase, ProviderRetry, Request, TraceStep};
 use std::sync::Arc;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -28,7 +28,9 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding};
-use tessera_ui::{Callback, Dp, Modifier, State, key, launch_once, remember, tessera, use_context};
+use tessera_ui::{
+    Callback, Dp, Modifier, State, key, launch, launch_once, remember, tessera, use_context,
+};
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct WorkerEntry {
@@ -39,6 +41,7 @@ pub(crate) struct WorkerEntry {
     phase: Phase,
     notes: Vec<String>,
     steps: Arc<Vec<TraceStep>>,
+    retry: Option<ProviderRetry>,
 }
 
 fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
@@ -67,6 +70,7 @@ fn worker_entries(core: Actor) -> Vec<WorkerEntry> {
                 steps: Arc::new(crate::timeline::visible_steps(
                     &b.trace(&request).unwrap_or_default(),
                 )),
+                retry: b.provider_retry(&request),
                 request,
                 worker: job.actor,
                 goal: job.body.text,
@@ -119,7 +123,12 @@ pub(crate) fn workers_status(core: Actor, sheet: State<SideSheetController>) {
         return;
     }
     let live = entries.len();
-    let label = I18N.format("workers-running", [("count", (live as i64).into())]);
+    let retrying = entries.iter().filter(|e| e.retry.is_some()).count();
+    let label = if retrying > 0 {
+        I18N.format("workers-retrying", [("count", (retrying as i64).into())])
+    } else {
+        I18N.format("workers-running", [("count", (live as i64).into())])
+    };
     // Apart from the composer: a gap below and an inset from its edge.
     boxed()
         .modifier(Modifier::new().padding(Padding::new(Dp(4.0), Dp::ZERO, Dp(4.0), Dp(8.0))))
@@ -283,7 +292,11 @@ fn status_mark(phase: Phase) {
 fn worker_row(entry: WorkerEntry, selected: State<Option<Request>>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let calls = entry.steps.iter().filter(|s| s.call.is_some()).count();
-    let mut supporting = phase_label(&entry.phase);
+    let mut supporting = if entry.retry.is_some() {
+        I18N.text("worker-retrying-state")
+    } else {
+        phase_label(&entry.phase)
+    };
     if calls > 0 {
         supporting = I18N.format(
             "workers-row-calls",
@@ -338,12 +351,37 @@ fn worker_detail(
     let live = entry.phase.live();
     let (core, worker) = (entry.request.core, entry.worker);
     let request = entry.request.clone();
+    let retry_tick = remember(|| 0_u64);
+    let retrying = live && entry.retry.is_some();
+    let countdown = retrying
+        && entry
+            .retry
+            .as_ref()
+            .is_some_and(|retry| retry.retry_in_ms.is_some());
+    launch(countdown, async move {
+        if !countdown {
+            return;
+        }
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            retry_tick.with_mut(|n| *n = n.wrapping_add(1));
+        }
+    });
+    let _ = retry_tick.get();
+    let retry = if live {
+        with_backend(|b| Ok(b.provider_retry(&request)))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     column()
         .modifier(safe_content(Modifier::new().fill_max_size()))
         .children(move || {
             sheet_header(entry.title.clone(), back, true);
             let entry = entry.clone();
             let request = request.clone();
+            let retry = retry.clone();
             column()
                 .modifier(
                     Modifier::new()
@@ -377,6 +415,30 @@ fn worker_detail(
                         text(entry.goal.clone())
                             .style(body_medium)
                             .color(on_surface);
+                    }
+                    if let Some(retry) = retry.as_ref() {
+                        spacer().modifier(Modifier::new().height(Dp(12.0)));
+                        let message = match retry.retry_in_ms {
+                            Some(ms) => I18N.format(
+                                "worker-retrying",
+                                [
+                                    ("attempt", (retry.attempt as i64).into()),
+                                    ("seconds", (ms.div_ceil(1000).max(1) as i64).into()),
+                                    ("reason", retry.reason.clone().into()),
+                                ],
+                            ),
+                            None => I18N.format(
+                                "worker-retrying-now",
+                                [
+                                    ("attempt", (retry.attempt as i64).into()),
+                                    ("reason", retry.reason.clone().into()),
+                                ],
+                            ),
+                        };
+                        text(message)
+                            .modifier(Modifier::new().fill_max_width())
+                            .style(body_small)
+                            .color(error_color);
                     }
                     match &entry.phase {
                         Phase::Finished(Outcome::Success(body)) if !body.text.is_empty() => {

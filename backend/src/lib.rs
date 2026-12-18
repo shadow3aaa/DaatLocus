@@ -33,6 +33,7 @@ mod provider_auth;
 mod provider_probe;
 mod reasoning;
 mod runner;
+pub use runner::ProviderRetry;
 pub mod sandbox;
 mod skills;
 mod store;
@@ -849,6 +850,11 @@ impl Backend {
             .ok()
             .flatten()
     }
+    /// Volatile Provider retry status for a live task, if it is waiting on a
+    /// retryable failure or retrying the provider request.
+    pub fn provider_retry(&self, r: &Request) -> Option<ProviderRetry> {
+        self.runner.provider_retry(r)
+    }
     /// Active conversation tasks with the latest Owner text revisions applied.
     pub fn tasks(&self, core: Actor) -> Vec<(Request, Job, Option<Destination>)> {
         let k = &self.store.kernel;
@@ -1255,9 +1261,11 @@ impl Backend {
         let mcp_changed = self.mcp_stdio.pump(&self.store);
         let github_changed = self.github.pump(&mut self.store)?;
         let timers_changed = self.store.pump_timers()?;
+        let retry_revision = self.runner.retry_revision();
         let timeline_changed =
             self.runner
                 .pump(&mut self.store, &mut self.mcp_stdio, &mut self.github)?;
+        let retry_changed = retry_revision != self.runner.retry_revision();
         let mcp_changed = mcp_changed?;
         let mut accepted = vec![];
         for id in self.store.project(self.cursor)? {
@@ -1271,6 +1279,7 @@ impl Backend {
             mcp_changed
                 || terminal_mode_changed
                 || timeline_changed
+                || retry_changed
                 || github_changed
                 || timers_changed
                 || n != self.store.kernel.length

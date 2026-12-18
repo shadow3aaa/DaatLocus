@@ -127,7 +127,6 @@ def reasoningProfile (adapter : ReasoningAdapter) (wire : ProviderAuth.Wire)
     (nativeMessages legacyClaude : Bool) (metadata : ReasoningMetadata) : ReasoningProfile :=
   let messages := wire = .messages
   let chat := wire = .chatCompletions
-  let gemini := wire = .gemini
   let router := adapter = .router
   let anthropic := adapter = .anthropic
   let deepseek := adapter = .deepseek
@@ -151,7 +150,6 @@ def reasoningProfile (adapter : ReasoningAdapter) (wire : ProviderAuth.Wire)
     else if router && !messages then some (.reasoningMaxTokens, range)
     else if dashscope && chat then some (.thinkingBudget, range)
     else none
-  if gemini then {} else
   { efforts := if deepseek && !messages && !chat && metadata.toggle then "none" :: metadata.efforts
                else metadata.efforts
     effortField := if !legacyClaude && (!messages || anthropic || gateway || deepseek) then some (reasoningField router wire) else none
@@ -706,8 +704,13 @@ structure Contract : Prop where
   unsetTemperatureOmitted : ∀ {α : Type} (wire : ProviderAuth.Wire), @samplingFields α wire none = []
   geminiTemperatureNested : @samplingFields Nat .gemini (some 1) = [("generationConfig.temperature", 1)]
   geminiOutputNested : effectiveOutput .gemini (some 4096) = some 4096
-  geminiNoReasoning : ∀ adapter metadata budget output,
-    reasoningOptions (reasoningProfile adapter .gemini false false metadata) output budget = []
+  geminiModelsDevEfforts : ∀ efforts,
+    (reasoningProfile .standard .gemini false false { efforts := efforts }).efforts = efforts ∧
+    (reasoningProfile .standard .gemini false false { efforts := efforts }).effortField =
+      some "generationConfig.thinkingConfig.thinkingLevel"
+  geminiEffortOption : reasoningOptions
+    (reasoningProfile .standard .gemini false false { efforts := ["low", "medium", "high", "xhigh"] })
+    none .high = [("generationConfig.thinkingConfig.thinkingLevel", .string "high")]
   geminiHeaderReserved : extensionsAllowed false { headers := [("x-goog-api-key", "k")] } = false
   geminiBodyReserved : extensionsAllowed false { bodyFields := ["contents"] } = false
   knownOutputInitialized : ∀ n agent, n > 0 →
@@ -840,8 +843,8 @@ theorem verified : Contract := by
   · intros; rfl
   · rfl
   · native_decide
-  · intro adapter metadata budget output
-    cases budget <;> rfl
+  · intro efforts; exact ⟨rfl, rfl⟩
+  · rfl
   · native_decide
   · native_decide
   · intro n agent positive; simp [initialRequestOptions, inferenceUserAgent, positive]
