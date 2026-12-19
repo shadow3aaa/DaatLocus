@@ -888,6 +888,14 @@ impl Shape {
             Self::Natural => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
         }
     }
+
+    fn expected(&self) -> String {
+        match *self {
+            Self::Bool => "a boolean".into(),
+            Self::Text(n) => format!("a string of at most {n} bytes"),
+            Self::Natural => "a non-negative integer".into(),
+        }
+    }
 }
 
 pub(crate) fn parameters(fields: &[Field]) -> Value {
@@ -905,10 +913,18 @@ pub(crate) fn validate(fields: &[Field], value: &Value) -> Result<()> {
         anyhow::bail!("Unknown canonical tool argument: {key:?}");
     }
     for Field(name, required, shape) in fields {
-        ensure!(
-            map.get(*name).map_or(!*required, |v| shape.accepts(v)),
-            "Invalid tool argument: {name}"
-        );
+        match map.get(*name) {
+            Some(value) => ensure!(
+                shape.accepts(value),
+                "Invalid tool argument: {name} (expected {})",
+                shape.expected()
+            ),
+            None => ensure!(
+                !*required,
+                "Invalid tool argument: {name} (required, expected {})",
+                shape.expected()
+            ),
+        }
     }
     Ok(())
 }

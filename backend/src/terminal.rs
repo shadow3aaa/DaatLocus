@@ -36,6 +36,7 @@ pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS terminal_workspaces 
 );";
 const MAX_HANDLES: usize = 16;
 const CHUNK: usize = 16 * 1024;
+const MAX_COMMAND: usize = 16 * 1024;
 const MAX_INPUT: usize = 8192;
 
 /// Trusted host configuration, never derived from model input.
@@ -480,7 +481,7 @@ impl Access {
 
     fn invocation(&self, args: Exec, port: Option<&Path>) -> Result<sandbox::Invocation> {
         ensure!(
-            !args.cmd.is_empty() && args.cmd.len() <= 8192 && !args.cmd.contains('\0'),
+            !args.cmd.is_empty() && args.cmd.len() <= MAX_COMMAND && !args.cmd.contains('\0'),
             "Terminal command is empty, too long or contains NUL"
         );
         let current = self.workspace.canonicalize()?;
@@ -660,9 +661,9 @@ impl Registration {
 const TOOLS: &[Registration] = &[
     Registration {
         name: "bash",
-        description: "Bash 5.3-compatible (Rubash). Each call starts a new shell in the current terminal mode. Set tty=true for a PTY. If a session_id is returned, poll it with write_stdin and empty chars.",
+        description: "Bash 5.3-compatible (Rubash). Each call starts a new shell in the current terminal mode. Set tty=true for a PTY. If a session_id is returned, poll it with write_stdin and empty chars. Commands are limited to 16384 bytes; split larger file writes across multiple calls.",
         fields: &[
-            Field("cmd", true, Shape::Text(8192)),
+            Field("cmd", true, Shape::Text(MAX_COMMAND)),
             Field("workdir", false, Shape::Text(16384)),
             Field("tty", false, Shape::Bool),
             Field("yield_time_ms", false, Shape::Natural),

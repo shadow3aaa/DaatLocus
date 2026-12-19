@@ -419,7 +419,7 @@ def maxWord : Int := 18446744073709551615
     native sandbox still performs its own path and command checks. -/
 def terminalInput (tool : Terminal.Tool) : Schema :=
   match tool with
-  | .exec => .object [("cmd", true, .text 8192), ("workdir", false, .text 16384),
+  | .exec => .object [("cmd", true, .text 16384), ("workdir", false, .text 16384),
       ("tty", false, .bool), ("yield_time_ms", false, .integer 0 maxWord)]
   | .writeStdin => .object [("session_id", false, .text 41), ("chars", false, .text 8192),
       ("yield_time_ms", false, .integer 0 maxWord), ("output_id", false, .text 36),
