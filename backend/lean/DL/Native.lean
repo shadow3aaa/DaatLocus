@@ -239,27 +239,38 @@ inductive ProviderFailure where
   | http (status : Nat) | transientTransport | permanent
   deriving DecidableEq
 
-def ProviderFailure.retryable : ProviderFailure → Bool
-  | .http status => [408, 429, 500, 502, 503, 504].contains status
-  | .transientTransport => true
-  | .permanent => false
+def ProviderFailure.backoff : ProviderFailure → List Nat
+  | .http status => if [408, 429, 500, 502, 503, 504].contains status then [20, 40, 80, 160, 300] else []
+  | .transientTransport => [2, 10, 30, 80, 160]
+  | .permanent => []
 
-/-- Delays for five retries after the initial inference request. Retry-After
-    seconds can extend, but not shorten, the delay, up to 300 seconds. -/
+def ProviderFailure.retryable (failure : ProviderFailure) : Bool :=
+  !failure.backoff.isEmpty
+
+/-- Delays for five retries after the initial inference request. HTTP status
+    retries start at 20s for rate-limit/overload recovery; transient transport
+    failures (dropped or stale sockets, proxy/TLS EOF, timeouts) start at 2s so
+    a fresh connection can recover promptly. Retry-After seconds can extend, but
+    not shorten, the delay, up to 300 seconds. -/
 def inferenceRetry (failure : ProviderFailure) (used retryAfter : Nat) : Option Nat :=
-  if failure.retryable then ([20, 40, 80, 160, 300][used]?).map (fun n => min 300 (max n retryAfter))
-  else none
+  (failure.backoff[used]?).map (fun n => min 300 (max n retryAfter))
 
 theorem inferenceRetryBound {failure used after delay} (h : inferenceRetry failure used after = some delay) :
     used < 5 ∧ delay ≤ 300 := by
   unfold inferenceRetry at h
-  split at h <;> try contradiction
-  cases d : [20, 40, 80, 160, 300][used]? with
+  cases d : failure.backoff[used]? with
   | none => simp [d] at h
   | some n =>
     simp [d] at h
     subst delay
-    exact ⟨List.getElem?_eq_some_iff.mp d |>.1, Nat.min_le_left ..⟩
+    have hlen : failure.backoff.length ≤ 5 := by
+      cases failure with
+      | http status =>
+        dsimp [ProviderFailure.backoff]
+        split <;> decide
+      | transientTransport | permanent => decide
+    have hlt : used < failure.backoff.length := List.getElem?_eq_some_iff.mp d |>.1
+    exact ⟨Nat.lt_of_lt_of_le hlt hlen, Nat.min_le_left ..⟩
 
 /-- A retryable inference failure exposes the upcoming one-based retry number
     and its backoff delay. The reason text is host-supplied Provider detail and
@@ -284,14 +295,18 @@ theorem retryStatusBound {failure used after status}
     have bound := inferenceRetryBound h'
     exact ⟨rfl, bound.1, bound.2⟩
 
-theorem noPermanentRetry (used after : Nat) : inferenceRetry .permanent used after = none := rfl
+theorem noPermanentRetry (used after : Nat) : inferenceRetry .permanent used after = none := by
+  simp [inferenceRetry, ProviderFailure.backoff]
 
 theorem defaultBackoff : (List.range 6).map (fun n => inferenceRetry (.http 429) n 0) =
     [some 20, some 40, some 80, some 160, some 300, none] := by decide
 
+theorem transportBackoff : (List.range 6).map (fun n => inferenceRetry .transientTransport n 0) =
+    [some 2, some 10, some 30, some 80, some 160, none] := by decide
+
 theorem noAuthenticationRetry (used after : Nat) :
     inferenceRetry (.http 401) used after = none ∧ inferenceRetry (.http 403) used after = none := by
-  exact ⟨rfl, rfl⟩
+  constructor <;> simp [inferenceRetry, ProviderFailure.backoff]
 
 inductive Recovery where
   | unverified | unknown | confirmed (outcome : Outcome)
@@ -322,6 +337,10 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   retryBound : ∀ failure used after delay, inferenceRetry failure used after = some delay → used < 5 ∧ delay ≤ 300
   retryStatusBound : ∀ failure used after status, retryStatus failure used after = some status →
     status.attempt = used + 1 ∧ used < 5 ∧ status.delaySecs ≤ 300
+  httpBackoffSchedule : (List.range 6).map (fun n => inferenceRetry (.http 429) n 0) =
+    [some 20, some 40, some 80, some 160, some 300, none]
+  transportBackoffSchedule : (List.range 6).map (fun n => inferenceRetry .transientTransport n 0) =
+    [some 2, some 10, some 30, some 80, some 160, none]
   noPermanentFailureRetry : ∀ used after, inferenceRetry .permanent used after = none
   recoveredUnknown : recoveredTool true none = .unknown
   followContents : ∀ read s r p a b, resolvedInbox read r (.follow p a b :: s) =
@@ -353,6 +372,8 @@ theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   by intro used; by_cases h : used < maxToolCorrections <;> simp [correctTool, h],
   fun _ _ _ _ => inferenceRetryBound,
   fun _ _ _ _ => retryStatusBound,
+  defaultBackoff,
+  transportBackoff,
   noPermanentRetry,
   unknownIsNotConfirmed,
   by intros; split <;> simp_all [resolvedInbox],

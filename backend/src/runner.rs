@@ -68,7 +68,12 @@ pub struct Invocation {
 }
 
 const MAX_TOOL_CORRECTIONS: usize = 3; // DL.Native.maxToolCorrections
-const PROVIDER_BACKOFF: [u64; 5] = [20, 40, 80, 160, 300]; // DL.Native.inferenceRetry
+const HTTP_PROVIDER_BACKOFF: [u64; 5] = [20, 40, 80, 160, 300]; // DL.Native.ProviderFailure.backoff (.http)
+const TRANSPORT_PROVIDER_BACKOFF: [u64; 5] = [2, 10, 30, 80, 160]; // DL.Native.ProviderFailure.backoff (.transientTransport)
+const MAX_PROVIDER_RETRY_SECS: u64 = 300; // DL.Native.inferenceRetry
+const PROVIDER_POOL_IDLE_AGE: Duration = Duration::from_secs(15); // DL.Runtime.ProviderNetwork.maxIdleAgeSecs
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(50); // DL.Runtime.ProviderNetwork.streamDrainMillis
+const MAX_STREAM_DRAIN_BYTES: usize = 4096; // DL.Runtime.ProviderNetwork.maxStreamDrainBytes
 
 #[derive(Debug)]
 struct ContextOverflow;
@@ -108,10 +113,29 @@ fn context_overflow(value: &Value) -> bool {
     .any(|needle| message.contains(needle))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransientKind {
+    Http,
+    Transport,
+}
+
 #[derive(Debug)]
 struct ProviderTransient {
+    kind: TransientKind,
     reason: String,
     retry_after: u64,
+}
+
+impl ProviderTransient {
+    fn delay(&self, used: usize) -> Option<u64> {
+        let schedule = match self.kind {
+            TransientKind::Http => &HTTP_PROVIDER_BACKOFF,
+            TransientKind::Transport => &TRANSPORT_PROVIDER_BACKOFF,
+        };
+        schedule
+            .get(used)
+            .map(|&base| base.max(self.retry_after).min(MAX_PROVIDER_RETRY_SECS))
+    }
 }
 
 impl std::fmt::Display for ProviderTransient {
@@ -142,6 +166,7 @@ fn provider_error(error: ureq::Error) -> anyhow::Error {
     ) || matches!(&error, ureq::Error::Io(e) if transient_io(e.kind()))
     {
         ProviderTransient {
+            kind: TransientKind::Transport,
             reason: format!("Temporary Provider connection failure: {error}"),
             retry_after: 0,
         }
@@ -150,6 +175,124 @@ fn provider_error(error: ureq::Error) -> anyhow::Error {
         anyhow::Error::new(error).context(
             "Model provider request failed; check the configuration and network connection",
         )
+    }
+}
+
+std::thread_local! {
+    static STREAM_DRAIN_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, Default)]
+struct DrainableConnector(ureq::unversioned::transport::DefaultConnector);
+
+#[derive(Debug)]
+struct DrainableTransport<T>(T);
+
+impl ureq::unversioned::transport::Connector<()> for DrainableConnector {
+    type Out = DrainableTransport<
+        <ureq::unversioned::transport::DefaultConnector as ureq::unversioned::transport::Connector<()>>::Out,
+    >;
+
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails<'_>,
+        chained: Option<()>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(self.0.connect(details, chained)?.map(DrainableTransport))
+    }
+}
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+    for DrainableTransport<T>
+{
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        mut timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<bool, ureq::Error> {
+        if let Some(deadline) = STREAM_DRAIN_DEADLINE.get() {
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(ureq::Error::Timeout(ureq::Timeout::RecvBody));
+            };
+            let clamped = match timeout.after.is_not_happening() {
+                true => remaining,
+                false => (*timeout.after).min(remaining),
+            };
+            timeout.after = clamped.into();
+        }
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+fn inference_agent() -> ureq::Agent {
+    static INFERENCE_POOL: std::sync::Mutex<Option<(Option<ureq::Proxy>, ureq::Agent)>> =
+        std::sync::Mutex::new(None);
+    let config = ureq::config::Config::builder()
+        .max_idle_age(PROVIDER_POOL_IDLE_AGE)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(ureq::config::AutoHeaderValue::None)
+        .build();
+    let proxy = config.proxy().cloned();
+    let mut guard = INFERENCE_POOL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((cached_proxy, agent)) = guard.as_ref()
+        && *cached_proxy == proxy
+    {
+        return agent.clone();
+    }
+    let agent = ureq::Agent::with_parts(
+        config,
+        DrainableConnector::default(),
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    );
+    *guard = Some((proxy, agent.clone()));
+    agent
+}
+
+/// DL.Runtime.ProviderNetwork.settleCompletedStream: once a reply is complete at
+/// the protocol layer, bounded tail draining lets clean HTTP/1.1 framing return
+/// the socket to the pool without failing or stalling on a non-closing peer.
+fn drain_completed_body(reader: &mut impl std::io::Read) {
+    struct ClearDrain;
+    impl Drop for ClearDrain {
+        fn drop(&mut self) {
+            STREAM_DRAIN_DEADLINE.set(None);
+        }
+    }
+    STREAM_DRAIN_DEADLINE.set(Some(Instant::now() + STREAM_DRAIN_TIMEOUT));
+    let _clear = ClearDrain;
+    let mut scratch = [0_u8; 512];
+    let mut drained = 0usize;
+    while drained < MAX_STREAM_DRAIN_BYTES {
+        let room = (MAX_STREAM_DRAIN_BYTES - drained).min(scratch.len());
+        match reader.read(&mut scratch[..room]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
     }
 }
 
@@ -1236,21 +1379,15 @@ fn send_model(
         &identity,
         &context,
     )?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(match purpose {
-            RequestPurpose::Assessment => agent_routing::ASSESSMENT_NETWORK_TIMEOUT,
-            RequestPurpose::PermissionReview => crate::permission::AUTO_NETWORK_TIMEOUT,
-            RequestPurpose::WorkerInbox => Duration::from_secs(20),
-            RequestPurpose::Title(_) => Duration::from_secs(20),
-            RequestPurpose::Chat { .. }
-            | RequestPurpose::IdleRouter
-            | RequestPurpose::HistorySummary => Duration::from_secs(90),
-        }))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .user_agent(ureq::config::AutoHeaderValue::None)
-        .build()
-        .into();
+    let agent = inference_agent();
+    let timeout = match purpose {
+        RequestPurpose::Assessment => agent_routing::ASSESSMENT_NETWORK_TIMEOUT,
+        RequestPurpose::PermissionReview => crate::permission::AUTO_NETWORK_TIMEOUT,
+        RequestPurpose::WorkerInbox | RequestPurpose::Title(_) => Duration::from_secs(20),
+        RequestPurpose::Chat { .. }
+        | RequestPurpose::IdleRouter
+        | RequestPurpose::HistorySummary => Duration::from_secs(90),
+    };
     let request_target = if wire == ProviderWire::Gemini {
         let url = provider
             .inference_endpoint(
@@ -1269,7 +1406,11 @@ fn send_model(
     } else {
         route.target.to_string()
     };
-    let mut req = agent.post(&request_target);
+    let mut req = agent
+        .post(&request_target)
+        .config()
+        .timeout_global(Some(timeout))
+        .build();
     if streamed {
         req = req.header("Accept", "text/event-stream");
     }
@@ -1407,6 +1548,7 @@ fn send_model(
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
         return Err(ProviderTransient {
+            kind: TransientKind::Http,
             reason: format!("Model provider returned HTTP {status}"),
             retry_after,
         }
@@ -1437,10 +1579,14 @@ fn send_model(
         .reader();
     if streamed {
         let mut stream = StreamAssembly::default();
-        for line in BufReader::new(&mut reader).lines() {
-            let line = line.map_err(|error| {
+        let mut lines = BufReader::new(&mut reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = lines.read_line(&mut line).map_err(|error| {
                 if transient_io(error.kind()) {
                     ProviderTransient {
+                        kind: TransientKind::Transport,
                         reason: format!("Model provider stream interrupted: {error}"),
                         retry_after: 0,
                     }
@@ -1449,24 +1595,31 @@ fn send_model(
                     anyhow::Error::new(error)
                 }
             })?;
-            if let Some(data) = line.strip_prefix("data:") {
+            if read == 0 {
+                return stream.finish(wire, false);
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if let Some(data) = trimmed.strip_prefix("data:") {
                 if data.trim() == "[DONE]" {
-                    return stream.finish(wire, true);
+                    let completed = stream.finish(wire, true)?;
+                    drain_completed_body(&mut lines);
+                    return Ok(completed);
                 }
                 // Check the envelope before extracting calls, just as for
                 // non-streaming replies; Value alone would coalesce keys.
                 let crate::agent_tool::StrictValue(event) = serde_json::from_str(data)?;
                 if let Some(done) = stream.event(wire, event, preview)? {
+                    drain_completed_body(&mut lines);
                     return Ok((done, wire));
                 }
             }
         }
-        return stream.finish(wire, false);
     }
     let reply = serde_json::from_reader::<_, crate::agent_tool::StrictValue>(&mut reader)
         .map_err(|error| {
             if error.io_error_kind().is_some_and(transient_io) {
                 ProviderTransient {
+                    kind: TransientKind::Transport,
                     reason: format!("Model provider response interrupted: {error}"),
                     retry_after: 0,
                 }
@@ -1476,6 +1629,7 @@ fn send_model(
             }
         })?
         .0;
+    drain_completed_body(&mut reader);
     if context_overflow(&reply) {
         return Err(ContextOverflow.into());
     }
@@ -2489,9 +2643,8 @@ impl Runner {
                 .err()
                 .and_then(|error| error.downcast_ref::<ProviderTransient>());
             if let Some(transient) = transient
-                && let Some(base) = PROVIDER_BACKOFF.get(i.provider_retries)
+                && let Some(delay) = transient.delay(i.provider_retries)
             {
-                let delay = (*base).max(transient.retry_after).min(PROVIDER_BACKOFF[4]);
                 let attempt = i.provider_retries + 1;
                 let deadline = Instant::now() + Duration::from_secs(delay);
                 i.provider_retries += 1;
@@ -4281,6 +4434,7 @@ impl StreamAssembly {
         if wire == ProviderWire::Gemini {
             if !end_marker && self.finish.as_str().is_none() {
                 return Err(ProviderTransient {
+                    kind: TransientKind::Transport,
                     reason: "Provider stream disconnected before the assistant reply completed"
                         .into(),
                     retry_after: 0,
@@ -4297,6 +4451,7 @@ impl StreamAssembly {
         );
         if !end_marker && self.finish.as_str().is_none() {
             return Err(ProviderTransient {
+                kind: TransientKind::Transport,
                 reason: "Provider stream disconnected before the assistant reply completed".into(),
                 retry_after: 0,
             }
