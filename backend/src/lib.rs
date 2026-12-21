@@ -21,7 +21,6 @@ mod native_read;
 mod native_router;
 mod native_router_read;
 mod native_terminal;
-mod native_timer;
 mod notice;
 mod permission;
 mod stream_preview;
@@ -329,14 +328,6 @@ impl Backend {
         approve: bool,
     ) -> Result<Option<bool>> {
         self.store.review_permission(core, id, approve)
-    }
-
-    /// Persistent override for automatic write review, enabled by default in each Session.
-    /// When enabled, requests may send their scope and reason to the
-    /// configured main model. Disabling fences in-flight review but does not
-    /// revoke existing grants. No review runs a tool or resumes a task.
-    pub fn set_worker_auto_review(&mut self, core: Actor, enabled: bool) -> Result<()> {
-        self.store.set_auto_review(core, enabled)
     }
 
     pub fn sandbox_status(&self) -> SandboxStatus {
@@ -1190,19 +1181,9 @@ impl Backend {
         Ok(())
     }
 
-    /// Schedules of this Session that can still fire, soonest first.
-    pub fn timers(&self, core: Actor) -> Result<Vec<timer::ScheduledTimer>> {
-        timer::list(self.store.mcp_db(), core)
-    }
-
     /// Schedules of every Session that can still fire, soonest first.
     pub fn all_timers(&self) -> Result<Vec<timer::TimerEntry>> {
         timer::list_all(self.store.mcp_db())
-    }
-
-    /// Whether automatic review is opted in for one sandbox operation.
-    pub fn worker_auto_review(&self, core: Actor) -> Result<bool> {
-        permission::auto_review_enabled(self.store.mcp_db(), core)
     }
 
     pub fn needs_pump(&self) -> bool {

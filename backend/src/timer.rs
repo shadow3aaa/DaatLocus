@@ -73,37 +73,16 @@ pub struct ScheduledTimer {
     pub paused: bool,
 }
 
-pub(crate) fn list(db: &Connection, core: Actor) -> Result<Vec<ScheduledTimer>> {
-    let mut stmt = db.prepare_cached(
-        "SELECT id,next_ms,interval_ms,content, manual_pause FROM agent_timer_schedules
-         WHERE core=?1 AND next_ms IS NOT NULL ORDER BY next_ms,id LIMIT 64",
-    )?;
-    stmt.query_map([core], |r| {
-        Ok(ScheduledTimer {
-            id: r.get(0)?,
-            next_at_ms: r.get(1)?,
-            interval_ms: r.get(2)?,
-            content: r.get(3)?,
-            paused: r.get(4)?,
-        })
-    })?
-    .collect::<rusqlite::Result<_>>()
-    .map_err(Into::into)
-}
-
-/// A schedule of any Session, and whether the agent created it
-/// (DL.AgentNativeTimer) rather than the owner.
+/// A schedule of any Session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerEntry {
     pub core: Actor,
     pub timer: ScheduledTimer,
-    pub by_agent: bool,
 }
 
 pub(crate) fn list_all(db: &Connection) -> Result<Vec<TimerEntry>> {
     let mut stmt = db.prepare_cached(
-        "SELECT s.core,s.id,s.next_ms,s.interval_ms,s.content,
-         EXISTS(SELECT 1 FROM native_timer_calls n WHERE n.schedule=s.id),s.manual_pause
+        "SELECT s.core,s.id,s.next_ms,s.interval_ms,s.content,s.manual_pause
          FROM agent_timer_schedules s WHERE s.next_ms IS NOT NULL ORDER BY s.next_ms,s.id LIMIT 512",
     )?;
     stmt.query_map([], |r| {
@@ -114,9 +93,8 @@ pub(crate) fn list_all(db: &Connection) -> Result<Vec<TimerEntry>> {
                 next_at_ms: r.get(2)?,
                 interval_ms: r.get(3)?,
                 content: r.get(4)?,
-                paused: r.get(6)?,
+                paused: r.get(5)?,
             },
-            by_agent: r.get(5)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()

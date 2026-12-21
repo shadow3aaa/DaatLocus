@@ -346,7 +346,8 @@ impl Store {
         crate::github::login::init(&tx)?;
         crate::team::init(&tx)?;
         crate::native_note::init(&tx)?;
-        tx.execute_batch(crate::native_timer::SCHEMA)?;
+        // Retired agent schedule ledger; live schedules remain in agent_timer_schedules.
+        tx.execute_batch("DROP TABLE IF EXISTS native_timer_calls;")?;
         tx.execute_batch(crate::native_read::SCHEMA)?;
         tx.execute_batch(crate::native_delegate::SCHEMA)?;
         tx.execute_batch(crate::native_terminal::SCHEMA)?;
@@ -514,22 +515,6 @@ impl Store {
             .into_iter()
             .filter(|scope| boundary.host_permission(core, worker, scope))
             .collect())
-    }
-
-    pub(crate) fn set_auto_review(&mut self, core: Actor, enabled: bool) -> Result<()> {
-        ensure!(
-            self.foreground && self.kernel.session_records.contains_key(&core),
-            "Automatic review policy is unavailable"
-        );
-        ensure!(
-            self.terminal
-                .as_ref()
-                .is_none_or(|host| *host.sandbox() == crate::SandboxStatus::Available),
-            "The native sandbox is not available"
-        );
-        crate::permission::set_auto_rule(&mut self.db, core, enabled)?;
-        self.terminal_mode_changed = true;
-        Ok(())
     }
 
     pub(crate) fn terminal_mode(&self, core: Actor) -> Result<crate::TerminalMode> {
@@ -2383,39 +2368,6 @@ impl Store {
         Ok(self
             .boundary()
             .note_allowed(self.kernel.policy_rev, r.core, turn.actor))
-    }
-
-    /// DL.AgentNativeTimer.eligible
-    pub(crate) fn timer_offer(&self, g: u64, r: &Request, turn: Turn) -> Result<bool> {
-        Ok(self.foreground
-            && self.generation == g
-            && self.kernel.online()
-            && self.kernel.owns(r, turn)
-            && self.idle_task_source(r)?.is_none()
-            && r.children.is_empty()
-            && crate::native_timer::existing(&self.db, r.core)?
-                < crate::native_timer::MAX_SCHEDULES)
-    }
-
-    /// DL.AgentNativeTimer.commit: schedule and call row in one transaction.
-    pub(crate) fn schedule_native(
-        &mut self,
-        g: u64,
-        r: &Request,
-        turn: Turn,
-        selection: &crate::native_timer::Selection,
-    ) -> Result<bool> {
-        let now = crate::timer::utc_ms()?;
-        if !self.timer_offer(g, r, turn)?
-            || !self.active_session(r.core)
-            || !crate::native_timer::admits(now, &selection.args)
-        {
-            return Ok(false);
-        }
-        let tx = self.db.transaction()?;
-        crate::native_timer::stage(&tx, r, turn.actor, now, selection)?;
-        tx.commit()?;
-        Ok(true)
     }
 
     pub(crate) fn save_native_note(

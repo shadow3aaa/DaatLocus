@@ -35,7 +35,6 @@ pub enum Answer {
     RouterRead(crate::native_router_read::Selection),
     NativeDelegate(crate::native_delegate::Selection),
     Note(crate::native_note::Selection),
-    Timer(crate::native_timer::Selection),
     ThreadRead(crate::native_read::Selection),
     Channel(crate::native_channel::Selection),
     Tool(crate::native_terminal::Selection),
@@ -472,7 +471,6 @@ enum Step {
     RouterRead(crate::native_router_read::Selection),
     NativeDelegate(crate::native_delegate::Selection),
     Note(crate::native_note::Selection),
-    Timer(crate::native_timer::Selection),
     ThreadRead(crate::native_read::Selection),
     Channel(crate::native_channel::Selection),
     CheckReceipt(Call),
@@ -491,7 +489,6 @@ fn router_plan(answer: Result<Answer>) -> CorePlan {
         Ok(Answer::RouterDispatch(decision)) => CorePlan::NativeFanOut(decision),
         Ok(
             Answer::Note(_)
-            | Answer::Timer(_)
             | Answer::RouterRead(_)
             | Answer::ThreadRead(_)
             | Answer::Channel(_)
@@ -523,7 +520,6 @@ impl Step {
                 Outcome::Failure("Router coordination requires a current Router capture.".into()),
             ),
             Ok(Answer::Note(selection)) => Self::Note(selection),
-            Ok(Answer::Timer(selection)) => Self::Timer(selection),
             Ok(Answer::ThreadRead(selection)) => Self::ThreadRead(selection),
             Ok(Answer::Channel(selection)) => Self::Channel(selection),
             Ok(Answer::Tool(invocation)) => Self::Terminal(invocation),
@@ -1009,12 +1005,6 @@ fn ask_config(
                         Answer::NativeDelegate(crate::native_delegate::Selection {
                             goals,
                             titles,
-                            correlation: crate::agent_tool::McpCorrelation { binding, call_id },
-                        })
-                    }
-                    NativeCall::Timer(args, call_id) => {
-                        Answer::Timer(crate::native_timer::Selection {
-                            args,
                             correlation: crate::agent_tool::McpCorrelation { binding, call_id },
                         })
                     }
@@ -3406,7 +3396,6 @@ impl Runner {
                 // Old note calls have no Provider correlation. Recover them
                 // read-only; native notes instead continue via the committed pair.
                 if !router {
-                    history.extend(crate::native_timer::receipts(s.mcp_db(), r, t.actor)?);
                     let notes = crate::native_note::receipts(s.mcp_db(), r, t.actor)?;
                     if notes.is_empty()
                         && let Some(c) = s.registered_notes(r).next()
@@ -3493,7 +3482,6 @@ impl Runner {
                     router_read: Vec::new(),
                     terminal: can_invoke,
                     note: !router && s.note_offer(g, r, t)?,
-                    timer: !router && s.timer_offer(g, r, t)?,
                     thread_read: if router {
                         Vec::new()
                     } else {
@@ -3972,17 +3960,6 @@ impl Runner {
                         message,
                     ),
                 }
-            }
-            Step::Timer(selection) => {
-                if !s.schedule_native(g, r, t, selection)? {
-                    return refuse(
-                        s,
-                        crate::native_timer::ALIAS,
-                        &selection.correlation,
-                        "The schedule is outside the allowed range or the limit is reached.",
-                    );
-                }
-                Ok(Some(Step::Start))
             }
             Step::Note(selection) => {
                 if !s.save_native_note(g, r, t, selection)? {

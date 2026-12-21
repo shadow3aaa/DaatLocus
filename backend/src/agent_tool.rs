@@ -118,8 +118,6 @@ pub(crate) struct Offers {
     pub review: bool,
     pub team: bool,
     pub note: bool,
-    /// DL.AgentNativeTimer: the main agent may schedule a message.
-    pub timer: bool,
     pub thread_read: Vec<crate::ThreadMessageId>,
     pub channel: bool,
     pub delegate: bool,
@@ -133,7 +131,6 @@ impl Offers {
             || self.review
             || self.team
             || self.note
-            || self.timer
             || !self.thread_read.is_empty()
             || self.channel
             || self.delegate
@@ -170,7 +167,6 @@ pub(crate) enum NativeCall {
     Terminal(terminal::Invocation, String, String),
     Permission(PermissionInput, String),
     Note(String, String),
-    Timer(crate::native_timer::Args, String),
     ThreadRead(crate::ThreadMessageId, String),
     Channel(crate::native_channel::Operation, String),
     Delegate(Vec<String>, Vec<Option<String>>, String),
@@ -193,7 +189,6 @@ impl NativeCall {
             Self::Terminal(_, _, id)
             | Self::Permission(_, id)
             | Self::Note(_, id)
-            | Self::Timer(_, id)
             | Self::ThreadRead(_, id)
             | Self::Channel(_, id)
             | Self::Delegate(_, _, id)
@@ -529,13 +524,6 @@ fn parse_call(
         return Ok(Some(NativeCall::Delegate(
             goals,
             titles,
-            native_id(call_id)?,
-        )));
-    }
-    if alias == crate::native_timer::ALIAS {
-        ensure!(offered.timer, "Schedule tool was not offered");
-        return Ok(Some(NativeCall::Timer(
-            crate::native_timer::parse(&args)?,
             native_id(call_id)?,
         )));
     }

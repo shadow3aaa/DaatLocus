@@ -297,11 +297,6 @@ pub(crate) fn terminal_mode(db: &Connection, core: Actor) -> Result<crate::Termi
     })
 }
 
-pub(crate) fn set_auto_rule(db: &mut Connection, core: Actor, enabled: bool) -> Result<()> {
-    use crate::TerminalMode::*;
-    set_terminal_mode(db, core, if enabled { Automatic } else { Manual })
-}
-
 pub(crate) fn save_terminal_mode(
     db: &Connection,
     core: Actor,

@@ -565,7 +565,6 @@ automation-all-sessions = All sessions
 automation-pick-session = Choose a session
 automation-github-new = Connect a repository
 automation-none = No automations
-automation-by-agent = Set by the agent
 automation-edit = Edit
 automation-save = Save
 automation-in-minutes = In { $count } min

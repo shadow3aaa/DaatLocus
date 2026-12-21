@@ -562,7 +562,6 @@ automation-all-sessions = 全部会话
 automation-pick-session = 选择会话
 automation-github-new = 连接仓库
 automation-none = 没有自动任务
-automation-by-agent = 智能体创建
 automation-edit = 编辑
 automation-save = 保存
 automation-in-minutes = { $count } 分钟后

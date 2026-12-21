@@ -1224,7 +1224,6 @@ fn automation_card(
                             (outlined::CODE_SVG, I18N.text("automation-event"))
                         }
                     };
-                    let by_agent = matches!(&item, Automation::Timer(t) if t.by_agent);
                     row()
                         .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -1238,11 +1237,6 @@ fn automation_card(
                                 .modifier(Modifier::new().weight(1.0))
                                 .style(theme.typography.label_large)
                                 .color(scheme.primary);
-                            if by_agent {
-                                text(I18N.text("automation-by-agent"))
-                                    .style(theme.typography.label_small)
-                                    .color(scheme.on_surface_variant);
-                            }
                         });
                     spacer().modifier(Modifier::new().height(Dp(8.0)));
                     match &item {

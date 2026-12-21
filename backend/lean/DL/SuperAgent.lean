@@ -1,4 +1,3 @@
-import DL.AgentNativeTimer
 import DL.AgentTrace
 import DL.StreamPreview
 import DL.AgentPump
@@ -43,7 +42,6 @@ structure Contract : Prop where
   routing : AgentRouting.Contract
   streamPreview : StreamPreview.Contract
   trace : AgentTrace.Contract
-  nativeTimer : AgentNativeTimer.Contract
   team : AgentTeam.Contract
   nativeNote : AgentNativeNote.Contract
   nativePermission : AgentNativePermission.Contract

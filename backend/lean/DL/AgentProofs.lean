@@ -402,7 +402,7 @@ end DL.AgentRouting
 namespace DL.SuperAgent
 
 theorem verified : Contract :=
-  ⟨AgentRouting.verified, StreamPreview.verified, AgentTrace.verified, AgentNativeTimer.verified, AgentTeam.verified AgentRouting.verified, AgentNativeNote.verified, AgentNativePermission.verified,
+  ⟨AgentRouting.verified, StreamPreview.verified, AgentTrace.verified, AgentTeam.verified AgentRouting.verified, AgentNativeNote.verified, AgentNativePermission.verified,
     AgentNativeRead.verified, AgentNativeTerminal.verified, AgentNativeDelegate.verified, AgentNativeParallel.verified, AgentRouterNative.verified, AgentDispatchRoute.verified, AgentRouterRead.verified,
     AgentTimer.verified,
     AgentPump.verified, AgentIdle.verified, AgentIdleDispatch.verified, AgentReadOutbox.verified,
