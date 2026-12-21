@@ -37,6 +37,41 @@ def recycleAfterComplete : StreamTail → Bool
 def settleCompletedStream (reply : α) (tail : StreamTail) : α × Bool :=
   (reply, recycleAfterComplete tail)
 
+inductive InferenceTimeoutClass where
+  | boundedUtility (totalSecs : Nat)
+  | longInference (streamed : Bool)
+  deriving DecidableEq
+
+structure TimeoutBudget where
+  globalSecs : Option Nat
+  connectSecs : Option Nat
+  perWriteSecs : Option Nat
+  recvResponseSecs : Option Nat
+  perReadSecs : Option Nat
+  deriving DecidableEq
+
+def utilityTimeoutSecs : Nat := 20
+def inferenceConnectSecs : Nat := 30
+def inferencePerWriteSecs : Nat := 30
+def streamedRecvResponseSecs : Nat := 120
+def streamedPerReadSecs : Nat := 120
+def nonStreamedRecvResponseSecs : Nat := 300
+def nonStreamedPerReadSecs : Nat := 300
+
+/-- Long inference requests omit a global end-to-end cap so normal long
+    reasoning or output is not aborted after a fixed wall-clock duration, while
+    still bounding connection setup, writes, response headers, and per-read
+    stalls. Short utility requests retain a global cap. -/
+def inferenceBudget : InferenceTimeoutClass → TimeoutBudget
+  | .boundedUtility totalSecs =>
+      ⟨some totalSecs, none, none, none, none⟩
+  | .longInference true =>
+      ⟨none, some inferenceConnectSecs, some inferencePerWriteSecs,
+        some streamedRecvResponseSecs, some streamedPerReadSecs⟩
+  | .longInference false =>
+      ⟨none, some inferenceConnectSecs, some inferencePerWriteSecs,
+        some nonStreamedRecvResponseSecs, some nonStreamedPerReadSecs⟩
+
 theorem reuseBound {pooled current idle} (h : canReuseSocket pooled current idle = true) :
     pooled = current ∧ idle < maxIdleAgeSecs := by
   simp [canReuseSocket, Bool.and_eq_true, beq_iff_eq] at h
@@ -65,10 +100,16 @@ structure Contract : Prop where
     canReuseSocket pooled current idle = false
   completedReplyPreserved : ∀ (reply : String) tail, (settleCompletedStream reply tail).1 = reply
   onlyCleanTailRecycles : ∀ tail, recycleAfterComplete tail = true ↔ tail = .cleanEof
+  longInferenceNoGlobalCap : ∀ streamed, (inferenceBudget (.longInference streamed)).globalSecs = none
+  longInferencePhaseBounded : ∀ streamed, ∃ c w r p,
+    inferenceBudget (.longInference streamed) = ⟨none, some c, some w, some r, some p⟩ ∧
+      0 < c ∧ 0 < w ∧ 0 < r ∧ 0 < p ∧ r ≤ p
+  utilityGloballyBounded : ∀ n, (inferenceBudget (.boundedUtility n)).globalSecs = some n
 
 theorem verified : Contract := by
   refine ⟨fun _ _ _ _ _ => rfl, ?_, ?_, ?_, fun _ _ _ => reuseBound,
-    fun _ _ idle changed => proxyChangePreventsReuse idle changed, fun _ _ => rfl, ?_⟩
+    fun _ _ idle changed => proxyChangePreventsReuse idle changed, fun _ _ => rfl, ?_, ?_, ?_,
+    fun _ => rfl⟩
   · intro origin env sys skip bypass h
     simp [route, h]
   · intro origin proxy sys skip bypass h
@@ -77,5 +118,13 @@ theorem verified : Contract := by
     simp [route, h]
   · intro tail
     cases tail <;> decide
+  · intro streamed
+    cases streamed <;> rfl
+  · intro streamed
+    cases streamed
+    · exact ⟨inferenceConnectSecs, inferencePerWriteSecs, nonStreamedRecvResponseSecs,
+        nonStreamedPerReadSecs, rfl, by decide⟩
+    · exact ⟨inferenceConnectSecs, inferencePerWriteSecs, streamedRecvResponseSecs,
+        streamedPerReadSecs, rfl, by decide⟩
 
 end DL.Runtime.ProviderNetwork

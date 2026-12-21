@@ -74,6 +74,14 @@ const MAX_PROVIDER_RETRY_SECS: u64 = 300; // DL.Native.inferenceRetry
 const PROVIDER_POOL_IDLE_AGE: Duration = Duration::from_secs(15); // DL.Runtime.ProviderNetwork.maxIdleAgeSecs
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(50); // DL.Runtime.ProviderNetwork.streamDrainMillis
 const MAX_STREAM_DRAIN_BYTES: usize = 4096; // DL.Runtime.ProviderNetwork.maxStreamDrainBytes
+const UTILITY_TIMEOUT: Duration = Duration::from_secs(20); // DL.Runtime.ProviderNetwork.utilityTimeoutSecs
+const INFERENCE_CONNECT_TIMEOUT: Duration = Duration::from_secs(30); // DL.Runtime.ProviderNetwork.inferenceConnectSecs
+const INFERENCE_PER_WRITE_TIMEOUT: Duration = Duration::from_secs(30); // DL.Runtime.ProviderNetwork.inferencePerWriteSecs
+const STREAMED_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(120); // DL.Runtime.ProviderNetwork.streamedRecvResponseSecs
+const STREAMED_PER_READ_TIMEOUT: Duration = Duration::from_secs(120); // DL.Runtime.ProviderNetwork.streamedPerReadSecs
+const NON_STREAMED_RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300); // DL.Runtime.ProviderNetwork.nonStreamedRecvResponseSecs
+const NON_STREAMED_PER_READ_TIMEOUT: Duration = Duration::from_secs(300); // DL.Runtime.ProviderNetwork.nonStreamedPerReadSecs
+const DEFAULT_STREAM_ERROR: &str = "Provider stream reported an error"; // DL.Native.defaultStreamError
 
 #[derive(Debug)]
 struct ContextOverflow;
@@ -159,11 +167,37 @@ fn transient_io(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-fn provider_error(error: ureq::Error) -> anyhow::Error {
-    if matches!(
-        &error,
-        ureq::Error::Timeout(_) | ureq::Error::ConnectionFailed
-    ) || matches!(&error, ureq::Error::Io(e) if transient_io(e.kind()))
+fn timeout_reason(kind: ureq::Timeout, streamed: bool) -> &'static str {
+    match kind {
+        ureq::Timeout::Connect => "Model provider connection timed out",
+        ureq::Timeout::Resolve => "Model provider hostname lookup timed out",
+        ureq::Timeout::SendRequest | ureq::Timeout::SendBody | ureq::Timeout::PerWrite => {
+            "Timed out sending request to model provider"
+        }
+        ureq::Timeout::RecvResponse => "Model provider did not respond before the timeout",
+        ureq::Timeout::PerRead => {
+            if streamed {
+                "Model provider stream stalled before the read timeout"
+            } else {
+                "Timed out waiting for model provider response data"
+            }
+        }
+        ureq::Timeout::RecvBody | ureq::Timeout::Global | ureq::Timeout::PerCall | _ => {
+            "Model provider request timed out"
+        }
+    }
+}
+
+fn provider_error(error: ureq::Error, streamed: bool) -> anyhow::Error {
+    if let ureq::Error::Timeout(kind) = error {
+        ProviderTransient {
+            kind: TransientKind::Transport,
+            reason: timeout_reason(kind, streamed).into(),
+            retry_after: 0,
+        }
+        .into()
+    } else if matches!(&error, ureq::Error::ConnectionFailed)
+        || matches!(&error, ureq::Error::Io(e) if transient_io(e.kind()))
     {
         ProviderTransient {
             kind: TransientKind::Transport,
@@ -175,6 +209,90 @@ fn provider_error(error: ureq::Error) -> anyhow::Error {
         anyhow::Error::new(error).context(
             "Model provider request failed; check the configuration and network connection",
         )
+    }
+}
+
+/// DL.Native.classifyBodyError: `ureq 3.x` wraps non-`Error::Io` failures
+/// (including `Error::Timeout(_)` and `Error::ConnectionFailed`) inside
+/// `std::io::ErrorKind::Other`, so inspect the inner `ureq::Error` before
+/// falling back to `io::Error::kind`.
+fn body_read_error(error: std::io::Error, streamed: bool) -> anyhow::Error {
+    let phase = if streamed { "stream" } else { "response" };
+    if let Some(ureq_err) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+    {
+        return match ureq_err {
+            ureq::Error::Timeout(kind) => ProviderTransient {
+                kind: TransientKind::Transport,
+                reason: timeout_reason(*kind, streamed).into(),
+                retry_after: 0,
+            }
+            .into(),
+            ureq::Error::ConnectionFailed => ProviderTransient {
+                kind: TransientKind::Transport,
+                reason: format!("Model provider {phase} interrupted: {ureq_err}"),
+                retry_after: 0,
+            }
+            .into(),
+            ureq::Error::Io(io) if transient_io(io.kind()) => ProviderTransient {
+                kind: TransientKind::Transport,
+                reason: format!("Model provider {phase} interrupted: {io}"),
+                retry_after: 0,
+            }
+            .into(),
+            ureq::Error::BodyExceedsLimit(_) => {
+                anyhow::anyhow!("Model provider response exceeded the 2 MiB size limit")
+            }
+            _ => anyhow::anyhow!("Model provider {phase} failed: {ureq_err}"),
+        };
+    }
+    if transient_io(error.kind()) {
+        ProviderTransient {
+            kind: TransientKind::Transport,
+            reason: format!("Model provider {phase} interrupted: {error}"),
+            retry_after: 0,
+        }
+        .into()
+    } else {
+        anyhow::Error::new(error).context(if streamed {
+            "Model provider stream failed"
+        } else {
+            "Model provider response failed"
+        })
+    }
+}
+
+fn extract_stream_error_detail(error: &Value) -> Option<String> {
+    if error.is_null() {
+        return None;
+    }
+    let raw = error["message"]
+        .as_str()
+        .or_else(|| error["code"].as_str())
+        .or_else(|| error["type"].as_str())
+        .or_else(|| error.as_str())?;
+    let cleaned = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(512);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bounded = trimmed[..end].trim_end();
+    (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+/// DL.Native.streamErrorMessage
+fn stream_error_message(detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(text) => format!("{DEFAULT_STREAM_ERROR}: {text}"),
+        None => DEFAULT_STREAM_ERROR.to_owned(),
     }
 }
 
@@ -1380,14 +1498,6 @@ fn send_model(
         &context,
     )?;
     let agent = inference_agent();
-    let timeout = match purpose {
-        RequestPurpose::Assessment => agent_routing::ASSESSMENT_NETWORK_TIMEOUT,
-        RequestPurpose::PermissionReview => crate::permission::AUTO_NETWORK_TIMEOUT,
-        RequestPurpose::WorkerInbox | RequestPurpose::Title(_) => Duration::from_secs(20),
-        RequestPurpose::Chat { .. }
-        | RequestPurpose::IdleRouter
-        | RequestPurpose::HistorySummary => Duration::from_secs(90),
-    };
     let request_target = if wire == ProviderWire::Gemini {
         let url = provider
             .inference_endpoint(
@@ -1406,11 +1516,44 @@ fn send_model(
     } else {
         route.target.to_string()
     };
-    let mut req = agent
-        .post(&request_target)
-        .config()
-        .timeout_global(Some(timeout))
-        .build();
+    let mut req = match purpose {
+        RequestPurpose::Assessment => agent
+            .post(&request_target)
+            .config()
+            .timeout_global(Some(agent_routing::ASSESSMENT_NETWORK_TIMEOUT))
+            .build(),
+        RequestPurpose::PermissionReview => agent
+            .post(&request_target)
+            .config()
+            .timeout_global(Some(crate::permission::AUTO_NETWORK_TIMEOUT))
+            .build(),
+        RequestPurpose::WorkerInbox | RequestPurpose::Title(_) => agent
+            .post(&request_target)
+            .config()
+            .timeout_global(Some(UTILITY_TIMEOUT))
+            .build(),
+        RequestPurpose::Chat { .. }
+        | RequestPurpose::IdleRouter
+        | RequestPurpose::HistorySummary => {
+            let (recv_response, per_read) = if streamed {
+                (STREAMED_RECV_RESPONSE_TIMEOUT, STREAMED_PER_READ_TIMEOUT)
+            } else {
+                (
+                    NON_STREAMED_RECV_RESPONSE_TIMEOUT,
+                    NON_STREAMED_PER_READ_TIMEOUT,
+                )
+            };
+            agent
+                .post(&request_target)
+                .config()
+                .timeout_global(None)
+                .timeout_connect(Some(INFERENCE_CONNECT_TIMEOUT))
+                .timeout_per_write(Some(INFERENCE_PER_WRITE_TIMEOUT))
+                .timeout_recv_response(Some(recv_response))
+                .timeout_per_read(Some(per_read))
+                .build()
+        }
+    };
     if streamed {
         req = req.header("Accept", "text/event-stream");
     }
@@ -1538,7 +1681,9 @@ fn send_model(
             }
         }
     }
-    let mut response = req.send_json(body).map_err(provider_error)?;
+    let mut response = req
+        .send_json(body)
+        .map_err(|error| provider_error(error, streamed))?;
     let status = response.status().as_u16();
     if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
         let retry_after = response
@@ -1583,18 +1728,9 @@ fn send_model(
         let mut line = String::new();
         loop {
             line.clear();
-            let read = lines.read_line(&mut line).map_err(|error| {
-                if transient_io(error.kind()) {
-                    ProviderTransient {
-                        kind: TransientKind::Transport,
-                        reason: format!("Model provider stream interrupted: {error}"),
-                        retry_after: 0,
-                    }
-                    .into()
-                } else {
-                    anyhow::Error::new(error)
-                }
-            })?;
+            let read = lines
+                .read_line(&mut line)
+                .map_err(|error| body_read_error(error, true))?;
             if read == 0 {
                 return stream.finish(wire, false);
             }
@@ -1615,19 +1751,11 @@ fn send_model(
             }
         }
     }
-    let reply = serde_json::from_reader::<_, crate::agent_tool::StrictValue>(&mut reader)
-        .map_err(|error| {
-            if error.io_error_kind().is_some_and(transient_io) {
-                ProviderTransient {
-                    kind: TransientKind::Transport,
-                    reason: format!("Model provider response interrupted: {error}"),
-                    retry_after: 0,
-                }
-                .into()
-            } else {
-                anyhow::Error::new(error).context("Invalid model provider response")
-            }
-        })?
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut raw)
+        .map_err(|error| body_read_error(error, false))?;
+    let reply = serde_json::from_slice::<crate::agent_tool::StrictValue>(&raw)
+        .context("Invalid model provider response")?
         .0;
     drain_completed_body(&mut reader);
     if context_overflow(&reply) {
@@ -4249,12 +4377,23 @@ impl StreamAssembly {
                 {
                     return Ok(Some(event["response"].take()));
                 }
-                anyhow::ensure!(
-                    !matches!(event["type"].as_str(), Some("response.failed" | "error")),
-                    "Provider stream reported an error"
-                );
+                if matches!(event["type"].as_str(), Some("response.failed" | "error"))
+                    || !event["error"].is_null()
+                {
+                    let error = if !event["error"].is_null() {
+                        &event["error"]
+                    } else {
+                        &event["response"]["error"]
+                    };
+                    let detail = extract_stream_error_detail(error);
+                    anyhow::bail!("{}", stream_error_message(detail.as_deref()));
+                }
             }
             ProviderWire::ChatCompletions => {
+                if !event["error"].is_null() || event["type"] == "error" {
+                    let detail = extract_stream_error_detail(&event["error"]);
+                    anyhow::bail!("{}", stream_error_message(detail.as_deref()));
+                }
                 if event["usage"].is_object() {
                     self.usage = event["usage"].clone();
                 }
@@ -4295,98 +4434,108 @@ impl StreamAssembly {
                     self.finish = choice["finish_reason"].clone();
                 }
             }
-            ProviderWire::Messages => match event["type"].as_str() {
-                Some("message_start") => self.message = Some(event["message"].take()),
-                Some("content_block_start") => {
-                    let index = event["index"].as_u64().context("Invalid content block")?;
-                    self.blocks.insert(index, event["content_block"].take());
+            ProviderWire::Messages => {
+                if !event["error"].is_null() {
+                    let detail = extract_stream_error_detail(&event["error"]);
+                    anyhow::bail!("{}", stream_error_message(detail.as_deref()));
                 }
-                Some("content_block_delta") => {
-                    let index = event["index"].as_u64().context("Invalid content block")?;
-                    let delta = &event["delta"];
-                    let block = self
-                        .blocks
-                        .get_mut(&index)
-                        .context("Unknown content block")?;
-                    if let Some(text) = delta["text"].as_str() {
-                        let joined = format!("{}{text}", block["text"].as_str().unwrap_or(""));
-                        block["text"] = joined.into();
-                        show(text);
+                match event["type"].as_str() {
+                    Some("message_start") => self.message = Some(event["message"].take()),
+                    Some("content_block_start") => {
+                        let index = event["index"].as_u64().context("Invalid content block")?;
+                        self.blocks.insert(index, event["content_block"].take());
                     }
-                    if let Some(text) = delta["thinking"].as_str() {
-                        let joined = format!("{}{text}", block["thinking"].as_str().unwrap_or(""));
-                        block["thinking"] = joined.into();
-                        think(text);
-                    }
-                    if delta["type"] == "signature_delta"
-                        && block["type"] == "thinking"
-                        && let Some(signature) = delta["signature"].as_str()
-                    {
-                        block["signature"] =
-                            format!("{}{signature}", block["signature"].as_str().unwrap_or(""))
-                                .into();
-                    }
-                    if let Some(part) = delta["partial_json"].as_str() {
-                        self.partial.entry(index).or_default().push_str(part);
-                    }
-                    if delta["type"] == "citations_delta"
-                        && let Some(citation) = delta.get("citation")
-                    {
-                        if !block["citations"].is_array() {
-                            block["citations"] = json!([]);
+                    Some("content_block_delta") => {
+                        let index = event["index"].as_u64().context("Invalid content block")?;
+                        let delta = &event["delta"];
+                        let block = self
+                            .blocks
+                            .get_mut(&index)
+                            .context("Unknown content block")?;
+                        if let Some(text) = delta["text"].as_str() {
+                            let joined = format!("{}{text}", block["text"].as_str().unwrap_or(""));
+                            block["text"] = joined.into();
+                            show(text);
                         }
-                        if let Some(citations) = block["citations"].as_array_mut() {
-                            citations.push(citation.clone());
+                        if let Some(text) = delta["thinking"].as_str() {
+                            let joined =
+                                format!("{}{text}", block["thinking"].as_str().unwrap_or(""));
+                            block["thinking"] = joined.into();
+                            think(text);
                         }
-                    }
-                }
-                Some("content_block_stop") => {
-                    let index = event["index"].as_u64().context("Invalid content block")?;
-                    if let Some(json) = self.partial.remove(&index)
-                        && let Some(block) = self.blocks.get_mut(&index)
-                        && matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use"))
-                    {
-                        // An invalid input is a rejected call, not a broken
-                        // stream. Carry it as a non-object for the call decoder.
-                        block["input"] =
-                            serde_json::from_str::<crate::agent_tool::StrictValue>(&json)
-                                .map(|input| input.0)
-                                .unwrap_or_else(|_| Value::String(json));
-                    }
-                }
-                Some("message_delta") => {
-                    if let Some(message) = &mut self.message {
-                        message["stop_reason"] = event["delta"]["stop_reason"].take();
-                        if let Some(usage) = event["usage"].as_object() {
-                            for (key, value) in usage {
-                                message["usage"][key] = value.clone();
+                        if delta["type"] == "signature_delta"
+                            && block["type"] == "thinking"
+                            && let Some(signature) = delta["signature"].as_str()
+                        {
+                            block["signature"] =
+                                format!("{}{signature}", block["signature"].as_str().unwrap_or(""))
+                                    .into();
+                        }
+                        if let Some(part) = delta["partial_json"].as_str() {
+                            self.partial.entry(index).or_default().push_str(part);
+                        }
+                        if delta["type"] == "citations_delta"
+                            && let Some(citation) = delta.get("citation")
+                        {
+                            if !block["citations"].is_array() {
+                                block["citations"] = json!([]);
+                            }
+                            if let Some(citations) = block["citations"].as_array_mut() {
+                                citations.push(citation.clone());
                             }
                         }
                     }
+                    Some("content_block_stop") => {
+                        let index = event["index"].as_u64().context("Invalid content block")?;
+                        if let Some(json) = self.partial.remove(&index)
+                            && let Some(block) = self.blocks.get_mut(&index)
+                            && matches!(
+                                block["type"].as_str(),
+                                Some("tool_use" | "server_tool_use")
+                            )
+                        {
+                            // An invalid input is a rejected call, not a broken
+                            // stream. Carry it as a non-object for the call decoder.
+                            block["input"] =
+                                serde_json::from_str::<crate::agent_tool::StrictValue>(&json)
+                                    .map(|input| input.0)
+                                    .unwrap_or_else(|_| Value::String(json));
+                        }
+                    }
+                    Some("message_delta") => {
+                        if let Some(message) = &mut self.message {
+                            message["stop_reason"] = event["delta"]["stop_reason"].take();
+                            if let Some(usage) = event["usage"].as_object() {
+                                for (key, value) in usage {
+                                    message["usage"][key] = value.clone();
+                                }
+                            }
+                        }
+                    }
+                    Some("message_stop") => {
+                        anyhow::ensure!(
+                            self.partial.is_empty(),
+                            "Provider stream ended inside a tool call"
+                        );
+                        let mut message = self
+                            .message
+                            .take()
+                            .context("Stream ended without a message")?;
+                        message["content"] =
+                            Value::Array(std::mem::take(&mut self.blocks).into_values().collect());
+                        return Ok(Some(message));
+                    }
+                    Some("error") => {
+                        let detail = extract_stream_error_detail(&event["error"]);
+                        anyhow::bail!("{}", stream_error_message(detail.as_deref()));
+                    }
+                    _ => {}
                 }
-                Some("message_stop") => {
-                    anyhow::ensure!(
-                        self.partial.is_empty(),
-                        "Provider stream ended inside a tool call"
-                    );
-                    let mut message = self
-                        .message
-                        .take()
-                        .context("Stream ended without a message")?;
-                    message["content"] =
-                        Value::Array(std::mem::take(&mut self.blocks).into_values().collect());
-                    return Ok(Some(message));
-                }
-                Some("error") => anyhow::bail!("Provider stream reported an error"),
-                _ => {}
-            },
+            }
             ProviderWire::Gemini => {
                 if !event["error"].is_null() {
-                    let detail = event["error"]["message"]
-                        .as_str()
-                        .or_else(|| event["error"].as_str())
-                        .unwrap_or("Provider stream reported an error");
-                    anyhow::bail!("{detail}");
+                    let detail = extract_stream_error_detail(&event["error"]);
+                    anyhow::bail!("{}", stream_error_message(detail.as_deref()));
                 }
                 if let Some(candidates) = event["candidates"].as_array() {
                     for candidate in candidates {

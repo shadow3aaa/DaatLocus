@@ -46,6 +46,33 @@ def chatStreamEnded (finishReason endMarker : Bool) : Bool := finishReason || en
 
 theorem bareEofIsNotCompletion : chatStreamEnded false false = false := rfl
 
+inductive StreamFrame where
+  | data
+  | error (detail : Option String)
+  | endMarker
+  deriving DecidableEq
+
+inductive StreamDisposition where
+  | continueStream
+  | failProvider (message : String)
+  | complete
+  deriving DecidableEq
+
+def defaultStreamError : String := "Provider stream reported an error"
+
+def streamErrorMessage (detail : Option String) : String :=
+  match detail with
+  | some text =>
+      let trimmed := text.trimAscii.toString
+      if trimmed.isEmpty then defaultStreamError
+      else s!"Provider stream reported an error: {trimmed}"
+  | none => defaultStreamError
+
+def handleStreamFrame : StreamFrame → StreamDisposition
+  | .data => .continueStream
+  | .error detail => .failProvider (streamErrorMessage detail)
+  | .endMarker => .complete
+
 /-- A fan-out allocates request IDs from the parent's namespace. The join waits
     for every delegated job, including failures and cancellations. Attachments
     are local immutable text references explicitly selected for this body. -/
@@ -247,6 +274,23 @@ def ProviderFailure.backoff : ProviderFailure → List Nat
 def ProviderFailure.retryable (failure : ProviderFailure) : Bool :=
   !failure.backoff.isEmpty
 
+/-- Body-read error classification. External adapter note: `ureq 3.x` wraps
+    non-`Error::Io` errors (including `Error::Timeout(_)` and
+    `Error::ConnectionFailed`) inside `std::io::ErrorKind::Other` via
+    `Error::into_io`, so the adapter must inspect the wrapped `ureq::Error`
+    rather than relying only on `io::Error::kind`. -/
+inductive BodyTransportError where
+  | wrappedTimeout
+  | wrappedConnectionFailed
+  | transientIo
+  | bodyLimitExceeded
+  | other
+  deriving DecidableEq
+
+def classifyBodyError : BodyTransportError → ProviderFailure
+  | .wrappedTimeout | .wrappedConnectionFailed | .transientIo => .transientTransport
+  | .bodyLimitExceeded | .other => .permanent
+
 /-- Delays for five retries after the initial inference request. HTTP status
     retries start at 20s for rate-limit/overload recovery; transient transport
     failures (dropped or stale sockets, proxy/TLS EOF, timeouts) start at 2s so
@@ -323,6 +367,11 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   directAnswer : ∀ complete selected text result, finalText complete selected text = some result →
     complete = true ∧ selected = false ∧ result = text
   unfinishedStream : chatStreamEnded false false = false
+  streamErrorFails : ∀ detail, handleStreamFrame (.error detail) = .failProvider (streamErrorMessage detail)
+  blankStreamErrorDefault : ∀ text, text.trimAscii.toString.isEmpty = true →
+    streamErrorMessage (some text) = defaultStreamError
+  nonBlankStreamErrorDetail : ∀ text, text.trimAscii.toString.isEmpty = false →
+    streamErrorMessage (some text) = s!"Provider stream reported an error: {text.trimAscii.toString}"
   unknown : ∀ r text, notePlan r text true none = .unknown
   settled : ∀ r text reserved o, notePlan r text reserved (some o) = .settled o
   defaultDeny : ∀ c, authorized 0 c = false
@@ -342,6 +391,8 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   transportBackoffSchedule : (List.range 6).map (fun n => inferenceRetry .transientTransport n 0) =
     [some 2, some 10, some 30, some 80, some 160, none]
   noPermanentFailureRetry : ∀ used after, inferenceRetry .permanent used after = none
+  wrappedTimeoutRetries : classifyBodyError .wrappedTimeout = .transientTransport
+  bodyLimitPermanent : classifyBodyError .bodyLimitExceeded = .permanent
   recoveredUnknown : recoveredTool true none = .unknown
   followContents : ∀ read s r p a b, resolvedInbox read r (.follow p a b :: s) =
     resolvedInbox read r s ++ (if p = r then [(b, attachmentTexts read b)] else [])
@@ -364,6 +415,9 @@ structure Contract (platform : PlatformAssumptions) : Prop where
 
 theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   fun _ _ _ _ => finalTextUnchanged, bareEofIsNotCompletion,
+  fun _ => rfl,
+  by intro text h; dsimp only [streamErrorMessage]; rw [h]; rfl,
+  by intro text h; dsimp only [streamErrorMessage]; rw [h]; rfl,
   fun _ _ => rfl,fun _ _ _ _ => rfl,fun _ => rfl,
   fun _ _ _ => ⟨rfl,rfl⟩,fun _ p member live ready => ready.2 p member live,
   fun o => completionPrefix (.result o),
@@ -375,6 +429,8 @@ theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   defaultBackoff,
   transportBackoff,
   noPermanentRetry,
+  rfl,
+  rfl,
   unknownIsNotConfirmed,
   by intros; split <;> simp_all [resolvedInbox],
   by intros; unfold previewAttachment; split <;> simp_all,
