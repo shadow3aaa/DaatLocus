@@ -30,9 +30,19 @@ fn scoped_tool_commands_pass_real_pipe_io_and_report_pipeline_order() {
         fs::OpenOptions,
         time::{Duration, Instant},
     };
-    let bundle =
-        CommandPath::publish(&std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap()).unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let image = std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap();
+    let bundle = CommandPath::install(runtime.path(), &image).unwrap();
+    let reused = CommandPath::install(runtime.path(), &image).unwrap();
+    assert_eq!(bundle.directory(), reused.directory());
     let scoped = bundle.scoped(&["mcp__echo".into()]).unwrap();
+    assert!(
+        scoped
+            .directory()
+            .canonicalize()
+            .unwrap()
+            .starts_with(runtime.path().canonicalize().unwrap().join("launches"))
+    );
     let work = tempfile::tempdir().unwrap();
     let input = work.path().join(tool_port::REQUEST);
     std::fs::File::create(&input).unwrap();
@@ -105,8 +115,9 @@ fn rubash_resolves_native_bundle_across_exec_and_pipelines() {
     // PlatformAssumptions.resolvesBundleFirst. Run a real Rubash process with
     // no system tools on PATH. The probe crosses the platform's executable
     // alias, shell reentry, argument and pipe boundaries, not a mock lookup.
-    let bundle =
-        CommandPath::publish(&std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap()).unwrap();
+    let runtime = tempfile::tempdir().unwrap();
+    let image = std::fs::read(env!("CARGO_BIN_EXE_dl-bash")).unwrap();
+    let bundle = CommandPath::install(runtime.path(), &image).unwrap();
     let path = bundle.prepend(None).unwrap();
     let work = tempfile::Builder::new()
         .prefix("dl shell space ")

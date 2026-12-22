@@ -146,6 +146,19 @@ def correctTool (interactive current : Bool) (used : Nat) : ToolCorrection :=
   else if interactive && used < maxToolCorrections then .retry (used + 1)
   else .exhausted
 
+inductive PreDispatchFailure where
+  | selectionRejected
+  | hostUnavailable
+  deriving DecidableEq
+
+/-- Only rejected model selections consume interactive correction retries;
+    host terminal or tool-port I/O failures settle without model retries. -/
+def preDispatchCorrection (kind : PreDispatchFailure) (interactive current : Bool) (used : Nat) :
+    ToolCorrection :=
+  match kind with
+  | .selectionRejected => correctTool interactive current used
+  | .hostUnavailable => if !current then .stale else .exhausted
+
 inductive RejectionContext where
   | diagnostic | failedCall (id : String)
   deriving DecidableEq
@@ -383,6 +396,10 @@ structure Contract (platform : PlatformAssumptions) : Prop where
   staleCannotCorrect : ∀ interactive used, correctTool interactive false used = .stale
   onlyInteractiveCorrects : ∀ used, correctTool false true used = .exhausted
   correctionBound : ∀ used, correctTool true true used = .retry (used + 1) ↔ used < maxToolCorrections
+  selectionUsesCorrection : ∀ interactive current used,
+    preDispatchCorrection .selectionRejected interactive current used = correctTool interactive current used
+  hostFailureNeverRetries : ∀ interactive used,
+    preDispatchCorrection .hostUnavailable interactive true used = .exhausted
   retryBound : ∀ failure used after delay, inferenceRetry failure used after = some delay → used < 5 ∧ delay ≤ 300
   retryStatusBound : ∀ failure used after status, retryStatus failure used after = some status →
     status.attempt = used + 1 ∧ used < 5 ∧ status.delaySecs ≤ 300
@@ -424,6 +441,8 @@ theorem verified (platform : PlatformAssumptions) : Contract platform := ⟨
   by intros; simp [correctTool],
   by intros; simp [correctTool],
   by intro used; by_cases h : used < maxToolCorrections <;> simp [correctTool, h],
+  fun _ _ _ => rfl,
+  fun _ _ => rfl,
   fun _ _ _ _ => inferenceRetryBound,
   fun _ _ _ _ => retryStatusBound,
   defaultBackoff,

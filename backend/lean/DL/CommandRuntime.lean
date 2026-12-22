@@ -62,6 +62,21 @@ def entries (host : Host) : List String := catalog.map (fun entry => filename ho
 
 def commandPath (bundle : String) (inherited : List String) : List String := bundle :: inherited
 
+inductive BundleAction where
+  | reuseInstalled
+  | installFromStaging
+  deriving DecidableEq
+
+def bundleSubdir (digest : String) : String := "bundles/bundle-" ++ digest
+def launchesSubdir : String := "launches"
+
+/-- A persistent bundle keyed by its executable digest is reused when its
+    primary binary and published catalog entries are intact; missing or
+    mismatched state reinstalls via a sibling staging directory under the
+    application-owned command root rather than OS shared temp storage. -/
+def selectBundleAction (primaryIntact catalogIntact : Bool) : BundleAction :=
+  if primaryIntact && catalogIntact then .reuseInstalled else .installFromStaging
+
 /-- A bundled invocation or a child from the same bundle installs aliases
     after reading shell options and before reading user code. In particular,
     plain `grep` must not select Rubash's separate inline pipeline filter.
@@ -263,6 +278,10 @@ structure FeatureSpec : Prop where
   grepStdinDefault : Grep.inputs false [] = ["-"]
   grepQuietWins : ∀ failed, Grep.exit true failed true = 0
   failedSearchStatus : ∀ matched, searchExit true matched = 2
+  bundleReusedWhenIntact : selectBundleAction true true = .reuseInstalled
+  missingPrimaryReinstalls : ∀ catalog, selectBundleAction false catalog = .installFromStaging
+  missingCatalogReinstalls : ∀ primary, selectBundleAction primary false = .installFromStaging
+  bundleDisjointFromLaunches : ∀ digest, bundleSubdir digest ≠ launchesSubdir
 
 theorem verified : FeatureSpec := by
   constructor
@@ -322,5 +341,11 @@ theorem verified : FeatureSpec := by
   · rfl
   · exact Grep.quietSelection
   · intros; rfl
+  · rfl
+  · intro catalog; cases catalog <;> rfl
+  · intro primary; cases primary <;> rfl
+  · intro digest h
+    have := congrArg (fun s => s.toList.head?) h
+    simp [bundleSubdir, launchesSubdir] at this
 
 end DL.CommandRuntime

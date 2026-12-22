@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -10,8 +11,12 @@ use std::{
 pub(super) struct Spool(Arc<Mutex<(File, u64)>>);
 
 impl Spool {
-    pub(super) fn new() -> io::Result<Self> {
-        Ok(Self(Arc::new(Mutex::new((tempfile::tempfile()?, 0)))))
+    pub(super) fn new(dir: Option<&Path>) -> io::Result<Self> {
+        let file = match dir {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        Ok(Self(Arc::new(Mutex::new((file, 0)))))
     }
 }
 

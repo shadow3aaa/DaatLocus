@@ -41,8 +41,10 @@ const MAX_INPUT: usize = 8192;
 
 /// Trusted host configuration, never derived from model input.
 pub struct TerminalOptions {
-    /// The trusted `dl-bash` executable image, published privately per Host.
+    /// The trusted `dl-bash` executable image, installed persistently under `command_root`.
     pub bash_image: &'static [u8],
+    /// Persistent application-owned directory for the installed command bundle and launches.
+    pub command_root: PathBuf,
     pub runtime_reads: Vec<PathBuf>,
     /// Parent of the workspaces of Sessions without a project folder.
     pub general_root: PathBuf,
@@ -56,6 +58,7 @@ pub struct AndroidTerminalOptions {
     pub home: PathBuf,
     pub skill_root: PathBuf,
     pub bash_image: &'static [u8],
+    pub command_root: PathBuf,
     pub general_root: PathBuf,
 }
 
@@ -104,7 +107,10 @@ impl Host {
         std::fs::create_dir_all(&options.general_root)?;
         let general_root = options.general_root.canonicalize()?;
         let private = private.map(Path::canonicalize).transpose()?;
-        let bundle = Arc::new(CommandPath::publish(options.bash_image)?);
+        let bundle = Arc::new(CommandPath::install(
+            &options.command_root,
+            options.bash_image,
+        )?);
         let runtime_reads = canonical_reads(options.runtime_reads)?;
         let probe = probe::Probe::start(
             bundle.clone(),
@@ -132,7 +138,10 @@ impl Host {
         std::fs::create_dir_all(&options.general_root)?;
         let general_root = options.general_root.canonicalize()?;
         let private = private.map(Path::canonicalize).transpose()?;
-        let bundle = Arc::new(CommandPath::publish(options.bash_image)?);
+        let bundle = Arc::new(CommandPath::install(
+            &options.command_root,
+            options.bash_image,
+        )?);
         let guest = android::Guest::new(options.launcher, options.rootfs, options.home)?;
         guest.verify(&bundle)?;
         Ok(Self {
@@ -348,6 +357,7 @@ impl Host {
                 bundle: self.bundle.clone(),
                 policy: None,
                 recheck: None,
+                spool_dir: self.private.clone(),
                 #[cfg(target_os = "android")]
                 guest: self.guest.clone(),
             });
@@ -415,6 +425,7 @@ pub(crate) struct Access {
     bundle: Arc<CommandPath>,
     policy: Option<sandbox::Policy>,
     recheck: Option<Arc<AtomicBool>>,
+    spool_dir: Option<PathBuf>,
     #[cfg(target_os = "android")]
     guest: Option<android::Guest>,
 }
@@ -474,6 +485,7 @@ impl Access {
                 host_reads: true,
             }),
             recheck: None,
+            spool_dir: private.map(Path::to_path_buf),
             #[cfg(target_os = "android")]
             guest: None,
         })
@@ -1082,7 +1094,7 @@ impl Terminal {
             "Terminal archive ID collision"
         );
         if self.spool.is_none() {
-            self.spool = Some(archive::Spool::new()?);
+            self.spool = Some(archive::Spool::new(access.spool_dir.as_deref())?);
         }
         let spool = self.spool.as_ref().unwrap().clone();
         let log = Arc::new(Mutex::new(Log::new(spool)));

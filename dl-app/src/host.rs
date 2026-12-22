@@ -55,8 +55,14 @@ fn terminal_options() -> Result<dl_backend::TerminalOptions> {
     // Built and embedded by build.rs for this target and profile.
     const BASH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dl-bash"));
     let home = directories::BaseDirs::new().context("找不到用户目录")?;
+    // Keep the persistent command runtime outside OS shared temp directories and
+    // independent of DL_DATA_DIR (so memory-mode launches touch no profile path).
+    let command_root = directories::ProjectDirs::from("org", "DaatLocus", "DL")
+        .map(|d| d.data_local_dir().with_file_name("dl-command-runtime"))
+        .unwrap_or_else(|| home.home_dir().join(".daat-locus-runtime"));
     Ok(dl_backend::TerminalOptions {
         bash_image: BASH,
+        command_root,
         runtime_reads: runtime_reads(),
         general_root: home.home_dir().join(".daat-locus"),
         skill_root: home.home_dir().join(".agents/skills"),

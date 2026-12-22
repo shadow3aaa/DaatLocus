@@ -105,6 +105,7 @@ pub(crate) fn terminal_options() -> Result<dl_backend::AndroidTerminalOptions> {
         home,
         skill_root: paths.files.join("linux-home/.agents/skills"),
         bash_image: BASH,
+        command_root: paths.files.join("command-runtime"),
         general_root: paths.files.join("workspaces"),
     })
 }

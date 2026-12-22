@@ -4044,6 +4044,28 @@ impl Runner {
                         "Terminal mode changed after this call was offered. The call was not executed.",
                     );
                 }
+                // DL.Native.preDispatchCorrection .hostUnavailable: host
+                // terminal and tool-port I/O failures settle without consuming
+                // model tool-correction retries.
+                let host_unavailable = |s: &Store,
+                                        batches: &mut BTreeMap<Request, NativeBatch>,
+                                        message: &str| {
+                    let detail = format!("{}: {message}", selection.alias);
+                    let detail = detail[..detail.floor_char_boundary(crate::trace::MAX_REJECTION)]
+                        .to_owned();
+                    if let Err(error) = crate::trace::reject(
+                        s,
+                        r,
+                        t.actor,
+                        &selection.alias,
+                        &selection.correlation.call_id,
+                        &detail,
+                    ) {
+                        eprintln!("DL trace: {error:#}");
+                    }
+                    batches.remove(r);
+                    Ok(Some(Step::Result(Outcome::Failure(detail))))
+                };
                 let mut access = match s
                     .terminal
                     .as_ref()
@@ -4057,7 +4079,9 @@ impl Runner {
                         )
                     }) {
                     Ok(access) => access,
-                    Err(error) => return denied(&format!("{error:#}")),
+                    Err(error) => {
+                        return host_unavailable(s, &mut self.batches, &format!("{error:#}"));
+                    }
                 };
                 let port = if selection.alias == "bash" && s.bash_port_dir().is_some() {
                     let offers = crate::bash_tools::available(s, mcp, github, r, t)?;
@@ -4071,17 +4095,21 @@ impl Runner {
                         ) {
                             Ok(port) => port,
                             Err(error) => {
-                                return denied(&format!(
-                                    "Could not prepare the Bash tool port: {error:#}"
-                                ));
+                                return host_unavailable(
+                                    s,
+                                    &mut self.batches,
+                                    &format!("Could not prepare the Bash tool port: {error:#}"),
+                                );
                             }
                         };
                         access = match access.with_tool_port(&port) {
                             Ok(access) => access,
                             Err(error) => {
-                                return denied(&format!(
-                                    "Could not attach the Bash tool port: {error:#}"
-                                ));
+                                return host_unavailable(
+                                    s,
+                                    &mut self.batches,
+                                    &format!("Could not attach the Bash tool port: {error:#}"),
+                                );
                             }
                         };
                         Some(port)

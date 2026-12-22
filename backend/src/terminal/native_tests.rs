@@ -11,7 +11,8 @@ fn tool_port_write_is_scoped_to_one_sandbox_launch() {
     // AgentTool.Bash.Platform.isolated: exercise the native launcher with the
     // precise file grant. A launch without it must not append to this port.
     let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE").expect("Set DL_TEST_BASH_IMAGE");
-    let bundle = CommandPath::publish(&fs::read(bash_image).unwrap()).unwrap();
+    let command_root = tempfile::tempdir().unwrap();
+    let bundle = CommandPath::install(command_root.path(), &fs::read(bash_image).unwrap()).unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let private = tempfile::tempdir().unwrap();
     let input = private.path().join("requests");
@@ -88,6 +89,7 @@ impl Fixture {
         store
             .configure_terminal(TerminalOptions {
                 bash_image: std::fs::read(bash_image).unwrap().leak(),
+                command_root: root.path().join("command-runtime"),
                 runtime_reads: runtime_reads(),
                 general_root: root.path().join("general"),
                 skill_root: root.path().join("skills"),
