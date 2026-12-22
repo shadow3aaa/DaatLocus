@@ -66,7 +66,7 @@ pub(super) fn with_remote<T>(
     run()
 }
 
-pub(super) fn transport(remote: &Remote<'_>) -> Result<Transport, Error> {
+pub(super) fn transport<'a>(remote: &'a Remote<'_>) -> Result<Transport<'a>, Error> {
     let http = ACTIVE
         .with_borrow(Clone::clone)
         .ok_or_else(|| Error::from_str("No approved GitHub checkout"))?;

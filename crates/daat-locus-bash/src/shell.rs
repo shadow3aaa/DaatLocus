@@ -100,7 +100,7 @@ fn evaluate(
     }
     rubash::locale::init_locale();
     rubash::invocation::materialize_command_file(&mut words);
-    rubash::builtins::kill::consume_background_wrapper_handshake(&mut words);
+    driver::consume_background_wrapper_handshake(&mut words);
     let mut invocation = match ShellInvocation::parse(&words[1..]) {
         Ok(parsed) => parsed,
         Err(error) => {

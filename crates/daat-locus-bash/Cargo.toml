@@ -23,9 +23,9 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
-rubash = "=1.4.3"
+rubash = "=1.5.8"
 findutils = "=0.11.0"
-grep = "=0.4.1"
+grep = "=0.4.2"
 globset = "0.4"
 ignore = "0.4"
 uucore = "=0.12.0"

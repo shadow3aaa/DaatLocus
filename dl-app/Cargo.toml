@@ -45,7 +45,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3"
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-rfd = "0.17.2"
+rfd = "0.18"
 keyring = { version = "3", features = [
     "windows-native",
     "apple-native",

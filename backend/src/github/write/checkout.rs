@@ -42,12 +42,7 @@ fn isolated_repository(path: &Path) -> Result<Repository> {
         // This is DL's only libgit2 entry point. All clone threads enter this
         // guard before touching libgit2; the process-local settings never change again.
         unsafe {
-            for level in [
-                ConfigLevel::System,
-                ConfigLevel::ProgramData,
-                ConfigLevel::Global,
-                ConfigLevel::XDG,
-            ] {
+            for level in [ConfigLevel::System, ConfigLevel::Global, ConfigLevel::XDG] {
                 git2::opts::set_search_path(level, "")?;
             }
             git2::transport::register("https", http::transport)?;
@@ -62,7 +57,7 @@ fn isolated_repository(path: &Path) -> Result<Repository> {
         RepositoryInitOptions::new()
             .external_template(false)
             .no_reinit(true)
-            .initial_head("main"),
+            .initial_head("main")?,
     )?;
     let mut config = repo.config()?;
     config.set_bool("core.protectNTFS", true)?;
