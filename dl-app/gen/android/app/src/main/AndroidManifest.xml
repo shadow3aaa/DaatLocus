@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <application android:hasCode="true" android:supportsRtl="true" android:icon="@mipmap/tessera_icon"
+    <application android:hasCode="true" android:supportsRtl="true" android:usesCleartextTraffic="true" android:icon="@mipmap/tessera_icon"
         android:label="@string/tessera_app_name" android:theme="@style/AppTheme">
         <activity android:configChanges="density|orientation|screenSize|screenLayout|keyboardHidden|uiMode" android:exported="true"
             android:enableOnBackInvokedCallback="true"

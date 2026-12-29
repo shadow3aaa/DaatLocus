@@ -2,7 +2,9 @@
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::{fs, io::ErrorKind, path::Path};
+use std::path::Path;
+#[cfg(not(target_family = "wasm"))]
+use std::{fs, io::ErrorKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -146,12 +148,22 @@ pub(crate) fn load(db: &Connection, disk: Option<&Path>) -> Result<FrontendSetti
     }
 
     // Until the first settings commit, an older app can still edit this file.
+    #[cfg(not(target_family = "wasm"))]
     let legacy = match fs::read(dir.join("appearance-mode")) {
         Ok(bytes) => std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| ThemeMode::from_tag(text.trim_matches([' ', '\t', '\r', '\n']))),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(err).context("Failed to read legacy appearance-mode"),
+    };
+    #[cfg(target_family = "wasm")]
+    let legacy = {
+        let _ = dir;
+        crate::web_vfs::read_config_file("appearance-mode").and_then(|bytes| {
+            std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|text| ThemeMode::from_tag(text.trim_matches([' ', '\t', '\r', '\n'])))
+        })
     };
     let mut settings = FrontendSettings::default();
     if let Some(mode) = legacy {

@@ -2,8 +2,7 @@
 use crate::{Model, ModelDetails, header_template, provider_auth::ProviderWire};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
-use ureq::http::{HeaderMap, HeaderName, HeaderValue, header::USER_AGENT};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn apply_generation_options(body: &mut Value, model: &Model, wire: ProviderWire) {
     use ProviderWire::*;
@@ -80,7 +79,7 @@ const BODY: &[&str] = &[
 ];
 
 pub(crate) struct RequestExtras {
-    pub headers: HeaderMap,
+    pub headers: Vec<(String, String)>,
     pub user_agent: Option<String>,
     body: Map<String, Value>,
 }
@@ -160,7 +159,7 @@ impl ModelDetails {
             // OpenCode's identity preset owns the transport headers. The model's
             // stored User-Agent and custom headers are not part of the request.
             return Ok(RequestExtras {
-                headers: HeaderMap::new(),
+                headers: Vec::new(),
                 user_agent: None,
                 body,
             });
@@ -169,13 +168,19 @@ impl ModelDetails {
         for value in self.headers.values() {
             header_template::validate(false, value)?;
         }
-        let legacy = headers.remove(USER_AGENT);
+        let mut legacy = None;
+        headers.retain(|(name, value)| {
+            if name == "user-agent" {
+                legacy = Some(value.clone());
+                false
+            } else {
+                true
+            }
+        });
         let explicit = Self::parse_user_agent(self.user_agent.as_deref().unwrap_or_default())?;
         let user_agent = match (explicit, legacy) {
             (Some(agent), _) => Some(agent),
-            (None, Some(value)) => {
-                Self::parse_user_agent(value.to_str().context("invalid User-Agent")?)?
-            }
+            (None, Some(value)) => Self::parse_user_agent(&value)?,
             (None, None) => None,
         };
         if let Some(agent) = &user_agent {
@@ -189,19 +194,52 @@ impl ModelDetails {
     }
 }
 
-fn validate_headers(source: &BTreeMap<String, String>) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_visible_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
+fn validate_headers(source: &BTreeMap<String, String>) -> Result<Vec<(String, String)>> {
+    let mut seen = BTreeSet::new();
+    let mut headers = Vec::with_capacity(source.len());
     for (name, value) in source {
-        let name = HeaderName::try_from(name.as_str()).context("invalid custom header name")?;
-        ensure!(!HEADERS.contains(&name.as_str()), "reserved custom header");
-        let value = HeaderValue::try_from(value.as_str()).context("invalid custom header value")?;
-        if name == USER_AGENT {
-            ModelDetails::parse_user_agent(value.to_str().context("invalid User-Agent")?)?;
-        }
         ensure!(
-            headers.insert(name, value).is_none(),
-            "duplicate custom header name"
+            !name.is_empty() && name.bytes().all(is_tchar),
+            "invalid custom header name"
         );
+        let lower = name.to_ascii_lowercase();
+        ensure!(!HEADERS.contains(&lower.as_str()), "reserved custom header");
+        ensure!(
+            is_visible_header_value(value),
+            "invalid custom header value"
+        );
+        if lower == "user-agent" {
+            ModelDetails::parse_user_agent(value)?;
+        }
+        ensure!(seen.insert(lower.clone()), "duplicate custom header name");
+        headers.push((lower, value.clone()));
     }
     Ok(headers)
 }

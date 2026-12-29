@@ -206,10 +206,13 @@ impl Turn {
                 vec![message]
             }
         };
+        let mut random = [0u8; 16];
+        let _ = getrandom::fill(&mut random);
+        let reply_uuid = uuid::Builder::from_random_bytes(random).into_uuid();
         Some(Self {
             binding,
             scope,
-            call_id: format!("reply-{}", uuid::Uuid::new_v4()),
+            call_id: format!("reply-{reply_uuid}"),
             alias: String::new(),
             reply: true,
             items,

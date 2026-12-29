@@ -1,5 +1,5 @@
-//! The broker runs inside PSEC. The child inherits that confinement; the
-//! ConPTY attribute is the only extra attribute and no handles are inherited.
+//! Windows ConPTY pseudoconsole broker for interactive `dl-bash` launches.
+//! The ConPTY attribute is the only process-thread attribute and no handles are inherited.
 use crate::CommandPath;
 use std::{
     ffi::{OsStr, OsString},
@@ -294,7 +294,7 @@ pub(super) fn run(
     }
     if code == ATTACH_FAILED {
         Err(io::Error::other(
-            "The isolated child did not receive all three console descriptors",
+            "The ConPTY child did not receive all three console descriptors",
         ))
     } else {
         Ok(code)

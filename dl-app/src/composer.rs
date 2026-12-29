@@ -1,10 +1,11 @@
 use crate::{
     appearance::{Appearance, chat_style},
+    browser::{BrowserModel, host_input_focus_modifier, take_pending_page_attachments},
     host::{submit_message, with_backend},
     res::I18N,
     settings::default_models,
 };
-use dl_backend::{Actor, Body, FrontendSettings, SandboxStatus, TerminalMode};
+use dl_backend::{Actor, Body, FrontendSettings, TerminalMode};
 use std::collections::BTreeMap;
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -131,10 +132,20 @@ fn send(
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
     });
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_family = "wasm"
+    )))]
     let _ = diagnostics_requested;
     match draft.text.trim() {
-        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_family = "wasm"
+        ))]
         "/export-diagnostics" => {
             diagnostics_requested.set(true);
             edit(model, core, |draft| {
@@ -211,8 +222,14 @@ fn running_task(core: Actor) -> Option<dl_backend::Request> {
     with_backend(|b| Ok(b.follow_target(core))).ok().flatten()
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_family = "wasm"
+))]
 async fn attach(model: Model<ComposerModel>, core: Actor) {
+    const LIMIT: usize = 1024 * 1024;
     let mut picker = rfd::AsyncFileDialog::new().set_title(I18N.text("workspace-add-attachment"));
     if let Some(ctx) = tessera_ui::PluginContext::current() {
         picker = picker.set_parent(ctx.window());
@@ -220,24 +237,35 @@ async fn attach(model: Model<ComposerModel>, core: Actor) {
     let Some(file) = picker.pick_file().await else {
         return;
     };
-    let path = file.path().to_owned();
     let name = file.file_name();
-    let result = tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
-        use std::io::Read;
-        const LIMIT: u64 = 1024 * 1024;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        anyhow::ensure!(
-            bytes.len() <= LIMIT as usize && !bytes.is_empty() && !bytes.contains(&0),
-            "{invalid}",
-            invalid = I18N.text("composer-file-help")
-        );
-        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(I18N.text("composer-file-help")))
-    })
-    .await
-    .and_then(|text| with_backend(|b| b.attach_text(&text)));
+    #[cfg(not(target_family = "wasm"))]
+    let read_result = {
+        let path = file.path().to_owned();
+        tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take((LIMIT as u64) + 1)
+                .read_to_end(&mut bytes)?;
+            anyhow::ensure!(
+                bytes.len() <= LIMIT && !bytes.is_empty() && !bytes.contains(&0),
+                "{invalid}",
+                invalid = I18N.text("composer-file-help")
+            );
+            String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(I18N.text("composer-file-help")))
+        })
+        .await
+    };
+    #[cfg(target_family = "wasm")]
+    let read_result: anyhow::Result<String> = {
+        let bytes = file.read().await;
+        if bytes.len() <= LIMIT && !bytes.is_empty() && !bytes.contains(&0) {
+            String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(I18N.text("composer-file-help")))
+        } else {
+            Err(anyhow::anyhow!(I18N.text("composer-file-help")))
+        }
+    };
+    let result = read_result.and_then(|text| with_backend(|b| b.attach_text(&text)));
     edit(model, core, |d| match result {
         Ok(id) => {
             d.files.push((id, name));
@@ -250,6 +278,7 @@ async fn attach(model: Model<ComposerModel>, core: Actor) {
 #[tessera]
 pub(crate) fn composer(
     model: Model<ComposerModel>,
+    browser_model: Model<BrowserModel>,
     core: Actor,
     accepted: CallbackWith<(u64, Body)>,
     reference_query: State<Option<crate::composer_suggestions::Query>>,
@@ -265,6 +294,17 @@ pub(crate) fn composer(
     let font_size_dp = prefs.chat_font_size_dp;
     let error_color = theme.color_scheme.error;
     let body_small = theme.typography.body_small;
+    let attached_pages = take_pending_page_attachments(browser_model, core);
+    if !attached_pages.is_empty() {
+        edit(model, core, |d| {
+            for page in attached_pages {
+                if !d.files.iter().any(|(id, _)| *id == page.attachment_id) {
+                    d.files.push((page.attachment_id, page.display_name));
+                }
+            }
+            d.error = None;
+        });
+    }
     let mut draft = model.with(|m| {
         m.drafts
             .with(|ds| ds.get(&core).cloned().unwrap_or_default())
@@ -334,7 +374,12 @@ pub(crate) fn composer(
     let has_input = !draft.text.trim().is_empty() || !draft.files.is_empty();
     let following = running_task(core).is_some();
     let stop = !has_input && with_backend(|b| Ok(b.can_stop_session(core))).unwrap_or(false);
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_family = "wasm"
+    ))]
     if picking.get() {
         tessera_ui::launch_once(async move {
             attach(model, core).await;
@@ -360,6 +405,8 @@ pub(crate) fn composer(
                                 Some(Dp(136.0).into()),
                             )),
                         );
+                        let input_modifier =
+                            host_input_focus_modifier(browser_model, input_modifier);
                         let input_modifier =
                             input_modifier.push_keyboard_preview_input(ReferenceKeyboard {
                                 query: reference_query,
@@ -447,7 +494,12 @@ pub(crate) fn composer(
                         .modifier(Modifier::new().fill_max_width())
                         .cross_axis_alignment(CrossAxisAlignment::Center)
                         .children(move || {
-                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+                            #[cfg(any(
+                                windows,
+                                target_os = "linux",
+                                target_os = "macos",
+                                target_family = "wasm"
+                            ))]
                             icon_button()
                                 .standard()
                                 .round()
@@ -547,7 +599,7 @@ pub(crate) fn composer(
     }
 }
 
-/// Select the terminal mode for this session.
+/// Select the terminal command-review mode for this session.
 #[tessera]
 fn permission_menu(model: Model<ComposerModel>, core: Actor) {
     let status = remember(|| read_terminal_mode(core));
@@ -557,15 +609,17 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             return;
         };
         let mut last_messages = None;
+        let mut last_terminal = None;
         loop {
-            let messages = updates.borrow_and_update().messages;
-            if last_messages != Some(messages)
+            let rev = *updates.borrow_and_update();
+            if (last_messages != Some(rev.messages) || last_terminal != Some(rev.terminal))
                 && let Some(backend) = backend.upgrade()
                 && let Ok(backend) = backend.lock()
                 && let Ok(mode) = backend.terminal_mode(core)
             {
-                last_messages = Some(messages);
-                status.set_if_changed((mode, backend.sandbox_status()));
+                last_messages = Some(rev.messages);
+                last_terminal = Some(rev.terminal);
+                status.set_if_changed((mode, backend.terminal_available()));
             }
             if updates.changed().await.is_err() {
                 break;
@@ -574,16 +628,7 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
     });
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
-    let (active, sandbox) = status.get();
-    let available = sandbox == SandboxStatus::Available;
-    let runtime = sandbox != SandboxStatus::RuntimeUnavailable;
-    let can_launch = runtime && (available || active == TerminalMode::FullAccess);
-    let warning = match sandbox {
-        SandboxStatus::Available => None,
-        SandboxStatus::RuntimeUnavailable => Some("sandbox-runtime-unavailable"),
-        SandboxStatus::Unverified(_) => Some("sandbox-unverified"),
-        SandboxStatus::Unavailable(_) => Some("sandbox-unavailable"),
-    };
+    let (active, available) = status.get();
     let choose =
         CallbackWith::new(
             move |next| match with_backend(|b| b.set_terminal_mode(core, next)) {
@@ -602,7 +647,7 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             icon_button()
                 .standard()
                 .round()
-                .icon(if can_launch {
+                .icon(if available {
                     terminal_mode_icon(active)
                 } else {
                     tessera_components::md3::material_icons::outlined::WARNING_SVG.into()
@@ -610,36 +655,40 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
                 .modifier(Modifier::new().on_layout_coordinates(move |c| {
                     anchor.set_if_changed(c);
                 }))
-                .accessibility_label(I18N.text("sandbox-title"))
-                .accessibility_description(I18N.text(if !can_launch {
-                    "sandbox-disabled"
+                .accessibility_label(I18N.text("terminal-mode-title"))
+                .accessibility_description(I18N.text(if !available {
+                    "terminal-mode-disabled"
                 } else {
                     match active {
-                        TerminalMode::Automatic => "sandbox-auto",
-                        TerminalMode::Manual => "sandbox-manual",
-                        TerminalMode::FullAccess => "sandbox-full",
+                        TerminalMode::Automatic => "terminal-mode-auto",
+                        TerminalMode::Confirm => "terminal-mode-confirm",
+                        TerminalMode::FullAccess => "terminal-mode-full",
                     }
                 }))
                 .on_click(move || menu.with_mut(MenuController::toggle));
         })
         .menu_content(move |scope| {
-            if let Some(label) = warning {
+            if !available {
                 menu_item()
                     .menu(scope)
-                    .label(I18N.text(label))
+                    .label(I18N.text("terminal-mode-unavailable"))
                     .enabled(false);
             }
             for (mode, label, description) in [
-                (TerminalMode::Automatic, "sandbox-auto", "sandbox-auto-help"),
                 (
-                    TerminalMode::Manual,
-                    "sandbox-manual",
-                    "sandbox-manual-help",
+                    TerminalMode::Automatic,
+                    "terminal-mode-auto",
+                    "terminal-mode-auto-help",
+                ),
+                (
+                    TerminalMode::Confirm,
+                    "terminal-mode-confirm",
+                    "terminal-mode-confirm-help",
                 ),
                 (
                     TerminalMode::FullAccess,
-                    "sandbox-full",
-                    "sandbox-full-help",
+                    "terminal-mode-full",
+                    "terminal-mode-full-help",
                 ),
             ] {
                 default_models::menu_choice(menu, I18N.text(label), active == mode, move || {
@@ -649,21 +698,22 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
                 })
                 .supporting_text(I18N.text(description))
                 .leading_icon(terminal_mode_icon(mode))
-                .enabled(available || (runtime && mode == TerminalMode::FullAccess));
+                .enabled(available);
             }
         });
 }
 
 fn terminal_mode_icon(mode: TerminalMode) -> Painter {
-    use crate::res::terminal_modes::{AUTOMATIC_SVG, FULL_ACCESS_SVG, MANUAL_SVG};
+    use crate::res::terminal_modes::{AUTOMATIC_SVG, CONFIRM_SVG, FULL_ACCESS_SVG};
     match mode {
         TerminalMode::Automatic => AUTOMATIC_SVG,
-        TerminalMode::Manual => MANUAL_SVG,
+        TerminalMode::Confirm => CONFIRM_SVG,
         TerminalMode::FullAccess => FULL_ACCESS_SVG,
     }
     .into()
 }
 
-fn read_terminal_mode(core: Actor) -> (TerminalMode, SandboxStatus) {
-    with_backend(|b| Ok((b.terminal_mode(core)?, b.sandbox_status()))).unwrap_or_default()
+fn read_terminal_mode(core: Actor) -> (TerminalMode, bool) {
+    with_backend(|b| Ok((b.terminal_mode(core)?, b.terminal_available())))
+        .unwrap_or((TerminalMode::Automatic, false))
 }

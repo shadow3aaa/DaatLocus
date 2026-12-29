@@ -2,19 +2,18 @@
 use crate::{
     Actor, ThreadTopic,
     agent_routing::{Channel, GithubKind, Source, Trigger},
+    http_port::{self, HttpRequest, HttpResponseHead, RedirectPolicy},
+    spawn_port,
     store::Store,
+    time_port::Duration,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::Read,
     sync::{Arc, mpsc},
-    thread,
-    time::Duration,
 };
-use ureq::http::HeaderValue;
 
 pub(crate) mod api;
 pub(crate) mod automation;
@@ -134,7 +133,7 @@ type Receiver = mpsc::Receiver<Result<PollPage>>;
 
 pub(super) struct Route {
     binding: Binding,
-    token: Option<HeaderValue>,
+    token: Option<String>,
     job: Option<(u64, Option<u64>, Receiver)>,
     status: GithubPollStatus,
     identity: Arc<()>,
@@ -149,7 +148,7 @@ pub(crate) struct Github {
 }
 
 struct Account {
-    token: HeaderValue,
+    token: String,
     epoch: String,
 }
 
@@ -173,38 +172,26 @@ fn epoch() -> Result<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn auth_header(token: &str) -> Result<HeaderValue> {
+fn auth_header(token: &str) -> Result<String> {
     ensure!(
         !token.is_empty() && token.len() <= 4096 && token.bytes().all(|b| b.is_ascii_graphic()),
         "Invalid GitHub token"
     );
-    let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))?;
-    auth.set_sensitive(true);
-    Ok(auth)
+    Ok(format!("Bearer {token}"))
 }
 
-fn resolve_slug(auth: &HeaderValue, slug: &str) -> Result<u64> {
+async fn resolve_slug(auth: &str, slug: &str) -> Result<u64> {
     ensure!(valid_slug(slug), "Invalid GitHub repository name");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let req = HttpRequest::get(format!("{PUBLIC_API}repos/{slug}"))
         .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
-    let response = agent
-        .get(&format!("{PUBLIC_API}repos/{slug}"))
+        .redirects(RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(15))
+        .max_body_bytes(MAX_PAYLOAD)
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "Daat-Locus-GitHub")
-        .header("authorization", auth)
-        .call()?;
-    ensure!(response.status() == 200, "GitHub repository is unavailable");
-    let mut bytes = Vec::new();
-    response
-        .into_body()
-        .with_config()
-        .limit(MAX_PAYLOAD as u64)
-        .reader()
-        .read_to_end(&mut bytes)?;
+        .header("authorization", auth);
+    let (head, bytes) = http_port::send_bytes(req).await?;
+    ensure!(head.status == 200, "GitHub repository is unavailable");
     let row = decode(&bytes)?;
     ensure!(
         row["full_name"]
@@ -296,11 +283,9 @@ impl Github {
         let previous = poll_cursor(s.github_db(), core, connection)?;
         let token = route.token.clone();
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("dl-github-poll".into())
-            .spawn(move || {
-                let _ = tx.send(fetch(binding, token, previous));
-            })?;
+        spawn_port::spawn_future("dl-github-poll", async move {
+            let _ = tx.send(fetch(binding, token, previous).await);
+        })?;
         route.status = GithubPollStatus::Running;
         route.job = Some((s.generation, previous, rx));
         Ok(())
@@ -511,10 +496,13 @@ fn pull(row: &Value) -> Result<Candidate> {
     })
 }
 
-fn next_page(headers: &ureq::http::HeaderMap, root: &url::Url, page: u64) -> Result<Option<u64>> {
+fn next_page(head: &HttpResponseHead, root: &url::Url, page: u64) -> Result<Option<u64>> {
     let mut next = None;
-    for line in headers.get_all("link") {
-        let line = line.to_str().context("Invalid GitHub pagination header")?;
+    for (_, line) in head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("link"))
+    {
         for entry in line.split(',') {
             let Some((target, relation)) = entry.trim().split_once('>') else {
                 anyhow::bail!("Invalid GitHub pagination link");
@@ -553,45 +541,35 @@ fn next_page(headers: &ureq::http::HeaderMap, root: &url::Url, page: u64) -> Res
     Ok(next)
 }
 
-fn fetch(binding: Binding, token: Option<HeaderValue>, previous: Option<u64>) -> Result<PollPage> {
+async fn fetch(binding: Binding, token: Option<String>, previous: Option<u64>) -> Result<PollPage> {
     let root = binding
         .api
         .join(&format!("repositories/{}/pulls", binding.repository))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into();
     let page = previous.unwrap_or(1);
-    let mut req = agent
-        .get(root.as_str())
+    let mut url = root.clone();
+    url.query_pairs_mut()
+        .append_pair("state", "all")
+        .append_pair("sort", "updated")
+        .append_pair("direction", "desc")
+        .append_pair("per_page", &API_WINDOW.to_string())
+        .append_pair("page", &page.to_string());
+    let mut req = HttpRequest::get(url.as_str())
+        .redirects(RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(20))
+        .max_body_bytes(MAX_PAYLOAD)
         .header("accept", "application/vnd.github+json")
-        .header("user-agent", "Daat-Locus-GitHub-Ingress")
-        .query("state", "all")
-        .query("sort", "updated")
-        .query("direction", "desc")
-        .query("per_page", API_WINDOW.to_string())
-        .query("page", page.to_string());
+        .header("user-agent", "Daat-Locus-GitHub-Ingress");
     if let Some(token) = token {
         req = req.header("authorization", token);
     }
-    let mut response = req.call().map_err(|e| match e {
-        ureq::Error::StatusCode(code) => anyhow::anyhow!("GitHub API returned HTTP {code}"),
-        _ => anyhow::anyhow!("GitHub API read failed"),
-    })?;
-    ensure!(
-        response.status() == 200,
-        "GitHub API returned no PR snapshot page"
-    );
-    let next = next_page(response.headers(), &root, page)?;
-    let mut data = Vec::new();
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_PAYLOAD as u64)
-        .reader()
-        .read_to_end(&mut data)?;
-    let value = decode(&data)?;
+    let (head, body) = http_port::send_bytes(req)
+        .await
+        .map_err(|_| anyhow::anyhow!("GitHub API read failed"))?;
+    if head.status != 200 {
+        anyhow::bail!("GitHub API returned HTTP {}", head.status);
+    }
+    let next = next_page(&head, &root, page)?;
+    let value = decode(&body)?;
     let rows = value
         .as_array()
         .context("GitHub API did not return PR snapshots")?;

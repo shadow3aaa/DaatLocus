@@ -1,8 +1,7 @@
 //! Translation of `DL.HeaderTemplate`: bounded, non-recursive request-header
 //! templates. Only explicit request metadata can be substituted; message text,
 //! titles, attachments and the environment are not template inputs.
-use anyhow::{Context as _, Result, ensure};
-use ureq::http::HeaderMap;
+use anyhow::{Result, ensure};
 
 pub const SESSION: &str = "{{session}}";
 pub(crate) const REQUEST: &str = "{{request}}";
@@ -91,7 +90,7 @@ pub(crate) fn expand(context: &Context<'_>, value: &str) -> Result<String> {
 /// Merge order: model extras, then authentication, then the inference User-Agent,
 /// then the provider identity. Later entries replace earlier entries by name.
 pub(crate) fn merged_headers(
-    extras: &HeaderMap,
+    extras: &[(String, String)],
     auth: &[(String, String)],
     user_agent: Option<&str>,
     identity: &[(String, String)],
@@ -99,13 +98,7 @@ pub(crate) fn merged_headers(
 ) -> Result<Vec<(String, String)>> {
     let mut merged = Vec::new();
     for (name, value) in extras {
-        merged.push((
-            name.as_str().to_owned(),
-            render(
-                context,
-                value.to_str().context("invalid custom header value")?,
-            )?,
-        ));
+        merged.push((name.clone(), render(context, value)?));
     }
     overlay(&mut merged, auth);
     if let Some(agent) = user_agent {

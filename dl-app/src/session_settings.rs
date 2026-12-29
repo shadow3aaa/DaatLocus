@@ -7,14 +7,15 @@ use super::{
 use crate::{
     app::safe_dialog,
     connections::{self, SecretEdit},
-    host::{conversation_updates, with_backend},
+    host::{LocalApp, await_remote_call, conversation_updates, edit_directory, with_backend},
     providers::{
         authorization_buttons, authorization_card, authorization_display, github_auth_cover,
     },
     res::I18N,
 };
 use dl_backend::{
-    Actor, GithubEventSettings, GithubEventTask, GithubPullFilter, McpConfig, McpConfigView,
+    Actor, DeviceId, DeviceIdentity, GithubEventSettings, GithubEventTask, GithubPullFilter,
+    McpConfig, McpConfigView, PairedDevice, Reachability, RelayConfig,
 };
 use std::{sync::Arc, time::Duration};
 use tessera_components::{
@@ -47,7 +48,7 @@ use tessera_foundation::modifier::ModifierExt as _;
 use tessera_shard::{shard, use_router};
 use tessera_ui::{
     Callback, CallbackWith, Dp, Modifier, RenderSlotWith, State, key, launch_once, remember,
-    tessera, use_context,
+    spawn_local, tessera, use_context,
 };
 
 #[tessera]
@@ -251,7 +252,7 @@ fn mcp_directory(refresh: Callback) {
     launch_once(async move {
         if let Some(backend) = backend.get() {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tessera_ui::sleep(Duration::from_secs(1)).await;
                 let Some(backend) = backend.upgrade() else {
                     break;
                 };
@@ -611,8 +612,8 @@ fn local_to_ms(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> Option<u6
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    tessera_ui::time::SystemTime::now()
+        .duration_since(tessera_ui::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -714,8 +715,8 @@ fn github_account_card(refresh: Callback) {
                     return Ok(());
                 }
                 code.set(Some(started.user_code.clone()));
-                if let Err(e) = open::that_detached(connections::GITHUB_VERIFY_URL) {
-                    error.set(Some(failure(e.into())));
+                if let Err(e) = connections::open_external_url(connections::GITHUB_VERIFY_URL) {
+                    error.set(Some(failure(e)));
                 }
                 let auth = tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
                     connections::github_device_wait(&started, current)
@@ -783,12 +784,12 @@ fn github_account_card(refresh: Callback) {
                 button()
                     .variant(ButtonVariant::Outlined)
                     .enabled(has_challenge)
-                    .on_click(
-                        move || match open::that_detached(connections::GITHUB_VERIFY_URL) {
+                    .on_click(move || {
+                        match connections::open_external_url(connections::GITHUB_VERIFY_URL) {
                             Ok(()) => error.set(None),
-                            Err(e) => error.set(Some(failure(e.into()))),
-                        },
-                    )
+                            Err(e) => error.set(Some(failure(e))),
+                        }
+                    })
                     .child(|| text(I18N.text("github-open-verification")));
             } else if signed_in {
                 button()
@@ -826,8 +827,430 @@ fn github_account_card(refresh: Callback) {
 #[tessera]
 pub(super) fn connection_settings() {
     let revision = remember(|| 0_u64);
+    let directory_tick = remember(|| 0_u64);
+    launch_once(async move {
+        let Some(mut updates) = tessera_ui::with_plugin::<LocalApp, _>(|app| app.subscribe())
+        else {
+            return;
+        };
+        while updates.0.changed().await.is_ok() {
+            if !directory_tick.is_alive() {
+                break;
+            }
+            directory_tick.with_mut(|t| *t = t.wrapping_add(1));
+        }
+    });
     let refresh = Callback::new(move || revision.with_mut(|r| *r += 1));
     key(revision.get(), move || github_account_card(refresh));
+    this_device_card(refresh);
+    relay_settings_card(refresh);
+    paired_devices_section(revision.get().wrapping_add(directory_tick.get()), refresh);
+}
+
+#[tessera]
+fn this_device_card(refresh: Callback) {
+    let Some(identity): Option<DeviceIdentity> = with_backend(|b| Ok(b.local_device())).ok() else {
+        return;
+    };
+    let saved_name = remember({
+        let initial = identity.display_name.clone();
+        move || initial
+    });
+    let draft_name = remember({
+        let initial = identity.display_name.clone();
+        move || initial
+    });
+    let status = remember(|| None::<(String, bool)>);
+    let badge = identity.device_id.short_badge();
+    let platform = identity.platform.clone();
+    let full_id = identity.device_id.as_str().to_owned();
+
+    settings_group(
+        I18N.text("settings-this-device"),
+        vec![
+            RenderSlotWith::new(move |shape| {
+                let theme = use_context::<MaterialTheme>().unwrap().get();
+                let copy_id = full_id.clone();
+                list_item()
+                    .modifier(Modifier::new().fill_max_width())
+                    .shape(shape)
+                    .vertical_alignment(ListItemVerticalAlignment::Center)
+                    .colors(ListItemColors {
+                        container_color: theme.color_scheme.surface_container_lowest,
+                        ..ListItemDefaults::colors(&theme.color_scheme)
+                    })
+                    .headline(I18N.format(
+                        "settings-device-id",
+                        [
+                            ("badge", badge.clone().into()),
+                            ("platform", platform.clone().into()),
+                        ],
+                    ))
+                    .supporting_text(full_id.clone())
+                    .trailing(move || {
+                        let copy_id = copy_id.clone();
+                        button()
+                            .variant(ButtonVariant::Tonal)
+                            .accessibility_label(I18N.text("settings-device-copy-id"))
+                            .on_click(move || tessera_platform::clipboard::set_text(&copy_id))
+                            .child(|| text(I18N.text("settings-device-copy-id")));
+                    });
+            }),
+            RenderSlotWith::new(move |shape| {
+                setting_card(shape, move || {
+                    let current = draft_name.get();
+                    let trimmed = current.trim().to_owned();
+                    let can_save = !trimmed.is_empty() && trimmed != saved_name.get();
+                    field(
+                        I18N.text("settings-device-name"),
+                        current,
+                        CallbackWith::new(move |v: String| {
+                            draft_name.set(v);
+                            status.set(None);
+                        }),
+                    );
+                    let save = Callback::new(move || {
+                        let next_name = draft_name.get().trim().to_owned();
+                        if next_name.is_empty() {
+                            return;
+                        }
+                        match edit_directory(|b| b.set_local_device_name(next_name.clone())) {
+                            Ok((updated, _)) => {
+                                saved_name.set(updated.display_name.clone());
+                                draft_name.set(updated.display_name);
+                                status.set(Some((I18N.text("settings-device-saved"), false)));
+                                refresh.call();
+                            }
+                            Err(err) => status.set(Some((failure(err), true))),
+                        }
+                    });
+                    actions(I18N.text("drawer-save"), save, can_save);
+                    if let Some((message, is_error)) = status.get() {
+                        status_line(message, is_error);
+                    }
+                });
+            }),
+        ],
+    );
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct RelayDraft {
+    enabled: bool,
+    relay_url: String,
+    direct_listen_addr: String,
+}
+
+impl RelayDraft {
+    fn from_config(config: &RelayConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            relay_url: config.relay_url.clone().unwrap_or_default(),
+            direct_listen_addr: config.direct_listen_addr.clone().unwrap_or_default(),
+        }
+    }
+
+    fn into_config(&self, base: &RelayConfig) -> RelayConfig {
+        let trim_opt = |raw: &str| {
+            let t = raw.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        };
+        RelayConfig {
+            enabled: self.enabled,
+            relay_url: trim_opt(&self.relay_url),
+            direct_listen_addr: trim_opt(&self.direct_listen_addr),
+            advertise_direct_url: base.advertise_direct_url.clone(),
+            auto_connect: base.auto_connect,
+        }
+    }
+}
+
+#[tessera]
+fn relay_settings_card(refresh: Callback) {
+    let initial = with_backend(|b| Ok(b.relay_config())).unwrap_or_default();
+    let saved = remember({
+        let initial = initial.clone();
+        move || initial
+    });
+    let draft = remember(|| RelayDraft::from_config(&saved.get()));
+    let status = remember(|| None::<(String, bool)>);
+
+    settings_group(
+        I18N.text("settings-relay-title"),
+        vec![
+            RenderSlotWith::new(move |shape| {
+                let checked = draft.with(|d| d.enabled);
+                toggle_row(
+                    shape,
+                    I18N.text("settings-relay-enable"),
+                    checked,
+                    CallbackWith::new(move |value: bool| {
+                        draft.with_mut(|d| d.enabled = value);
+                        status.set(None);
+                    }),
+                )
+                .supporting(I18N.text("settings-relay-enable-help"));
+            }),
+            RenderSlotWith::new(move |shape| {
+                setting_card(shape, move || {
+                    let current = draft.get();
+                    let candidate = current.into_config(&saved.get());
+                    let dirty = candidate != saved.get();
+                    field(
+                        I18N.text("settings-relay-url"),
+                        current.relay_url.clone(),
+                        CallbackWith::new(move |v: String| {
+                            draft.with_mut(|d| d.relay_url = v);
+                            status.set(None);
+                        }),
+                    )
+                    .placeholder("wss://relay.example.com".to_owned());
+                    field(
+                        I18N.text("settings-relay-direct-addr"),
+                        current.direct_listen_addr.clone(),
+                        CallbackWith::new(move |v: String| {
+                            draft.with_mut(|d| d.direct_listen_addr = v);
+                            status.set(None);
+                        }),
+                    )
+                    .placeholder("0.0.0.0:9440".to_owned());
+                    let save = Callback::new(move || {
+                        let next = draft.get().into_config(&saved.get());
+                        match edit_directory(|b| b.set_relay_config(next.clone())) {
+                            Ok(_) => {
+                                saved.set(next);
+                                status.set(Some((I18N.text("settings-relay-saved"), false)));
+                                refresh.call();
+                            }
+                            Err(err) => status.set(Some((failure(err), true))),
+                        }
+                    });
+                    actions(I18N.text("drawer-save"), save, dirty);
+                    if let Some((message, is_error)) = status.get() {
+                        status_line(message, is_error);
+                    }
+                });
+            }),
+        ],
+    );
+}
+
+#[tessera]
+fn paired_devices_section(directory_version: u64, refresh: Callback) {
+    pair_device_card(refresh);
+    key(directory_version, move || paired_devices_list(refresh));
+}
+
+#[tessera]
+fn pair_device_card(refresh: Callback) {
+    let generated_uri = remember(|| None::<String>);
+    let invite_input = remember(String::new);
+    let pairing_busy = remember(|| false);
+    let status = remember(|| None::<(String, bool)>);
+
+    settings_group(
+        I18N.text("settings-pair-title"),
+        vec![RenderSlotWith::new(move |shape| {
+            setting_card(shape, move || {
+                let theme = use_context::<MaterialTheme>().unwrap().get();
+                text(I18N.text("settings-pair-invite-help"))
+                    .style(theme.typography.body_medium)
+                    .color(theme.color_scheme.on_surface_variant);
+                spacer().modifier(Modifier::new().height(Dp(12.0)));
+                flow_row()
+                    .item_spacing(Dp(8.0))
+                    .line_spacing(Dp(8.0))
+                    .children(move || {
+                        button()
+                            .variant(ButtonVariant::Tonal)
+                            .accessibility_label(I18N.text("settings-pair-generate"))
+                            .on_click(move || {
+                                match with_backend(|b| {
+                                    b.create_pairing_invite(600).and_then(|inv| inv.to_uri())
+                                }) {
+                                    Ok(uri) => {
+                                        generated_uri.set(Some(uri));
+                                        status.set(None);
+                                    }
+                                    Err(err) => status.set(Some((failure(err), true))),
+                                }
+                            })
+                            .child(|| text(I18N.text("settings-pair-generate")));
+                        if let Some(uri) = generated_uri.get() {
+                            button()
+                                .variant(ButtonVariant::Outlined)
+                                .accessibility_label(I18N.text("settings-pair-copy-invite"))
+                                .on_click(move || tessera_platform::clipboard::set_text(&uri))
+                                .child(|| text(I18N.text("settings-pair-copy-invite")));
+                        }
+                    });
+                if let Some(uri) = generated_uri.get() {
+                    spacer().modifier(Modifier::new().height(Dp(10.0)));
+                    surface()
+                        .modifier(Modifier::new().fill_max_width())
+                        .shape(theme.shapes.medium)
+                        .style(theme.color_scheme.surface_container.into())
+                        .block_input(false)
+                        .child(move || {
+                            let uri = uri.clone();
+                            text(uri)
+                                .modifier(Modifier::new().padding_all(Dp(12.0)))
+                                .style(theme.typography.body_small)
+                                .color(theme.color_scheme.on_surface);
+                        });
+                }
+                spacer().modifier(Modifier::new().height(Dp(16.0)));
+                let current_uri = invite_input.get();
+                let can_pair = !current_uri.trim().is_empty() && !pairing_busy.get();
+                field(
+                    I18N.text("settings-pair-uri-label"),
+                    current_uri,
+                    CallbackWith::new(move |v: String| {
+                        invite_input.set(v);
+                        status.set(None);
+                    }),
+                )
+                .placeholder("dl-pair://v1?...".to_owned());
+                let accept = Callback::new(move || {
+                    let trimmed = invite_input.get().trim().to_owned();
+                    if trimmed.is_empty() || pairing_busy.get() {
+                        return;
+                    }
+                    status.set(Some((I18N.text("settings-pair-connecting"), false)));
+                    match with_backend(|b| b.accept_pairing_invite(&trimmed)) {
+                        Ok(call) => {
+                            pairing_busy.set(true);
+                            spawn_local(async move {
+                                let outcome = await_remote_call(call).await;
+                                if pairing_busy.is_alive() {
+                                    pairing_busy.set(false);
+                                }
+                                match outcome {
+                                    Ok(peer) => {
+                                        let _ = edit_directory(|_| Ok(()));
+                                        if status.is_alive() {
+                                            status.set(Some((
+                                                I18N.format(
+                                                    "settings-pair-success",
+                                                    [("name", peer.display_name.into())],
+                                                ),
+                                                false,
+                                            )));
+                                        }
+                                        refresh.call();
+                                    }
+                                    Err(err) => {
+                                        if status.is_alive() {
+                                            status.set(Some((failure(err), true)));
+                                        }
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                        Err(err) => status.set(Some((failure(err), true))),
+                    }
+                });
+                actions(I18N.text("settings-pair-accept"), accept, can_pair);
+                if let Some((message, is_error)) = status.get() {
+                    status_line(message, is_error);
+                }
+            });
+        })],
+    );
+}
+
+fn peer_reachability_snapshot() -> Vec<(PairedDevice, Reachability)> {
+    with_backend(|b| {
+        let local_id = b.local_device().device_id;
+        let peers = b.paired_devices();
+        let sessions = b.unified_sessions();
+        let projects = b.unified_projects();
+        Ok(peers
+            .into_iter()
+            .filter(|p| p.device_id != local_id)
+            .map(|peer| {
+                let reach = sessions
+                    .iter()
+                    .find(|s| !s.is_local && s.session_ref.owner == peer.device_id)
+                    .map(|s| s.reachability)
+                    .or_else(|| {
+                        projects
+                            .iter()
+                            .find(|p| !p.is_local && p.owner == peer.device_id)
+                            .map(|p| p.reachability)
+                    })
+                    .unwrap_or(Reachability::Offline);
+                (peer, reach)
+            })
+            .collect())
+    })
+    .unwrap_or_default()
+}
+
+#[tessera]
+fn paired_devices_list(refresh: Callback) {
+    let error = remember(|| None::<String>);
+    let peers = peer_reachability_snapshot();
+    let mut rows: Vec<RenderSlotWith<Shape>> = Vec::with_capacity(peers.len().max(1));
+    if peers.is_empty() {
+        rows.push(RenderSlotWith::new(|shape| {
+            setting_card(shape, || {
+                status_line(I18N.text("settings-paired-empty"), false)
+            });
+        }));
+    } else {
+        for (peer, reachability) in peers {
+            rows.push(RenderSlotWith::new(move |shape| {
+                paired_device_row(shape, peer.clone(), reachability, refresh, error);
+            }));
+        }
+    }
+    settings_group(I18N.text("settings-paired-devices"), rows);
+    if let Some(message) = error.get() {
+        status_line(message, true);
+    }
+}
+
+#[tessera]
+fn paired_device_row(
+    shape: Shape,
+    peer: PairedDevice,
+    reachability: Reachability,
+    refresh: Callback,
+    error: State<Option<String>>,
+) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let status_label = crate::sidebar::reachability_label(reachability);
+    let badge = peer.device_id.short_badge();
+    let supporting = format!("{} · {} · {}", badge, peer.platform, status_label);
+    let peer_id: DeviceId = peer.device_id.clone();
+    list_item()
+        .modifier(Modifier::new().fill_max_width())
+        .shape(shape)
+        .vertical_alignment(ListItemVerticalAlignment::Center)
+        .colors(ListItemColors {
+            container_color: theme.color_scheme.surface_container_lowest,
+            ..ListItemDefaults::colors(&theme.color_scheme)
+        })
+        .headline(peer.display_name)
+        .supporting_text(supporting)
+        .trailing(move || {
+            let peer_id = peer_id.clone();
+            button()
+                .variant(ButtonVariant::Outlined)
+                .accessibility_label(I18N.text("settings-pair-remove"))
+                .on_click(
+                    move || match edit_directory(|b| b.remove_paired_device(&peer_id)) {
+                        Ok(_) => {
+                            error.set(None);
+                            refresh.call();
+                        }
+                        Err(err) => error.set(Some(failure(err))),
+                    },
+                )
+                .child(|| text(I18N.text("settings-pair-remove")));
+        });
 }
 
 #[tessera]

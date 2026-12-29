@@ -1,32 +1,41 @@
 //! Translation of DL.Terminal; native effects belong to the library ports.
 #[cfg(target_os = "android")]
 pub(crate) mod android;
+#[cfg(not(target_family = "wasm"))]
 mod archive;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod native_tests;
-mod probe;
+pub(crate) mod process;
+#[cfg(target_family = "wasm")]
+pub(crate) mod wasm_linux;
+
+pub use crate::command_review::TerminalMode;
 
 use crate::agent_tool::{self, Field, Shape};
-use crate::{
-    kernel::{Actor, Call, Kernel, Outcome, Request, SessionBinding, SessionStatus},
-    sandbox,
-};
+use crate::kernel::{Actor, Call, Kernel, Outcome, Request, SessionBinding, SessionStatus};
+#[cfg(not(target_family = "wasm"))]
+use crate::time_port::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
+#[cfg(not(target_family = "wasm"))]
 use daat_locus_bash::CommandPath;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(not(target_family = "wasm"))]
 use std::{
     collections::BTreeMap,
-    io::{self, Read, Write},
-    path::{Component, Path, PathBuf},
+    io::{self, Read},
+    path::Component,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
 };
 use uuid::{Builder, Uuid};
 
@@ -34,9 +43,12 @@ pub(crate) const RESOURCE: u64 = 1;
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS terminal_workspaces (
     core INTEGER PRIMARY KEY, uuid BLOB NOT NULL UNIQUE CHECK(length(uuid)=16)
 );";
+#[cfg(not(target_family = "wasm"))]
 const MAX_HANDLES: usize = 16;
+#[cfg(not(target_family = "wasm"))]
 const CHUNK: usize = 16 * 1024;
 const MAX_COMMAND: usize = 16 * 1024;
+#[cfg(not(target_family = "wasm"))]
 const MAX_INPUT: usize = 8192;
 
 /// Trusted host configuration, never derived from model input.
@@ -45,7 +57,6 @@ pub struct TerminalOptions {
     pub bash_image: &'static [u8],
     /// Persistent application-owned directory for the installed command bundle and launches.
     pub command_root: PathBuf,
-    pub runtime_reads: Vec<PathBuf>,
     /// Parent of the workspaces of Sessions without a project folder.
     pub general_root: PathBuf,
     pub skill_root: PathBuf,
@@ -62,40 +73,20 @@ pub struct AndroidTerminalOptions {
     pub general_root: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TerminalMode {
-    #[default]
-    Automatic,
-    Manual,
-    FullAccess,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum SandboxStatus {
-    #[default]
-    RuntimeUnavailable,
-    Unverified(String),
-    Available,
-    Unavailable(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Launch {
-    Sandboxed,
-    Direct,
-}
-
 /// DL.Terminal.workspace: each active Session has one writable root.
-/// Reviewed extra writes belong only to the requesting Worker.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct Host {
     bundle: Arc<CommandPath>,
-    runtime_reads: Vec<PathBuf>,
     general_root: PathBuf,
     skill_root: PathBuf,
     private: Option<PathBuf>,
-    probe: probe::Probe,
     #[cfg(target_os = "android")]
     guest: Option<android::Guest>,
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) struct Host {
+    guest: wasm_linux::Guest,
 }
 
 impl Host {
@@ -103,6 +94,27 @@ impl Host {
         Self::binding(kernel, core).is_some()
     }
 
+    fn binding(kernel: &Kernel, core: Actor) -> Option<SessionBinding> {
+        kernel
+            .session_records
+            .get(&core)
+            .filter(|s| s.status == SessionStatus::Active)
+            .map(|s| s.binding)
+    }
+
+    fn assigned(db: &Connection, core: Actor) -> Result<Option<[u8; 16]>> {
+        Ok(db
+            .query_row(
+                "SELECT uuid FROM terminal_workspaces WHERE core=?1",
+                [core],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Host {
     pub fn new(options: TerminalOptions, private: Option<&Path>) -> Result<Self> {
         std::fs::create_dir_all(&options.general_root)?;
         let general_root = options.general_root.canonicalize()?;
@@ -111,23 +123,14 @@ impl Host {
             &options.command_root,
             options.bash_image,
         )?);
-        let runtime_reads = canonical_reads(options.runtime_reads)?;
-        let probe = probe::Probe::start(
-            bundle.clone(),
-            general_root.clone(),
-            runtime_reads.clone(),
-            private.clone(),
-        );
         Ok(Self {
             bundle,
-            runtime_reads,
             general_root,
             skill_root: options
                 .skill_root
                 .canonicalize()
                 .unwrap_or(options.skill_root),
             private,
-            probe,
             #[cfg(target_os = "android")]
             guest: None,
         })
@@ -145,9 +148,7 @@ impl Host {
         let guest = android::Guest::new(options.launcher, options.rootfs, options.home)?;
         guest.verify(&bundle)?;
         Ok(Self {
-            probe: probe::Probe::without_engine(bundle.clone(), general_root.clone()),
             bundle,
-            runtime_reads: Vec::new(),
             general_root,
             skill_root: options
                 .skill_root
@@ -158,42 +159,16 @@ impl Host {
         })
     }
 
-    pub(crate) fn sandbox(&self) -> &SandboxStatus {
-        self.probe.status()
+    pub(crate) fn ready(&self) -> bool {
+        true
     }
 
     pub(crate) fn probe_pending(&self) -> bool {
-        self.probe.pending()
+        false
     }
 
     pub(crate) fn poll_probe(&mut self) -> bool {
-        self.probe.poll()
-    }
-
-    pub(crate) fn effective_mode(&self, saved: TerminalMode) -> TerminalMode {
-        if matches!(self.sandbox(), SandboxStatus::Unavailable(_)) {
-            TerminalMode::FullAccess
-        } else {
-            saved
-        }
-    }
-
-    pub(crate) fn launch(&self, mode: TerminalMode) -> Option<Launch> {
-        if self.effective_mode(mode) == TerminalMode::FullAccess {
-            Some(Launch::Direct)
-        } else if *self.sandbox() == SandboxStatus::Available {
-            Some(Launch::Sandboxed)
-        } else {
-            None
-        }
-    }
-
-    fn binding(kernel: &Kernel, core: Actor) -> Option<SessionBinding> {
-        kernel
-            .session_records
-            .get(&core)
-            .filter(|s| s.status == SessionStatus::Active)
-            .map(|s| s.binding)
+        false
     }
 
     fn folder(kernel: &Kernel, id: u64) -> Result<PathBuf> {
@@ -202,16 +177,6 @@ impl Host {
             .get(&id)
             .context("Terminal project is unavailable")?;
         Ok(Path::new(&project.folder).canonicalize()?)
-    }
-
-    fn assigned(db: &Connection, core: Actor) -> Result<Option<[u8; 16]>> {
-        Ok(db
-            .query_row(
-                "SELECT uuid FROM terminal_workspaces WHERE core=?1",
-                [core],
-                |r| r.get(0),
-            )
-            .optional()?)
     }
 
     fn bound_directory(&self, id: [u8; 16]) -> Result<PathBuf> {
@@ -316,182 +281,181 @@ impl Host {
         }
     }
 
-    /// AgentPermission ceiling for an extra sandbox scope: an existing
-    /// canonical absolute path that is not a volume root and stays clear of
-    /// the bundle, runtime, private storage and other Sessions' workspaces.
-    pub(crate) fn admits(&self, scope: &crate::PermissionScope) -> bool {
-        let crate::PermissionResource::Path(path) = &scope.resource;
-        let path = Path::new(path);
-        if !path.is_absolute() || path.parent().is_none() {
-            return false;
-        }
-        let Ok(canonical) = path.canonicalize() else {
-            return false;
-        };
-        let overlaps = |other: &Path| canonical.starts_with(other) || other.starts_with(&canonical);
-        canonical == path
-            && !overlaps(&self.general_root)
-            && !overlaps(self.bundle.directory())
-            && !self.runtime_reads.iter().any(|read| overlaps(read))
-            && !self.private.as_deref().is_some_and(overlaps)
+    /// Resolve (and for a general Session create) the root at launch time.
+    pub(crate) fn access(&self, db: &Connection, kernel: &Kernel, core: Actor) -> Result<Access> {
+        let root = self.prepare_workspace(db, kernel, core)?;
+        Ok(Access {
+            workspace: root,
+            bundle: self.bundle.clone(),
+            spool_dir: self.private.clone(),
+            #[cfg(target_os = "android")]
+            guest: self.guest.clone(),
+        })
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Host {
+    pub fn new(_options: TerminalOptions, _private: Option<&Path>) -> Result<Self> {
+        anyhow::bail!(
+            "Host filesystem terminal runtime is unsupported on WASM; call configure_wasm_terminal"
+        )
     }
 
-    /// Resolve (and for a general Session create) the root at launch time,
-    /// adding the launching Worker's reviewed scopes.
-    pub(crate) fn access(
+    pub fn new_wasm(options: wasm_linux::WasmTerminalOptions) -> Result<Self> {
+        let guest = wasm_linux::Guest::start(options)?;
+        Ok(Self { guest })
+    }
+
+    pub(crate) fn wasm_guest(&self) -> &wasm_linux::Guest {
+        &self.guest
+    }
+
+    pub(crate) fn wasm_state(&self) -> wasm_linux::WasmGuestState {
+        self.guest.status()
+    }
+
+    pub(crate) fn open_tool_port(&self, commands: &[String]) -> Result<wasm_linux::WasmToolPort> {
+        self.guest.open_tool_port(commands)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.guest.ready()
+    }
+
+    pub(crate) fn probe_pending(&self) -> bool {
+        self.guest.probe_pending()
+    }
+
+    pub(crate) fn poll_probe(&mut self) -> bool {
+        self.guest.poll_probe()
+    }
+
+    fn folder(kernel: &Kernel, id: u64) -> Result<PathBuf> {
+        let project = kernel
+            .projects
+            .get(&id)
+            .context("Terminal project is unavailable")?;
+        let name = project.folder.trim();
+        ensure!(
+            !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+            "Host filesystem project folders are unavailable in the browser terminal"
+        );
+        Ok(PathBuf::from(name))
+    }
+
+    fn bound_directory(&self, id: [u8; 16]) -> Result<PathBuf> {
+        let name = format!("workspace-{}", Uuid::from_bytes(id));
+        ensure!(
+            crate::web_vfs::workspace_exists(&name),
+            "Terminal workspace directory binding changed"
+        );
+        Ok(PathBuf::from(name))
+    }
+
+    pub(crate) fn workspace(
         &self,
         db: &Connection,
         kernel: &Kernel,
         core: Actor,
-        extra: &[crate::PermissionScope],
-    ) -> Result<Access> {
-        let launch = self
-            .launch(crate::permission::terminal_mode(db, core)?)
-            .context(
-                "Terminal is disabled until sandbox access is verified or full access is enabled",
-            )?;
+    ) -> Option<PathBuf> {
+        match Self::binding(kernel, core)? {
+            SessionBinding::Folder(id) => Self::folder(kernel, id).ok(),
+            SessionBinding::Unbound => self.bound_directory(Self::assigned(db, core).ok()??).ok(),
+        }
+    }
+
+    pub(crate) fn skill_sources(
+        &self,
+        _kernel: &Kernel,
+        _core: Actor,
+    ) -> Vec<(PathBuf, String, PathBuf)> {
+        Vec::new()
+    }
+
+    fn prepare_workspace(&self, db: &Connection, kernel: &Kernel, core: Actor) -> Result<PathBuf> {
+        match Self::binding(kernel, core).context("Terminal Session is not active")? {
+            SessionBinding::Folder(id) => return Self::folder(kernel, id),
+            SessionBinding::Unbound => (),
+        }
+        if let Some(id) = Self::assigned(db, core)? {
+            return self.bound_directory(id);
+        }
+        for _ in 0..8 {
+            let mut random = [0; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| anyhow::anyhow!("Terminal workspace randomness unavailable"))?;
+            let id = Builder::from_random_bytes(random).into_uuid();
+            let name = format!("workspace-{id}");
+            match crate::web_vfs::reserve_workspace_dir_sync(&name) {
+                Ok(true) => (),
+                Ok(false) => continue,
+                Err(error) => anyhow::bail!("Could not create OPFS terminal workspace: {error}"),
+            }
+            if let Err(error) = db.execute(
+                "INSERT INTO terminal_workspaces(core,uuid) VALUES (?1,?2)",
+                params![core, id.as_bytes().as_slice()],
+            ) {
+                crate::web_vfs::rollback_uncommitted_workspace_dir(&name);
+                return Err(error.into());
+            }
+            return Ok(PathBuf::from(name));
+        }
+        anyhow::bail!("Could not allocate a fresh terminal workspace")
+    }
+
+    pub fn allows(&self, kernel: &Kernel, core: Actor) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        match Self::binding(kernel, core) {
+            Some(SessionBinding::Folder(id)) => Self::folder(kernel, id).is_ok(),
+            Some(SessionBinding::Unbound) => true,
+            None => false,
+        }
+    }
+
+    pub(crate) fn access(&self, db: &Connection, kernel: &Kernel, core: Actor) -> Result<Access> {
+        ensure!(
+            self.guest.ready(),
+            "WASM Linux terminal runtime is unavailable"
+        );
         let root = self.prepare_workspace(db, kernel, core)?;
-        if launch == Launch::Direct {
-            return Ok(Access {
-                workspace: root,
-                bundle: self.bundle.clone(),
-                policy: None,
-                recheck: None,
-                spool_dir: self.private.clone(),
-                #[cfg(target_os = "android")]
-                guest: self.guest.clone(),
-            });
-        }
-        let extra = extra
-            .iter()
-            .map(|scope| {
-                let crate::PermissionResource::Path(path) = &scope.resource;
-                sandbox::Grant {
-                    path: PathBuf::from(path),
-                    access: sandbox::Access::Write,
-                }
-            })
-            .collect();
-        let mut runtime_reads = self.runtime_reads.clone();
-        if let Ok(skill_root) = self.skill_root.canonicalize()
-            && skill_root.is_dir()
-            && !runtime_reads.contains(&skill_root)
-        {
-            runtime_reads.push(skill_root);
-        }
-        let mut access = Access::build(
-            self.bundle.clone(),
-            root,
-            &runtime_reads,
-            extra,
-            self.private.as_deref(),
-        )?;
-        access.recheck = Some(self.probe.recheck());
-        Ok(access)
-    }
-}
-
-fn canonical_reads(reads: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    reads
-        .into_iter()
-        .map(|read| {
-            ensure!(
-                read.is_absolute(),
-                "Terminal runtime paths must be absolute"
-            );
-            Ok(read.canonicalize()?)
+        let workspace = root
+            .to_str()
+            .context("Invalid WASM workspace directory identifier")?
+            .to_owned();
+        Ok(Access {
+            workspace,
+            guest: self.guest.clone(),
         })
-        .collect()
-}
-
-fn disjoint(paths: &[PathBuf], private: Option<&Path>) -> Result<()> {
-    for (index, path) in paths.iter().enumerate() {
-        let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
-        ensure!(
-            path.parent().is_some() && !paths[index + 1..].iter().any(|p| overlaps(p)),
-            "Terminal workspace, runtime and command bundle must be disjoint and cannot be volume roots"
-        );
-        ensure!(
-            !private.is_some_and(overlaps),
-            "Terminal scope intersects backend private storage"
-        );
     }
-    Ok(())
 }
 
-/// One launch scope: a canonical root plus the read-only bundle and runtime.
+/// One launch scope: a canonical workspace root plus the bundled shell runtime.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct Access {
     workspace: PathBuf,
     bundle: Arc<CommandPath>,
-    policy: Option<sandbox::Policy>,
-    recheck: Option<Arc<AtomicBool>>,
     spool_dir: Option<PathBuf>,
     #[cfg(target_os = "android")]
     guest: Option<android::Guest>,
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) struct Access {
+    workspace: String,
+    guest: wasm_linux::Guest,
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl Access {
     pub(crate) fn with_tool_port(mut self, port: &crate::bash_tools::Port) -> Result<Self> {
-        self.bundle = Arc::new(self.bundle.scoped(&port.names())?);
-        if let Some(policy) = &mut self.policy {
-            policy.grants.push(sandbox::Grant {
-                path: self.bundle.directory().canonicalize()?,
-                access: sandbox::Access::Read,
-            });
-            policy.grants.push(sandbox::Grant {
-                path: port.input_path(),
-                access: sandbox::Access::Write,
-            });
-        }
+        self.bundle = Arc::new(self.bundle.scoped(port.names())?);
         Ok(self)
     }
-    fn build(
-        bundle: Arc<CommandPath>,
-        workspace: PathBuf,
-        runtime_reads: &[PathBuf],
-        extra: Vec<sandbox::Grant>,
-        private: Option<&Path>,
-    ) -> Result<Self> {
-        ensure!(
-            workspace.is_dir() && workspace.parent().is_some(),
-            "Terminal requires a non-root workspace directory"
-        );
-        let mut paths = vec![workspace.clone(), bundle.directory().canonicalize()?];
-        paths.extend(runtime_reads.iter().cloned());
-        paths.extend(extra.iter().map(|grant| grant.path.clone()));
-        disjoint(&paths, private)?;
-        let fixed = paths.len() - extra.len();
-        let mut grants: Vec<_> = paths
-            .into_iter()
-            .take(fixed)
-            .enumerate()
-            .map(|(index, path)| sandbox::Grant {
-                path,
-                access: if index == 0 {
-                    sandbox::Access::Write
-                } else {
-                    sandbox::Access::Read
-                },
-            })
-            .collect();
-        grants.extend(extra);
-        Ok(Self {
-            workspace,
-            bundle,
-            policy: Some(sandbox::Policy {
-                grants,
-                exclusions: vec![],
-                read_only: false,
-                host_reads: true,
-            }),
-            recheck: None,
-            spool_dir: private.map(Path::to_path_buf),
-            #[cfg(target_os = "android")]
-            guest: None,
-        })
-    }
 
-    fn invocation(&self, args: Exec, port: Option<&Path>) -> Result<sandbox::Invocation> {
+    fn invocation(&self, args: Exec, port: Option<&Path>) -> Result<process::Invocation> {
         ensure!(
             !args.cmd.is_empty() && args.cmd.len() <= MAX_COMMAND && !args.cmd.contains('\0'),
             "Terminal command is empty, too long or contains NUL"
@@ -501,8 +465,6 @@ impl Access {
             current == self.workspace,
             "Terminal workspace binding changed"
         );
-        // This chooses only the launch directory. The sandbox validates its
-        // readability against the existing policy; it is not a new grant.
         #[cfg(target_os = "android")]
         let workdir = if self.guest.is_some() {
             args.workdir
@@ -543,11 +505,10 @@ impl Access {
             directory.is_dir(),
             "Terminal working directory is not a directory"
         );
-        let host_path = self.policy.as_ref().is_none_or(|policy| policy.host_reads);
         let mut argv = if cfg!(windows) && args.tty {
-            CommandPath::pty_args(args.cmd, host_path)
+            CommandPath::pty_args(args.cmd, true)
         } else {
-            CommandPath::command_args(args.cmd, host_path)
+            CommandPath::command_args(args.cmd, true)
         };
         #[cfg(target_os = "android")]
         if let Some(guest) = &self.guest {
@@ -559,11 +520,18 @@ impl Access {
                 port.to_str().context("Invalid tool port path")?.into(),
             ]);
         }
-        Ok(sandbox::Invocation {
+        Ok(process::Invocation {
             executable: self.bundle.shell(),
             directory,
             args: argv,
         })
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Access {
+    pub(crate) fn with_tool_port(self, _port: &crate::bash_tools::Port) -> Result<Self> {
+        Ok(self)
     }
 }
 
@@ -595,6 +563,10 @@ pub(crate) struct Invocation {
 }
 
 impl Invocation {
+    pub(crate) fn is_bash(&self) -> bool {
+        self.name == "bash"
+    }
+
     pub(crate) fn output_read(&self) -> Option<(&str, u64)> {
         if self.name != "write_stdin" {
             return None;
@@ -648,6 +620,7 @@ struct Registration {
     name: &'static str,
     description: &'static str,
     fields: &'static [Field],
+    #[cfg(not(target_family = "wasm"))]
     handler: fn(&mut Terminal, &Access, Owner, &Call, Value) -> Result<Wait>,
 }
 
@@ -680,6 +653,7 @@ const TOOLS: &[Registration] = &[
             Field("tty", false, Shape::Bool),
             Field("yield_time_ms", false, Shape::Natural),
         ],
+        #[cfg(not(target_family = "wasm"))]
         handler: |terminal, access, owner, call, args| {
             terminal.exec(
                 access,
@@ -700,11 +674,15 @@ const TOOLS: &[Registration] = &[
             Field("output_id", false, Shape::Text(36)),
             Field("output_cursor", false, Shape::Natural),
         ],
+        #[cfg(not(target_family = "wasm"))]
         handler: |terminal, _, owner, _, args| {
             terminal.interact(owner, serde_json::from_value(args)?)
         },
     },
 ];
+
+const DEFAULT_WAIT_MS: u64 = 1000;
+const MAX_WAIT_MS: u64 = 5000;
 
 pub(crate) fn catalog() -> Vec<(&'static str, String, Value)> {
     TOOLS
@@ -780,6 +758,7 @@ pub enum TerminalStatus {
     Failed,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl TerminalStatus {
     fn finished(self) -> bool {
         matches!(self, Self::Exited | Self::Failed)
@@ -824,6 +803,11 @@ pub struct TerminalOutputPage {
 #[derive(Default, PartialEq, Eq)]
 pub struct TerminalRevision(Vec<(u64, TerminalStatus, u64)>);
 
+// ============================================================================
+// Native OS Process Terminal Supervisor (`#[cfg(not(target_family = "wasm"))]`)
+// ============================================================================
+
+#[cfg(not(target_family = "wasm"))]
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "error")]
 enum InputStatus {
@@ -832,15 +816,17 @@ enum InputStatus {
     Failed(String),
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Log {
     status: TerminalStatus,
-    exit: Option<sandbox::Exit>,
+    exit: Option<process::Exit>,
     stream: archive::Stream,
     incomplete: bool,
     error: Option<String>,
     input: Option<InputStatus>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Log {
     fn new(spool: archive::Spool) -> Self {
         Self {
@@ -902,8 +888,8 @@ impl Log {
 
     fn exit_fields(&self) -> (Option<i32>, Option<i32>) {
         match self.exit {
-            Some(sandbox::Exit::Code(code)) => (Some(code), None),
-            Some(sandbox::Exit::Signal(signal)) => (None, Some(signal)),
+            Some(process::Exit::Code(code)) => (Some(code), None),
+            Some(process::Exit::Signal(signal)) => (None, Some(signal)),
             None => (None, None),
         }
     }
@@ -935,18 +921,21 @@ impl Log {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Shared {
     log: Arc<Mutex<Log>>,
     stop: AtomicBool,
 }
+
+#[cfg(not(target_family = "wasm"))]
 impl Shared {
     fn log(&self) -> std::sync::MutexGuard<'_, Log> {
         self.log.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Entry {
-    launch: Launch,
     owner: Owner,
     serial: u64,
     launched_by: Request,
@@ -959,6 +948,7 @@ struct Entry {
     input: Option<mpsc::SyncSender<Vec<u8>>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Entry {
     fn retireable(&self) -> bool {
         self.interaction.strong_count() == 0
@@ -980,6 +970,7 @@ impl Entry {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct Wait {
     pub(crate) id: String,
     owner: Owner,
@@ -989,6 +980,7 @@ pub(crate) struct Wait {
     _lease: Arc<()>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 pub(crate) struct Terminal {
     handles: BTreeMap<String, Entry>,
@@ -997,19 +989,19 @@ pub(crate) struct Terminal {
     archives: BTreeMap<String, Archived>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 struct Archived {
     owner: Owner,
     serial: u64,
     log: Arc<Mutex<Log>>,
 }
 
-const DEFAULT_WAIT_MS: u64 = 1000;
-const MAX_WAIT_MS: u64 = 5000;
-
+#[cfg(not(target_family = "wasm"))]
 fn deadline(ms: Option<u64>) -> Instant {
     Instant::now() + Duration::from_millis(ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS))
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Terminal {
     fn owned(&mut self, id: &str, owner: Owner) -> Result<&mut Entry> {
         self.handles
@@ -1022,7 +1014,7 @@ impl Terminal {
         &mut self,
         access: &Access,
         issued: crate::store::IssuedTerminal,
-        port: Option<&Path>,
+        port: Option<&crate::bash_tools::Port>,
     ) -> (Call, Result<Wait>) {
         let (call, owner) = issued.into_parts();
         let result = serde_json::from_str::<Invocation>(&call.action)
@@ -1039,7 +1031,7 @@ impl Terminal {
                         owner,
                         &call.request,
                         serde_json::from_value(invocation.arguments)?,
-                        Some(port),
+                        Some(port.path()),
                     )
                 } else {
                     self.invoke(access, owner, &call, invocation)
@@ -1110,19 +1102,10 @@ impl Terminal {
         };
         let child_state = shared.clone();
         let bundle = access.bundle.clone();
-        let policy = access.policy.clone();
-        let recheck = access.recheck.clone();
         thread::Builder::new()
             .name("dl-terminal".into())
             .spawn(move || {
-                if let Err(error) = supervise(
-                    child_state.clone(),
-                    policy.as_ref(),
-                    invocation,
-                    bundle,
-                    receiver,
-                    recheck.as_deref(),
-                ) {
+                if let Err(error) = supervise(child_state.clone(), invocation, bundle, receiver) {
                     let mut log = child_state.log();
                     log.status = TerminalStatus::Failed;
                     log.error = Some(format!("{error:#}"));
@@ -1138,11 +1121,6 @@ impl Terminal {
             },
         );
         let mut entry = Entry {
-            launch: if access.policy.is_some() {
-                Launch::Sandboxed
-            } else {
-                Launch::Direct
-            },
             owner,
             serial: self.next,
             launched_by: request.clone(),
@@ -1220,16 +1198,9 @@ impl Terminal {
 
     /// `keep` sees the root each handle was launched in, so moving a Session
     /// to another root fences its earlier processes.
-    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path, Launch) -> bool) {
+    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path) -> bool) {
         self.handles.retain(|_, entry| {
-            if !entry.revoked
-                && !keep(
-                    entry.owner,
-                    &entry.launched_by,
-                    &entry.workspace,
-                    entry.launch,
-                )
-            {
+            if !entry.revoked && !keep(entry.owner, &entry.launched_by, &entry.workspace) {
                 entry.revoked = true;
                 entry.input = None;
                 entry.shared.stop.store(true, Ordering::Release);
@@ -1239,11 +1210,11 @@ impl Terminal {
     }
 
     pub fn stop_all(&mut self) {
-        self.fence(|_, _, _, _| false);
+        self.fence(|_, _, _| false);
     }
 
     pub(crate) fn stop_session(&mut self, core: Actor) {
-        self.fence(|owner, _, _, _| owner.core != core);
+        self.fence(|owner, _, _| owner.core != core);
     }
 
     pub fn needs_fence(&self) -> bool {
@@ -1403,14 +1374,16 @@ impl Terminal {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Terminal {
     fn drop(&mut self) {
         self.stop_all();
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn drain(
-    mut pipe: sandbox::Output,
+    mut pipe: process::Output,
     shared: Arc<Shared>,
     bundle: Arc<CommandPath>,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
@@ -1433,8 +1406,9 @@ fn drain(
         })
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn writer(
-    mut pipe: sandbox::Input,
+    mut pipe: process::Input,
     rx: mpsc::Receiver<Vec<u8>>,
     shared: Arc<Shared>,
     bundle: Arc<CommandPath>,
@@ -1480,43 +1454,33 @@ fn writer(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn supervise(
     shared: Arc<Shared>,
-    policy: Option<&sandbox::Policy>,
-    invocation: sandbox::Invocation,
+    invocation: process::Invocation,
     bundle: Arc<CommandPath>,
     input: Option<mpsc::Receiver<Vec<u8>>>,
-    recheck: Option<&AtomicBool>,
 ) -> Result<()> {
     ensure!(
         !shared.stop.load(Ordering::Acquire),
         "Terminal startup cancelled"
     );
     let transport = match (input.is_some(), cfg!(windows)) {
-        (true, true) => sandbox::Transport::BrokerPipes,
-        (true, false) => sandbox::Transport::Pty,
-        (false, _) => sandbox::Transport::Pipes,
+        (true, true) => process::Transport::BrokerPipes,
+        (true, false) => process::Transport::Pty,
+        (false, _) => process::Transport::Pipes,
     };
-    let bridged = transport == sandbox::Transport::BrokerPipes;
-    let mut child = match policy {
-        Some(policy) => sandbox::Child::spawn_with_transport(policy, invocation, transport)
-            .inspect_err(|_| {
-                if let Some(recheck) = recheck {
-                    recheck.store(true, Ordering::Release);
-                }
-            })
-            .context("Native sandbox refused terminal startup")?,
-        None => sandbox::Child::spawn_direct(invocation, transport)
-            .context("Direct terminal startup failed")?,
-    };
+    let bridged = transport == process::Transport::BrokerPipes;
+    let mut child =
+        process::Child::spawn(&invocation, transport).context("Direct terminal startup failed")?;
     let mut readers = vec![drain(
-        child.take_stdout().context("Sandbox stdout unavailable")?,
+        child.take_stdout().context("Terminal stdout unavailable")?,
         shared.clone(),
         bundle.clone(),
     )?];
     let broker = Arc::new(BrokerState::default());
-    if transport != sandbox::Transport::Pty {
-        let stderr = child.take_stderr().context("Sandbox stderr unavailable")?;
+    if transport != process::Transport::Pty {
+        let stderr = child.take_stderr().context("Terminal stderr unavailable")?;
         readers.push(if bridged {
             broker_control(stderr, shared.clone(), broker.clone())?
         } else {
@@ -1527,7 +1491,7 @@ fn supervise(
         writer(
             child
                 .take_stdin()
-                .context("Sandbox PTY input unavailable")?,
+                .context("Terminal PTY input unavailable")?,
             input,
             shared.clone(),
             bundle,
@@ -1545,15 +1509,6 @@ fn supervise(
         }
         thread::sleep(Duration::from_millis(20));
     };
-    // On Linux the launcher can exit during sandbox setup instead of returning
-    // an error from spawn. A fixed probe distinguishes that from a shell exit.
-    if cfg!(target_os = "linux")
-        && !exit.success()
-        && !shared.stop.load(Ordering::Acquire)
-        && let Some(recheck) = recheck
-    {
-        recheck.store(true, Ordering::Release);
-    }
     {
         let mut log = shared.log();
         log.status = TerminalStatus::Draining;
@@ -1592,14 +1547,16 @@ fn supervise(
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 struct BrokerState {
     started: AtomicBool,
     drained: AtomicBool,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn broker_control(
-    pipe: sandbox::Output,
+    pipe: process::Output,
     shared: Arc<Shared>,
     state: Arc<BrokerState>,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
@@ -1630,7 +1587,7 @@ fn broker_control(
                         .strip_prefix(CommandPath::PTY_EXIT)
                         .and_then(|s| s.parse().ok())
                 {
-                    log.exit = Some(sandbox::Exit::Code(code));
+                    log.exit = Some(process::Exit::Code(code));
                     log.status = TerminalStatus::Draining;
                 } else if log.exit.is_some() && record == CommandPath::PTY_DRAINED {
                     state.drained.store(true, Ordering::Release);
@@ -1639,4 +1596,187 @@ fn broker_control(
                 }
             }
         })
+}
+
+// ============================================================================
+// WASM Linux VM Terminal Adapter (`#[cfg(target_family = "wasm")]`)
+// ============================================================================
+
+#[cfg(target_family = "wasm")]
+pub(crate) type Wait = wasm_linux::WasmWait;
+
+#[cfg(target_family = "wasm")]
+#[derive(Default)]
+pub(crate) struct Terminal {
+    guest: Option<wasm_linux::Guest>,
+}
+
+#[cfg(target_family = "wasm")]
+impl Terminal {
+    pub(crate) fn attach_wasm_guest(&mut self, guest: wasm_linux::Guest) {
+        if let Some(prev) = self.guest.replace(guest) {
+            prev.stop_all();
+        }
+    }
+
+    pub(crate) fn invoke_issued(
+        &mut self,
+        access: &Access,
+        issued: crate::store::IssuedTerminal,
+        port: Option<&crate::bash_tools::Port>,
+    ) -> (Call, Result<Wait>) {
+        if self.guest.is_none() {
+            self.guest = Some(access.guest.clone());
+        }
+        let (call, owner) = issued.into_parts();
+        let result = serde_json::from_str::<Invocation>(&call.action)
+            .context("Invalid committed terminal invocation")
+            .and_then(|invocation| {
+                invocation.validate()?;
+                if let Some(port) = port {
+                    ensure!(
+                        invocation.name == "bash",
+                        "A tool port requires a new Bash process"
+                    );
+                    let args: Exec = serde_json::from_value(invocation.arguments)?;
+                    let workdir = args
+                        .workdir
+                        .as_deref()
+                        .map(|p| {
+                            p.to_str()
+                                .context("Terminal working directory must be UTF-8")
+                        })
+                        .transpose()?;
+                    access.guest.exec(
+                        owner,
+                        &call.request,
+                        &access.workspace,
+                        args.cmd,
+                        workdir,
+                        args.tty,
+                        args.yield_time_ms,
+                        Some(port.wasm_port()),
+                    )
+                } else if invocation.name == "bash" {
+                    let args: Exec = serde_json::from_value(invocation.arguments)?;
+                    let workdir = args
+                        .workdir
+                        .as_deref()
+                        .map(|p| {
+                            p.to_str()
+                                .context("Terminal working directory must be UTF-8")
+                        })
+                        .transpose()?;
+                    access.guest.exec(
+                        owner,
+                        &call.request,
+                        &access.workspace,
+                        args.cmd,
+                        workdir,
+                        args.tty,
+                        args.yield_time_ms,
+                        None,
+                    )
+                } else {
+                    let args: WriteStdin = serde_json::from_value(invocation.arguments)?;
+                    access
+                        .guest
+                        .interact(owner, args.session_id, args.chars, args.yield_time_ms)
+                }
+            });
+        (call, result)
+    }
+
+    pub fn poll(&mut self, wait: &Wait) -> Result<Option<Outcome>> {
+        let guest = self
+            .guest
+            .as_ref()
+            .context("WASM Linux terminal runtime is unavailable")?;
+        guest.poll(wait)
+    }
+
+    pub fn fence(&mut self, keep: impl Fn(Owner, &Request, &Path) -> bool) {
+        if let Some(guest) = &self.guest {
+            guest.fence(|owner, request, ws| keep(owner, request, Path::new(ws)));
+        }
+    }
+
+    pub fn stop_all(&mut self) {
+        if let Some(guest) = &self.guest {
+            guest.stop_all();
+        }
+    }
+
+    pub(crate) fn stop_session(&mut self, core: Actor) {
+        if let Some(guest) = &self.guest {
+            guest.stop_session(core);
+        }
+    }
+
+    pub fn needs_fence(&self) -> bool {
+        self.guest.as_ref().is_some_and(|g| g.needs_fence())
+    }
+
+    pub(crate) fn port_state(&self, id: &str) -> Option<bool> {
+        self.guest.as_ref().and_then(|g| g.port_state(id))
+    }
+
+    pub fn revision(&self) -> TerminalRevision {
+        TerminalRevision(
+            self.guest
+                .as_ref()
+                .map(|g| g.revision_tuples())
+                .unwrap_or_default(),
+        )
+    }
+
+    pub fn output(&self, core: Actor) -> Vec<TerminalOutput> {
+        self.guest
+            .as_ref()
+            .map(|g| g.output(core))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn read_worker(
+        &self,
+        owner: Owner,
+        id: &str,
+        cursor: u64,
+    ) -> Result<TerminalOutputPage> {
+        let guest = self
+            .guest
+            .as_ref()
+            .context("WASM Linux terminal runtime is unavailable")?;
+        guest.read_worker(owner, id, cursor)
+    }
+
+    pub(crate) fn read_owner(
+        &self,
+        core: Actor,
+        id: &str,
+        cursor: u64,
+    ) -> Result<TerminalOutputPage> {
+        let guest = self
+            .guest
+            .as_ref()
+            .context("WASM Linux terminal runtime is unavailable")?;
+        guest.read_owner(core, id, cursor)
+    }
+
+    pub(crate) fn export(&self, core: Actor, writer: impl Write) -> Result<()> {
+        if let Some(guest) = &self.guest {
+            guest.export(core, writer)
+        } else {
+            let mut writer = writer;
+            writer.write_all(b"[]")?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
 }

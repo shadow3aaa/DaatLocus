@@ -6,10 +6,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    io::Write,
     path::{Path, PathBuf},
 };
+#[cfg(not(target_family = "wasm"))]
+use std::{fs, io::Write};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Locale {
@@ -407,12 +407,25 @@ impl Default for AppConfig {
 }
 impl AppConfig {
     pub fn load(dir: &Path) -> Result<Self> {
-        let path = dir.join("config.toml");
-        if !path.exists() {
-            let c = Self::default();
-            c.save(dir)?;
-            return Ok(c);
-        }
+        #[cfg(not(target_family = "wasm"))]
+        let raw = {
+            let path = dir.join("config.toml");
+            if !path.exists() {
+                let c = Self::default();
+                c.save(dir)?;
+                return Ok(c);
+            }
+            fs::read_to_string(path)?
+        };
+        #[cfg(target_family = "wasm")]
+        let raw = {
+            let Some(bytes) = crate::web_vfs::read_config_file("config.toml") else {
+                let c = Self::default();
+                c.save(dir)?;
+                return Ok(c);
+            };
+            String::from_utf8(bytes).context("config.toml is not UTF-8")?
+        };
         #[derive(Deserialize)]
         struct ConfigFile {
             #[serde(default)]
@@ -426,7 +439,7 @@ impl AppConfig {
             explicit_model_parameters,
             initialized_request_options,
             config: mut c,
-        } = toml::from_str(&fs::read_to_string(path)?)?;
+        } = toml::from_str(&raw)?;
         let migrated = c.remove_legacy_default_seed();
         if !explicit_model_parameters {
             for model in c.models.values_mut() {
@@ -496,11 +509,20 @@ impl AppConfig {
             initialized_request_options: true,
             config: self,
         })?;
-        fs::create_dir_all(dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(data.as_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist(dir.join("config.toml"))?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            fs::create_dir_all(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(data.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist(dir.join("config.toml"))?;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = dir;
+            crate::web_vfs::write_config_file_atomic("config.toml", data.as_bytes())
+                .map_err(|err| anyhow::anyhow!(err))?;
+        }
         Ok(())
     }
 
@@ -801,6 +823,7 @@ impl AppConfig {
         self.main_model = "default".into();
     }
 }
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub fn config_dir(db: &Path) -> PathBuf {
     db.parent().unwrap_or(Path::new(".")).to_owned()
 }

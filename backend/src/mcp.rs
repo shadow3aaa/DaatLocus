@@ -7,6 +7,7 @@ mod wire;
 
 pub use config::{McpConfig, McpConfigStore, McpConfigView};
 
+use crate::time_port::{Duration, Instant};
 use crate::{Actor, Request, agent_tool::McpCorrelation, kernel::Turn, store::Store};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -16,7 +17,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::PathBuf,
-    time::{Duration, Instant},
 };
 
 const VERSION: &str = "2025-06-18";

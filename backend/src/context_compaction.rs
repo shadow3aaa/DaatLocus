@@ -43,10 +43,8 @@ pub(crate) fn save(
 }
 
 pub(crate) fn key(bytes: &[u8]) -> Key {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 length")
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
 }
 
 pub(crate) fn input_window(context: Option<usize>, input: Option<usize>) -> usize {
@@ -172,7 +170,8 @@ pub(crate) struct History {
 
 impl History {
     fn prefix(&self, count: usize) -> Option<Key> {
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        use sha2::Digest;
+        let mut digest = sha2::Sha256::new();
         for turn in self.turns.get(..count)? {
             if !turn.settled {
                 return None;
@@ -180,7 +179,7 @@ impl History {
             digest.update(turn.value.to_string().as_bytes());
             digest.update(b"\n");
         }
-        Some(digest.finish().as_ref().try_into().expect("SHA-256 length"))
+        Some(digest.finalize().into())
     }
 
     pub(crate) fn verify_checkpoint(&mut self) {
@@ -227,11 +226,15 @@ impl History {
         messages[1]["content"] = json!(payload.to_string());
     }
 
-    pub(crate) fn compact(
+    pub(crate) async fn compact<F, Fut>(
         &mut self,
         overflow: bool,
-        summarize: impl FnOnce(Value) -> Result<String>,
-    ) -> Result<Option<Checkpoint>> {
+        summarize: F,
+    ) -> Result<Option<Checkpoint>>
+    where
+        F: FnOnce(Value) -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
         let covered = self.covered();
         let mut budget = if overflow {
             0
@@ -268,7 +271,7 @@ impl History {
             .collect();
         let replaced = estimate(&json!(turns)).saturating_add(previous.map_or(0, text_tokens));
         let summary =
-            summarize(json!({"previous_checkpoint":previous,"newly_covered_turns":turns}))?;
+            summarize(json!({"previous_checkpoint":previous,"newly_covered_turns":turns})).await?;
         anyhow::ensure!(
             !summary.trim().is_empty() && previous != Some(summary.as_str()),
             "Context compaction produced no updated summary"

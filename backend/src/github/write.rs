@@ -1,11 +1,17 @@
 //! DL.AgentGithubWrite: direct Bash commands over the configured GitHub connection.
 use super::{Github, Route, decode, live, positive};
-use crate::{Actor, Request, kernel::Turn, store::Store};
+use crate::{
+    Actor, Request,
+    http_port::{self, HttpMethod, HttpRequest, RedirectPolicy},
+    kernel::Turn,
+    spawn_port,
+    store::Store,
+    time_port::Duration,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Read, sync::mpsc, time::Duration};
-use ureq::http::HeaderValue;
+use std::sync::mpsc;
 use url::Url;
 
 mod checkout;
@@ -302,10 +308,14 @@ impl Github {
             return Ok(None);
         }
         if let Some(account) = &self.account {
+            #[cfg(not(target_family = "wasm"))]
+            let clone_root = s.github_workspace(r.core);
+            #[cfg(target_family = "wasm")]
+            let clone_root = None;
             return Ok(Some(Offer {
                 repository: 0,
                 epoch: account.epoch.clone(),
-                clone_root: s.github_workspace(r.core),
+                clone_root,
             }));
         }
         let Some(route) = self.write_route(r.core) else {
@@ -380,59 +390,46 @@ impl Github {
             workspace,
         };
         let (send, recv) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("dl-github-write".into())
-            .spawn(move || {
-                let result = match execute(api, auth, scope) {
-                    Completion::NotSent(error) => (json!({"executed":false,"error":error}), true),
-                    Completion::Rejected(response) => {
-                        (json!({"state":"rejected","response":response}), true)
-                    }
-                    Completion::Confirmed(receipt) => {
-                        (json!({"state":"confirmed","receipt":receipt}), false)
-                    }
-                    Completion::Unknown(response) => unknown(response),
-                };
-                let _ = send.send(result);
-            })?;
+        spawn_port::spawn_future("dl-github-write", async move {
+            let result = match execute(api, auth, scope).await {
+                Completion::NotSent(error) => (json!({"executed":false,"error":error}), true),
+                Completion::Rejected(response) => {
+                    (json!({"state":"rejected","response":response}), true)
+                }
+                Completion::Confirmed(receipt) => {
+                    (json!({"state":"confirmed","receipt":receipt}), false)
+                }
+                Completion::Unknown(response) => unknown(response),
+            };
+            let _ = send.send(result);
+        })?;
         Ok(recv)
     }
 }
 
 struct Client {
     api: Url,
-    agent: ureq::Agent,
-    auth: HeaderValue,
-}
-
-fn body(mut reply: ureq::http::Response<ureq::Body>, status: u16) -> Result<Value> {
-    ensure!(reply.status() == status, "Unexpected GitHub response");
-    let mut bytes = Vec::new();
-    reply
-        .body_mut()
-        .with_config()
-        .limit(super::MAX_PAYLOAD as u64)
-        .reader()
-        .read_to_end(&mut bytes)?;
-    decode(&bytes)
+    auth: String,
 }
 
 impl Client {
-    fn get(&self, path: &str) -> Result<Value> {
-        body(
-            self.agent
-                .get(self.api.join(path)?.as_str())
-                .header("accept", "application/vnd.github+json")
-                .header("user-agent", "Daat-Locus-GitHub-Write")
-                .header("authorization", &self.auth)
-                .call()?,
-            200,
-        )
+    async fn get(&self, path: &str) -> Result<Value> {
+        let req = HttpRequest::get(self.api.join(path)?.as_str())
+            .https_only(true)
+            .redirects(RedirectPolicy::None)
+            .global_timeout(Duration::from_secs(20))
+            .max_body_bytes(super::MAX_PAYLOAD)
+            .header("accept", "application/vnd.github+json")
+            .header("user-agent", "Daat-Locus-GitHub-Write")
+            .header("authorization", &self.auth);
+        let (head, body) = http_port::send_bytes(req).await?;
+        ensure!(head.status == 200, "Unexpected GitHub response");
+        decode(&body)
     }
 }
 
 struct Exchange {
-    verb: ureq::http::Method,
+    verb: HttpMethod,
     url: Url,
     body: Value,
     status: u16,
@@ -440,8 +437,8 @@ struct Exchange {
     object_id: Option<u64>,
 }
 
-fn repo_anchor(client: &Client, repo: u64, root: &str) -> Result<Url> {
-    let row = client.get(root)?;
+async fn repo_anchor(client: &Client, repo: u64, root: &str) -> Result<Url> {
+    let row = client.get(root).await?;
     ensure!(
         positive(&row["id"])? == repo,
         "GitHub repository identity mismatch"
@@ -469,16 +466,15 @@ fn issue_identity(row: &Value, repo: &Url, n: u64, is_pull: bool) -> bool {
         && row["pull_request"].is_object() == is_pull
 }
 
-fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
+async fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
     use GithubWriteOperation::*;
-    use ureq::http::Method;
     let root = format!("repositories/{}", scope.repository);
-    let repository = repo_anchor(client, scope.repository, &root)?;
+    let repository = repo_anchor(client, scope.repository, &root).await?;
     let mut evidence = repository.clone();
     let mut object_id = None;
     let (verb, path, data, status) = match &scope.operation {
         IssueComment { number, body } | PullComment { number, body } => {
-            let row = client.get(&format!("{root}/issues/{number}"))?;
+            let row = client.get(&format!("{root}/issues/{number}")).await?;
             ensure!(
                 issue_identity(
                     &row,
@@ -493,14 +489,14 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
                 .map_err(|_| anyhow::anyhow!("Invalid repository URL"))?
                 .extend(["issues", &number.to_string()]);
             (
-                Method::POST,
+                HttpMethod::Post,
                 format!("{root}/issues/{number}/comments"),
                 json!({"body":body}),
                 201,
             )
         }
         CreateIssue { title, body } => (
-            Method::POST,
+            HttpMethod::Post,
             format!("{root}/issues"),
             json!({"title":title,"body":body}),
             201,
@@ -512,7 +508,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
             state,
         } => {
             let path = format!("{root}/issues/{number}");
-            let row = client.get(&path)?;
+            let row = client.get(&path).await?;
             ensure!(
                 issue_identity(&row, &repository, *number, false),
                 "GitHub issue identity mismatch"
@@ -528,7 +524,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
             if let Some(state) = state {
                 data["state"] = json!(state);
             }
-            (Method::PATCH, path, data, 200)
+            (HttpMethod::Patch, path, data, 200)
         }
         CreatePull {
             head,
@@ -537,7 +533,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
             body,
             draft,
         } => (
-            Method::POST,
+            HttpMethod::Post,
             format!("{root}/pulls"),
             json!({"head":head,"base":base,"title":title,"body":body,"draft":draft}),
             201,
@@ -547,7 +543,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
             head_sha,
             method,
         } => {
-            let pr = client.get(&format!("{root}/pulls/{number}"))?;
+            let pr = client.get(&format!("{root}/pulls/{number}")).await?;
             ensure!(
                 pr["base"]["repo"]["id"].as_u64() == Some(scope.repository)
                     && pr["number"].as_u64() == Some(*number)
@@ -557,7 +553,7 @@ fn prepare(client: &Client, scope: &Scope) -> Result<Exchange> {
                 "GitHub PR head SHA mismatch"
             );
             (
-                Method::PUT,
+                HttpMethod::Put,
                 format!("{root}/pulls/{number}/merge"),
                 json!({"sha":head_sha,"merge_method":method}),
                 200,
@@ -662,9 +658,9 @@ fn receipt(scope: &Scope, exchange: &Exchange, row: &Value) -> Result<GithubWrit
     Ok(out)
 }
 
-fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
+async fn execute(api: Url, auth: String, mut scope: Scope) -> Completion {
     if let GithubWriteOperation::Api { request } = &scope.operation {
-        return match request.execute(&auth, false) {
+        return match request.execute(&auth, false).await {
             Ok(Some(result))
                 if result["status"]
                     .as_u64()
@@ -692,7 +688,7 @@ fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
         };
     }
     if let Some(slug) = &scope.slug {
-        scope.repository = match super::resolve_slug(&auth, slug) {
+        scope.repository = match super::resolve_slug(&auth, slug).await {
             Ok(repository) => repository,
             Err(error) => return Completion::NotSent(error.to_string()),
         };
@@ -716,45 +712,43 @@ fn execute(api: Url, auth: HeaderValue, mut scope: Scope) -> Completion {
             *pull,
         );
     }
-    let client = Client {
-        api,
-        auth,
-        agent: ureq::Agent::config_builder()
-            .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(20)))
-            .build()
-            .into(),
-    };
-    let exchange = match prepare(&client, &scope) {
+    let client = Client { api, auth };
+    let exchange = match prepare(&client, &scope).await {
         Ok(exchange) => exchange,
         Err(error) => return Completion::NotSent(error.to_string()),
     };
-    let request = match exchange.verb {
-        ureq::http::Method::POST => client.agent.post(exchange.url.as_str()),
-        ureq::http::Method::PATCH => client.agent.patch(exchange.url.as_str()),
-        ureq::http::Method::PUT => client.agent.put(exchange.url.as_str()),
-        _ => return Completion::NotSent("Unsupported GitHub write method".into()),
-    };
-    let response = request
+    if !matches!(
+        exchange.verb,
+        HttpMethod::Post | HttpMethod::Patch | HttpMethod::Put
+    ) {
+        return Completion::NotSent("Unsupported GitHub write method".into());
+    }
+    let request = match HttpRequest::new(exchange.verb.clone(), exchange.url.as_str())
+        .https_only(true)
+        .redirects(RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(20))
+        .max_body_bytes(super::MAX_PAYLOAD)
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "Daat-Locus-GitHub-Write")
         .header("authorization", &client.auth)
-        .send_json(&exchange.body);
-    let Ok(response) = response else {
+        .json_body(&exchange.body)
+    {
+        Ok(req) => req,
+        Err(error) => return Completion::NotSent(error.to_string()),
+    };
+    let Ok((head, body)) = http_port::send_bytes(request).await else {
         return Completion::Unknown(None);
     };
-    let status = response.status().as_u16();
+    let status = head.status;
     if status != exchange.status {
-        let response = json!({"status":status,"body":body(response, status).ok()});
+        let response = json!({"status":status,"body":decode(&body).ok()});
         return if (400..500).contains(&status) {
             Completion::Rejected(response)
         } else {
             Completion::Unknown(Some(response))
         };
     }
-    match body(response, exchange.status).and_then(|r| receipt(&scope, &exchange, &r)) {
+    match decode(&body).and_then(|r| receipt(&scope, &exchange, &r)) {
         Ok(receipt) => Completion::Confirmed(receipt),
         Err(error) => Completion::Unknown(Some(json!({"status":status,"error":error.to_string()}))),
     }

@@ -1,9 +1,15 @@
 //! Launch-private transport. The backend opens the two files before
 //! launch and grants write access to only the request file of that launch.
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_family = "wasm"))]
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    fs::File,
+    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use std::{
+    fs::OpenOptions,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -26,7 +32,7 @@ pub struct PipeEnds {
     pub output: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 fn pipe_id(fd: i32) -> Option<String> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // fstat writes the structure on success. Ignore terminals, files, and pipes
@@ -110,11 +116,6 @@ fn pipe_id(fd: i32) -> Option<String> {
     Some(name)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn pipe_id(_: i32) -> Option<String> {
-    None
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
@@ -146,6 +147,7 @@ pub fn command_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub fn append(file: &mut File, value: &impl Serialize) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
@@ -155,11 +157,13 @@ pub fn append(file: &mut File, value: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub struct Reader {
     file: BufReader<File>,
     offset: u64,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Reader {
     pub fn new(file: File) -> Self {
         Self {
@@ -182,12 +186,14 @@ impl Reader {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn identity() -> io::Result<u64> {
     let mut bytes = [0; 8];
     getrandom::fill(&mut bytes).map_err(|_| io::Error::other("Cannot allocate tool command ID"))?;
     Ok(u64::from_ne_bytes(bytes))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn send(root: &Path, id: u64, operation: Operation) -> io::Result<()> {
     let pipes = if matches!(operation, Operation::Finish { .. }) {
         PipeEnds::default()
@@ -207,8 +213,10 @@ fn send(root: &Path, id: u64, operation: Operation) -> io::Result<()> {
     )
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) struct Stage(PathBuf, u64);
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Stage {
     pub(crate) fn start(name: &str, words: &[std::ffi::OsString]) -> Option<Self> {
         let root = PathBuf::from(std::env::var_os(ENV)?);
@@ -235,6 +243,7 @@ impl Stage {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn invoke(name: &str, args: &[std::ffi::OsString]) -> i32 {
     fn run(name: &str, args: &[std::ffi::OsString]) -> io::Result<Reply> {
         let root = PathBuf::from(

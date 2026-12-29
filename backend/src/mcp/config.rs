@@ -45,6 +45,7 @@ pub enum McpConfigView {
     },
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn program(program: PathBuf, args: Vec<OsString>) -> Result<McpStdioOptions> {
     ensure!(
         program.is_absolute(),
@@ -55,6 +56,11 @@ pub(super) fn program(program: PathBuf, args: Vec<OsString>) -> Result<McpStdioO
         .context("MCP executable is unavailable on the host")?;
     ensure!(program.is_file(), "MCP executable is not a file");
     Ok(McpStdioOptions { program, args })
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn program(_program: PathBuf, _args: Vec<OsString>) -> Result<McpStdioOptions> {
+    anyhow::bail!("MCP stdio transport is unavailable in the browser; use Streamable HTTP")
 }
 
 impl McpConfig {

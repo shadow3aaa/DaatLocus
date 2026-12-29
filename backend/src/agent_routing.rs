@@ -1,4 +1,5 @@
 //! SQLite translation of DL.AgentRouting's local ingress and durable Router queue.
+use crate::time_port::{Duration, Instant};
 use crate::{
     Actor, Outcome, Request, SessionStatus, ThreadId, ThreadLink, ThreadPrincipal, kernel::Kernel,
     threads,
@@ -6,7 +7,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::{Duration, Instant};
 
 pub(crate) const LIMIT: u32 = 32;
 

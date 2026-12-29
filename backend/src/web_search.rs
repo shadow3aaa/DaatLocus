@@ -2,11 +2,11 @@
 //! (DL.AgentWebSearch).
 use crate::agent_tool::StrictValue;
 use crate::config::{Model, Provider, WebSearchProvider, WebSearchSettings};
+use crate::http_port::{self, HttpRequest, HttpResponseHead, RedirectPolicy};
 use crate::provider_auth::{ProviderKind, ProviderWire};
+use crate::time_port::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::io::Read as _;
-use std::time::Duration;
 
 /// DL.AgentWebSearch.alias
 pub(crate) const ALIAS: &str = "websearch";
@@ -349,42 +349,36 @@ fn normalize_hits(raws: Vec<RawHit>) -> Vec<Value> {
         .collect()
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(TIMEOUT_SECONDS)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .user_agent(ureq::config::AutoHeaderValue::None)
-        .build()
-        .into()
-}
-
-fn post_json(
-    agent: &ureq::Agent,
+async fn post_json(
     url: &str,
     body: &Value,
     headers: &[(String, String)],
     label: &str,
-) -> Result<ureq::http::Response<ureq::Body>> {
-    let mut req = agent
-        .post(url)
+) -> Result<(HttpResponseHead, String)> {
+    let mut req = HttpRequest::post(url)
+        .redirects(RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(TIMEOUT_SECONDS))
+        .max_body_bytes(MAX_RESPONSE_BYTES)
         .header("Accept", "application/json, text/event-stream")
         .header("User-Agent", concat!("DL/", env!("CARGO_PKG_VERSION")));
     for (name, value) in headers {
         req = req.header(name.as_str(), value.as_str());
     }
-    let mut response = req
-        .send_json(body)
+    let req = req
+        .json_body(body)
         .map_err(|error| anyhow::anyhow!("{label} request failed: {error}"))?;
-    let status = response.status().as_u16();
+    let (head, bytes) = http_port::send_bytes(req).await.map_err(|error| {
+        if error.kind == http_port::HttpErrorKind::BodyTooLarge {
+            anyhow::anyhow!(
+                "{label} response is unreadable or exceeds {MAX_RESPONSE_BYTES} bytes: {error}"
+            )
+        } else {
+            anyhow::anyhow!("{label} request failed: {error}")
+        }
+    })?;
+    let status = head.status;
     if !(200..300).contains(&status) {
-        let mut detail = String::new();
-        let _ = response
-            .body_mut()
-            .with_config()
-            .limit(4096)
-            .reader()
-            .read_to_string(&mut detail);
+        let detail = String::from_utf8_lossy(&bytes);
         let detail = detail.trim();
         if detail.is_empty() {
             bail!("{label} returned HTTP {status}");
@@ -394,23 +388,9 @@ fn post_json(
             detail.chars().take(512).collect::<String>()
         );
     }
-    Ok(response)
-}
-
-fn read_text(mut response: ureq::http::Response<ureq::Body>, label: &str) -> Result<String> {
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES as u64)
-        .reader()
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "{label} response is unreadable or exceeds {MAX_RESPONSE_BYTES} bytes: {error}"
-            )
-        })?;
-    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{label} response was not UTF-8"))
+    let text =
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{label} response was not UTF-8"))?;
+    Ok((head, text))
 }
 
 fn parse_json(text: &str, label: &str) -> Result<Value> {
@@ -511,8 +491,7 @@ fn text_content(result: &Value, label: &str) -> Result<String> {
         .with_context(|| format!("{label} returned no text content"))
 }
 
-fn mcp_tool(
-    agent: &ureq::Agent,
+async fn mcp_tool(
     url: &str,
     tool: &str,
     arguments: Value,
@@ -525,8 +504,7 @@ fn mcp_tool(
         "method": "tools/call",
         "params": {"name": tool, "arguments": arguments},
     });
-    let response = post_json(agent, url, &body, headers, label)?;
-    let text = read_text(response, label)?;
+    let (_, text) = post_json(url, &body, headers, label).await?;
     let result = rpc_result(&text, label)?;
     ensure_tool_ok(&result, label)?;
     Ok(result)
@@ -540,8 +518,7 @@ fn optional_bearer(key: Option<&str>) -> Vec<(String, String)> {
     key.map(bearer).unwrap_or_default()
 }
 
-fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<RawHit>> {
-    let agent = agent();
+async fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<RawHit>> {
     match provider {
         ThirdParty::Exa => {
             let mut url = url::Url::parse(provider.endpoint())?;
@@ -549,26 +526,26 @@ fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<R
                 url.query_pairs_mut().append_pair("exaApiKey", key);
             }
             let result = mcp_tool(
-                &agent,
                 url.as_str(),
                 "web_search_exa",
                 json!({"query": query, "numResults": MAX_RESULTS}),
                 &[],
                 "Exa web search",
-            )?;
+            )
+            .await?;
             let text = text_content(&result, "Exa web search")?;
             Ok(parse_exa(&text))
         }
         ThirdParty::Parallel => {
             let headers = optional_bearer(key);
             let result = mcp_tool(
-                &agent,
                 provider.endpoint(),
                 "web_search",
                 json!({"objective": query, "search_queries": [query]}),
                 &headers,
                 "Parallel web search",
-            )?;
+            )
+            .await?;
             parse_parallel(&result)
         }
         ThirdParty::Tavily => {
@@ -582,14 +559,8 @@ fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<R
                 Some(key) => bearer(key),
                 None => vec![("X-Tavily-Access-Mode".into(), "keyless".into())],
             };
-            let response = post_json(
-                &agent,
-                provider.endpoint(),
-                &body,
-                &headers,
-                "Tavily web search",
-            )?;
-            let text = read_text(response, "Tavily web search")?;
+            let (_, text) =
+                post_json(provider.endpoint(), &body, &headers, "Tavily web search").await?;
             let parsed = parse_json(&text, "Tavily web search")?;
             let results = parsed
                 .get("results")
@@ -621,13 +592,13 @@ fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<R
         ThirdParty::Firecrawl => {
             let headers = optional_bearer(key);
             let result = mcp_tool(
-                &agent,
                 provider.endpoint(),
                 "firecrawl_search",
                 json!({"query": query, "limit": MAX_RESULTS}),
                 &headers,
                 "Firecrawl web search",
-            )?;
+            )
+            .await?;
             let text = text_content(&result, "Firecrawl web search")?;
             let parsed = parse_json(&text, "Firecrawl web search")?;
             let results = parsed
@@ -666,43 +637,39 @@ fn execute(provider: ThirdParty, key: Option<&str>, query: &str) -> Result<Vec<R
                         "clientInfo": {"name": "dl", "version": env!("CARGO_PKG_VERSION")},
                     },
                 });
-                let response = post_json(
-                    &agent,
+                let (head, _) = post_json(
                     provider.endpoint(),
                     &initialize,
                     &headers,
                     "TinyFish web search",
-                )?;
-                let session = response
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|value| value.to_str().ok())
+                )
+                .await?;
+                let session = head
+                    .header("mcp-session-id")
                     .filter(|value| {
                         (1..=4096).contains(&value.len())
                             && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
                     })
                     .context("TinyFish MCP initialize did not return a valid Mcp-Session-Id")?
                     .to_owned();
-                let _ = read_text(response, "TinyFish web search")?;
                 headers.push(("Mcp-Session-Id".into(), session));
                 let notify = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-                let response = post_json(
-                    &agent,
+                let _ = post_json(
                     provider.endpoint(),
                     &notify,
                     &headers,
                     "TinyFish web search",
-                )?;
-                let _ = read_text(response, "TinyFish web search")?;
+                )
+                .await?;
             }
             let result = mcp_tool(
-                &agent,
                 provider.endpoint(),
                 "search",
                 json!({"query": query}),
                 &headers,
                 "TinyFish web search",
-            )?;
+            )
+            .await?;
             let text = text_content(&result, "TinyFish web search")?;
             let parsed = parse_json(&text, "TinyFish web search")?;
             let results = parsed
@@ -827,15 +794,17 @@ fn parse_parallel(result: &Value) -> Result<Vec<RawHit>> {
         .collect())
 }
 
-pub(crate) fn run(
+pub(crate) async fn run_async(
     provider: ThirdParty,
-    key: Option<&str>,
-    query: &str,
+    key: Option<String>,
+    query: String,
 ) -> std::result::Result<Value, String> {
-    if !valid_query(query) {
+    if !valid_query(&query) {
         return Err("Invalid web search query".into());
     }
-    let hits = execute(provider, key, query).map_err(|error| error.to_string())?;
+    let hits = execute(provider, key.as_deref(), &query)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(json!({
         "provider": provider.id(),
         "query": query,

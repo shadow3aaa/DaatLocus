@@ -4,7 +4,6 @@ use crate::agent_tool::McpCorrelation;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use ureq::http::HeaderValue;
 use url::Url;
 
 pub(crate) const ALIAS: &str = "github_search";
@@ -137,7 +136,7 @@ impl Kind {
     }
 }
 
-pub(super) fn fetch(token: HeaderValue, query: Query) -> Result<String> {
+pub(super) async fn fetch(token: String, query: Query) -> Result<String> {
     let api = Url::parse(PUBLIC_API)?;
     let client = read::ReadClient::new(api.clone(), Some(token));
     let page = query.page.unwrap_or(1);
@@ -146,7 +145,7 @@ pub(super) fn fetch(token: HeaderValue, query: Query) -> Result<String> {
         .append_pair("q", &query.qualified())
         .append_pair("page", &page.to_string())
         .append_pair("per_page", &RESULT_LIMIT.to_string());
-    let (bytes, next) = client.get(&url, read::JSON, Some(page))?;
+    let (bytes, next) = client.get(&url, read::JSON, Some(page)).await?;
     let value = decode(&bytes)?;
     let rows = value["items"]
         .as_array()

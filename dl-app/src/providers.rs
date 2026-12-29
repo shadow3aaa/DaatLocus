@@ -10,7 +10,7 @@ use dl_backend::{
 use std::{
     collections::BTreeMap,
     sync::{Arc, mpsc},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
@@ -47,6 +47,7 @@ use tessera_components::{
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
+use tessera_ui::time::{SystemTime, UNIX_EPOCH};
 use tessera_ui::{
     Callback, CallbackWith, Color, Constraint, Dp, FloatRect, Insets, LayoutModifier,
     LayoutModifierChild, LayoutModifierInput, LayoutResult, MeasurementError, Modifier, PxPosition,
@@ -591,64 +592,77 @@ impl ProviderPage {
             progress,
             actions,
         }));
-        std::thread::spawn(move || {
-            let finish = |label, error| {
-                send.send_replace(AuthProgress::Finished(label, error));
-            };
-            let Ok(mut login) = dl_backend::ProviderLogin::start(kind) else {
-                finish("providers-auth-error", true);
-                return;
-            };
-            send.send_replace(AuthProgress::Waiting(login.challenge().clone()));
-            let millis = u64::try_from(login.challenge().expires_at_ms).unwrap_or_default();
-            let expires = Duration::from_millis(millis);
-            let remaining = expires.saturating_sub(UNIX_EPOCH.elapsed().unwrap_or_default());
-            match input.recv_timeout(remaining) {
-                Ok(AuthAction::Confirm) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    finish("providers-auth-expired", true);
+        let send_err = send.clone();
+        if std::thread::Builder::new()
+            .name("dl-provider-auth".into())
+            .spawn(move || {
+                let finish = |label, error| {
+                    send.send_replace(AuthProgress::Finished(label, error));
+                };
+                let Ok(mut login) = dl_backend::ProviderLogin::start(kind) else {
+                    finish("providers-auth-error", true);
                     return;
+                };
+                send.send_replace(AuthProgress::Waiting(login.challenge().clone()));
+                let millis = u64::try_from(login.challenge().expires_at_ms).unwrap_or_default();
+                let expires = Duration::from_millis(millis);
+                let now_epoch = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                let remaining = expires.saturating_sub(now_epoch);
+                match input.recv_timeout(remaining) {
+                    Ok(AuthAction::Confirm) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        finish("providers-auth-expired", true);
+                        return;
+                    }
+                    _ => {
+                        finish("providers-auth-cancelled", false);
+                        return;
+                    }
                 }
-                _ => {
-                    finish("providers-auth-cancelled", false);
-                    return;
-                }
-            }
-            loop {
-                let result = login.poll();
-                if !matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                    finish("providers-auth-cancelled", false);
+                loop {
+                    let result = login.poll();
+                    if !matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                        finish("providers-auth-cancelled", false);
+                        break;
+                    }
+                    match result {
+                        Ok((PollState::Pending | PollState::SlowDown, _)) => {
+                            if matches!(
+                                input.recv_timeout(Duration::from_secs(1)),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            ) {
+                                continue;
+                            }
+                            finish("providers-auth-cancelled", false);
+                        }
+                        Ok((PollState::Ready, Some(authorization))) => {
+                            send.send_replace(AuthProgress::Authorized(authorization));
+                        }
+                        Ok((PollState::Denied, _)) => finish("providers-auth-denied", true),
+                        Ok((PollState::Expired, _)) => finish("providers-auth-expired", true),
+                        _ => finish("providers-auth-error", true),
+                    }
                     break;
                 }
-                match result {
-                    Ok((PollState::Pending | PollState::SlowDown, _)) => {
-                        if matches!(
-                            input.recv_timeout(Duration::from_secs(1)),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            continue;
-                        }
-                        finish("providers-auth-cancelled", false);
-                    }
-                    Ok((PollState::Ready, Some(authorization))) => {
-                        send.send_replace(AuthProgress::Authorized(authorization));
-                    }
-                    Ok((PollState::Denied, _)) => finish("providers-auth-denied", true),
-                    Ok((PollState::Expired, _)) => finish("providers-auth-expired", true),
-                    _ => finish("providers-auth-error", true),
-                }
-                break;
-            }
-        });
+            })
+            .is_err()
+        {
+            send_err.send_replace(AuthProgress::Finished("providers-auth-error", true));
+        }
     }
 
     /// Reuse the sign-in of an installed Codex CLI (`$CODEX_HOME/auth.json`,
     /// else `~/.codex/auth.json`).
     fn import_codex(self, name: &str) {
+        #[cfg(not(target_family = "wasm"))]
         let source = std::env::var_os("CODEX_HOME")
             .map(std::path::PathBuf::from)
             .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".codex")))
             .map(|dir| dir.join("auth.json"));
+        #[cfg(target_family = "wasm")]
+        let source: Option<std::path::PathBuf> = None;
         let result = source
             .ok_or_else(|| anyhow::anyhow!("no home directory"))
             .and_then(|source| {

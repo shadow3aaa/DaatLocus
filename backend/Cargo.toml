@@ -14,18 +14,61 @@ anyhow = "1"
 async-graphql-parser = "7.2.1"
 base64 = "0.22"
 bincode = "1.3"
-daat-locus-sandbox = { path = "../crates/daat-locus-sandbox" }
+chacha20poly1305 = "0.10"
 daat-locus-bash = { path = "../crates/daat-locus-bash" }
-getrandom = "0.3"
-git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
-ring = "0.17"
+ed25519-dalek = "2"
+getrandom = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"
+sha2 = "0.10"
 toml = "0.8"
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
-ureq = { version = "3", features = ["json", "win-system-proxy"] }
 url = "2"
 uuid = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+git2 = { version = "0.22", default-features = false, features = ["vendored-libgit2"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+tempfile = "3"
+tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+ureq = { version = "3", features = ["json", "win-system-proxy"] }
 yaml_serde = "0.10.7"
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+js-sys = "0.3"
+rusqlite = { version = "0.44", default-features = false, features = ["cache", "fallible_uint", "modern_sqlite", "wasm-bindgen"] }
+uuid = { version = "1", features = ["js"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController",
+    "AbortSignal",
+    "BinaryType",
+    "CloseEvent",
+    "Event",
+    "Headers",
+    "Location",
+    "MessageEvent",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "RequestRedirect",
+    "Response",
+    "WebSocket",
+    "Window",
+    "Worker",
+    "WorkerGlobalScope",
+    "WorkerOptions",
+    "WorkerType",
+] }
+web-time = "1.1"

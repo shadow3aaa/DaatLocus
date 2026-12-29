@@ -41,6 +41,8 @@ pub(crate) struct AppWindow {
 
 #[tessera]
 pub fn app(updates: DirectoryUpdates) {
+    #[cfg(target_family = "wasm")]
+    crate::host::ensure_wasm_pump_started();
     let applied = tessera_ui::remember(|| false);
     if !applied.get() {
         applied.set(true);
@@ -136,6 +138,12 @@ pub(crate) fn safe_dialog(
 
 #[shard]
 fn workspace_page(updates: DirectoryUpdates) {
+    crate::browser::browser_bridge_host().on_attach(|port| {
+        let _ = crate::host::with_backend(|b| {
+            let _ = b.attach_browser_port(port);
+            Ok(())
+        });
+    });
     workspace_scaffold(updates);
     dialog_host();
 }
@@ -164,7 +172,12 @@ pub(crate) enum TopBarNavigation {
 }
 
 #[tessera]
-pub(crate) fn main_top_bar(title: String, navigation: TopBarNavigation, maximized: State<bool>) {
+pub(crate) fn main_top_bar(
+    title: String,
+    navigation: TopBarNavigation,
+    maximized: State<bool>,
+    browser_session: Option<dl_backend::Actor>,
+) {
     use tessera_ui::renderer::AppTitleBar;
     let chrome = AppTitleBar::current();
     let theme = use_context::<MaterialTheme>().unwrap().get();
@@ -214,6 +227,9 @@ pub(crate) fn main_top_bar(title: String, navigation: TopBarNavigation, maximize
                             .color(theme.color_scheme.on_surface);
                     }
                 });
+            if let Some(core) = browser_session {
+                crate::browser::browser_toggle_button(core);
+            }
             if chrome == AppTitleBar::Custom {
                 window_controls(maximized.get());
             }
@@ -402,71 +418,80 @@ fn adaptive_drawer(
                 .background(scheme.surface_container_low),
         )
         .children(move || {
-            if p > 0.0 {
-                boxed()
-                    .modifier(
-                        Modifier::new()
-                            .width(inset)
-                            .fill_max_height()
-                            .clip_to_bounds(),
-                    )
-                    .alignment(Alignment::CenterEnd)
-                    .children(move || {
-                        wide_drawer(Callback::new(move || dock_open.set(false)), open_settings)
-                    });
-            }
-            let margin = if wide { Dp(8.0) } else { Dp::ZERO };
-            surface()
-                .modifier(Modifier::new().weight(1.0).fill_max_height().padding(
-                    tessera_foundation::modifier::Padding::new(
-                        Dp(margin.0 * (1.0 - f64::from(p))),
-                        margin,
-                        margin,
-                        margin,
-                    ),
-                ))
-                .shape(if !wide {
-                    Shape::RECTANGLE
-                } else {
-                    Shape::rounded_rectangle(Dp(16.0))
-                })
-                .style(scheme.surface.into())
-                .clip_content(true)
-                .block_input(false)
-                .child(move || {
+            tessera_ui::key("wide_drawer", move || {
+                if p > 0.0 {
                     boxed()
-                        .modifier(Modifier::new().fill_max_size())
+                        .modifier(
+                            Modifier::new()
+                                .width(inset)
+                                .fill_max_height()
+                                .clip_to_bounds(),
+                        )
+                        .alignment(Alignment::CenterEnd)
                         .children(move || {
-                            crate::ambient::ambient_light();
-                            scaffold()
-                                .modifier(Modifier::new().fill_max_size())
-                                .window_insets_optional(content_insets())
-                                .container_color(tessera_ui::Color::TRANSPARENT)
-                                .top_bar(move || {
-                                    let navigation = if docked {
-                                        TopBarNavigation::None
-                                    } else {
-                                        TopBarNavigation::WorkspaceMenu(Callback::new(move || {
-                                            if wide {
-                                                dock_open.set(true);
-                                            } else {
-                                                drawer.with_mut(SideSheetController::open);
-                                            }
-                                        }))
-                                    };
-                                    main_top_bar(
-                                        model.with(|m| m.current_title()).unwrap_or_default(),
-                                        navigation,
-                                        maximized,
-                                    )
-                                })
-                                .content(|| {
-                                    boxed()
-                                        .modifier(Modifier::new().fill_max_size())
-                                        .children(main_content)
-                                });
-                        })
-                });
+                            wide_drawer(Callback::new(move || dock_open.set(false)), open_settings)
+                        });
+                }
+            });
+            let margin = if wide { Dp(8.0) } else { Dp::ZERO };
+            tessera_ui::key("main_surface", move || {
+                surface()
+                    .modifier(Modifier::new().weight(1.0).fill_max_height().padding(
+                        tessera_foundation::modifier::Padding::new(
+                            Dp(margin.0 * (1.0 - f64::from(p))),
+                            margin,
+                            margin,
+                            margin,
+                        ),
+                    ))
+                    .shape(if !wide {
+                        Shape::RECTANGLE
+                    } else {
+                        Shape::rounded_rectangle(Dp(16.0))
+                    })
+                    .style(scheme.surface.into())
+                    .clip_content(false)
+                    .block_input(false)
+                    .child(move || {
+                        boxed()
+                            .modifier(Modifier::new().fill_max_size())
+                            .children(move || {
+                                crate::ambient::ambient_light();
+                                scaffold()
+                                    .modifier(Modifier::new().fill_max_size())
+                                    .window_insets_optional(content_insets())
+                                    .container_color(tessera_ui::Color::TRANSPARENT)
+                                    .top_bar(move || {
+                                        let navigation = if docked {
+                                            TopBarNavigation::None
+                                        } else {
+                                            TopBarNavigation::WorkspaceMenu(Callback::new(
+                                                move || {
+                                                    if wide {
+                                                        dock_open.set(true);
+                                                    } else {
+                                                        drawer.with_mut(SideSheetController::open);
+                                                    }
+                                                },
+                                            ))
+                                        };
+                                        main_top_bar(
+                                            model.with(|m| m.current_title()).unwrap_or_default(),
+                                            navigation,
+                                            maximized,
+                                        )
+                                        .browser_session_optional(
+                                            model.with(SidebarModel::selection),
+                                        );
+                                    })
+                                    .content(move || {
+                                        boxed()
+                                            .modifier(Modifier::new().fill_max_size())
+                                            .children(move || main_content(wide))
+                                    });
+                            })
+                    });
+            });
         });
     if !wide {
         modal_side_sheet(drawer)
@@ -502,20 +527,28 @@ fn wide_drawer(collapse: Callback, open_settings: Callback) {
 }
 
 #[tessera]
-fn main_content(model: Model<SidebarModel>) {
-    if let Some(core) = model.with(SidebarModel::selection) {
-        boxed()
-            .modifier(
-                Modifier::new()
-                    .fill_max_size()
-                    .padding_symmetric(Dp::ZERO, Dp(12.0)),
-            )
-            .alignment(Alignment::BottomCenter)
-            .children(move || {
-                tessera_ui::key(core, || {
-                    crate::conversation::conversation(core)
-                        .on_fork(move |point| request_fork(model, core, point));
-                });
-            });
-    }
+fn main_content(model: Model<SidebarModel>, wide: bool) {
+    let local = model.with(SidebarModel::selection);
+    let remote = model.with(SidebarModel::selected_remote);
+    crate::browser::browser_workspace(wide)
+        .core_optional(local)
+        .chat(move || {
+            if let Some(core) = local {
+                boxed()
+                    .modifier(
+                        Modifier::new()
+                            .fill_max_size()
+                            .padding_symmetric(Dp::ZERO, Dp(12.0)),
+                    )
+                    .alignment(Alignment::BottomCenter)
+                    .children(move || {
+                        tessera_ui::key(core, || {
+                            crate::conversation::conversation(core)
+                                .on_fork(move |point| request_fork(model, core, point));
+                        });
+                    });
+            } else if let Some(remote) = remote.clone() {
+                crate::sidebar::remote_session_view(remote);
+            }
+        });
 }

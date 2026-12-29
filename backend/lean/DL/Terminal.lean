@@ -1,7 +1,78 @@
-import DL.Sandbox
 import DL.CommandRuntime
 
 namespace DL.Terminal
+
+inductive HostPlatform where | linux | windows | macos | android | wasm
+  deriving DecidableEq
+
+/-- Forwarded caller environment variables for direct command lookup and profile
+    locations. -/
+def commandEnv : HostPlatform → List String
+  | .windows => ["PATH", "PATHEXT", "HOME", "SystemRoot", "WINDIR", "COMSPEC", "USERPROFILE",
+      "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP"]
+  | _ => ["PATH", "HOME"]
+
+theorem hostPathIncluded (host : HostPlatform) : "PATH" ∈ commandEnv host := by
+  cases host <;> decide
+
+inductive Exit where | code (value : Int) | signal (value : Int)
+  deriving DecidableEq
+
+inductive ProcessState where | owned | stopping | terminal (status : Exit)
+  deriving DecidableEq
+
+inductive ProcessAction where | poll | cancel | release
+  deriving DecidableEq
+
+inductive ProcessEffect where | none | observe | stop
+  deriving DecidableEq
+
+inductive ProcessObservation where | pending | exited (status : Exit) | acknowledged | fault
+
+def processEffect : ProcessState → ProcessAction → ProcessEffect
+  | .terminal _, _ => .none
+  | _, .poll => .observe
+  | .owned, .cancel => .stop
+  | .stopping, .cancel => .none
+  | _, .release => .stop
+
+def advanceProcess (s : ProcessState) (a : ProcessAction) (o : ProcessObservation) : ProcessState :=
+  match processEffect s a, o with
+  | .observe, .exited code => .terminal code
+  | .stop, .acknowledged => .stopping
+  | _, _ => s
+
+inductive Stream where | stdout | stderr
+  deriving DecidableEq
+
+/-- The two output slots are independent and transfer ownership once. If the
+    native port has no pipe, no reader is synthesized. -/
+def takePipe (slots : Stream → Option Nat) (selected : Stream) : Option Nat × (Stream → Option Nat) :=
+  (slots selected, fun stream => if stream = selected then none else slots stream)
+
+structure LifecycleFeatures : Prop where
+  terminalStable : ∀ code a o, advanceProcess (.terminal code) a o = .terminal code
+  stopNotExit : ∀ a o, a ≠ .poll → ∀ s, advanceProcess s a o = s ∨ advanceProcess s a o = .stopping
+  cleanup : ∀ s, (∀ code, s ≠ .terminal code) → processEffect s .release = .stop
+  failedObservationKeepsState : ∀ s a, advanceProcess s a .fault = s
+  noSecondTake : ∀ slots stream, (takePipe (takePipe slots stream).2 stream).1 = none
+  otherPipeUnchanged : ∀ slots selected other, other ≠ selected → (takePipe slots selected).2 other = slots other
+
+theorem lifecycleVerified : LifecycleFeatures := by
+  constructor
+  · intros; rfl
+  · intro a o different s
+    cases a <;> cases s <;> cases o <;> simp_all [advanceProcess, processEffect]
+  · intro s h
+    cases s with
+    | owned | stopping => rfl
+    | terminal code => exact False.elim (h code rfl)
+  · intro s a
+    cases s <;> cases a <;> rfl
+  · intro slots stream
+    simp [takePipe]
+  · intro slots selected other h
+    simp [takePipe, h]
 
 inductive Tool where | exec | writeStdin
   deriving DecidableEq
@@ -72,39 +143,38 @@ def canWrite (phase : Phase) (tty outstanding : Bool) : Bool :=
     Only assigned workers in an active Session may use tools. -/
 def authorized (worker active : Bool) : Bool := worker && active
 
-inductive Mode where | automatic | manual | fullAccess
+/-- Direct terminal execution modes without OS filesystem write sandboxing:
+    `automatic` auto-reviews unmemorized commands and rejects risky calls directly;
+    `confirm` auto-reviews unmemorized commands and asks the Owner on risky calls;
+    `fullAccess` executes immediately without command review. -/
+inductive Mode where | automatic | confirm | fullAccess
   deriving DecidableEq
 
-inductive Launch where | sandboxed | direct
-  deriving DecidableEq
+def defaultMode : Mode := .automatic
 
-/-- Probe only fixed, application-owned temporary objects. The outside
-    marker must be writable by the host and readable by the workload, which
-    must write the inside marker, reject the outside write and exit normally.
-    The host also verifies both marker contents after exit. -/
-def sandboxAvailable (hostWrite outsideRead insideWrite outsideDenied unchanged exited : Bool) : Bool :=
-  hostWrite && outsideRead && insideWrite && outsideDenied && unchanged && exited
+def effectiveMode (saved : Option Mode) : Mode :=
+  saved.getD defaultMode
 
-/-- All three modes use the same Session preference. Confirmed absence of a
-    usable sandbox overrides the effective mode, not the saved preference.
-    An inconclusive probe is not confirmed unavailability. -/
-def effectiveMode (confirmedUnavailable : Bool) (saved : Option Mode) : Mode :=
-  if confirmedUnavailable then .fullAccess else saved.getD .automatic
+def terminalReady (runtime : Bool) : Bool := runtime
 
-def launchMode (runtime sandboxReady : Bool) (mode : Mode) : Option Launch :=
-  if !runtime then none else
-  match mode with
-  | .fullAccess => some .direct
-  | .automatic | .manual => if sandboxReady then some .sandboxed else none
+def needsCommandReview : Mode → Bool
+  | .automatic | .confirm => true
+  | .fullAccess => false
 
-/-- A Linux userspace loader is a runtime, not a filesystem sandbox. A
-    successful probe permits direct launch only; a broken runtime offers no tool. -/
-def guestLaunch (probeSucceeded : Bool) : Option Launch :=
-  launchMode probeSucceeded false (effectiveMode true none)
+def asksOwnerOnRisk : Mode → Bool
+  | .confirm => true
+  | .automatic | .fullAccess => false
 
-theorem guestLaunchDirect (probeSucceeded : Bool) :
-    guestLaunch probeSucceeded = (if probeSucceeded then some .direct else none) := by
-  cases probeSucceeded <;> rfl
+def settingAllowed (localOwner runtime : Bool) : Bool :=
+  localOwner && terminalReady runtime
+
+/-- Android's bundled Linux userspace runtime permits direct launch when its
+    startup probe succeeds; a broken runtime offers no terminal tool. -/
+def guestLaunch (probeSucceeded : Bool) : Bool :=
+  terminalReady probeSucceeded
+
+theorem guestLaunchReady (probeSucceeded : Bool) :
+    guestLaunch probeSucceeded = probeSucceeded := rfl
 
 /-- The guest home is app-owned independently of the bundled rootfs version. -/
 def guestHome : String := "/root"
@@ -124,56 +194,38 @@ structure GuestAssumptions (probe : Bool)
     reexec ∧ mappedWorkspace ∧ mappedHome ∧ uid = guestRootId ∧ gid = guestRootId ∧ packageManagerStarts
   terminalRelay : inheritedTerminal
 
-def permissionReview (runtime sandboxReady : Bool) (mode : Mode) : Bool :=
-  launchMode runtime sandboxReady mode == some .sandboxed
+/-- Web/WASM client runs an embedded in-browser WASM Linux VM inside a dedicated
+    Web Worker with a mounted `/workspace` tree and PTY serial/virtio console. -/
+def wasmWorkspaceMount : String := "/workspace"
 
-def automaticReview (runtime sandboxReady : Bool) (mode : Mode) : Bool :=
-  permissionReview runtime sandboxReady mode && mode == .automatic
+def wasmGuestLaunch (workerBooted : Bool) : Bool :=
+  terminalReady workerBooted
 
-def settingAllowed (localOwner runtime sandboxReady : Bool) (mode : Mode) : Bool :=
-  localOwner && (launchMode runtime sandboxReady mode).isSome
+theorem wasmGuestLaunchReady (workerBooted : Bool) :
+    wasmGuestLaunch workerBooted = workerBooted := rfl
 
-/-- Recheck the offered launch kind before issue. A native error never changes
-    the dispatch for this call. A potentially systemic startup error triggers
-    a fresh fixed sandbox probe, not a replay; revoke affected live handles
-    on a launch-kind change (or confirmed sandbox failure). Archived reads are
-    still scoped to the same owner and do not dispatch a process. Pending extra
-    write reviews stop without a grant when their sandbox is disabled. -/
-def offeredLaunch (offered current : Option Launch) : Option Launch :=
-  if offered == current then current else none
+/-- Explicit platform assumptions for the in-browser WASM Linux Worker VM:
+    snapshot or cold boot reaches a responsive shell prompt, `/workspace`
+    reflects and persists the Session workspace files across commands, and
+    PTY/serial I/O preserves ordered byte delivery and exit status framing. -/
+structure WasmGuestAssumptions (booted : Bool)
+    (snapshotRestored workspaceMounted shellResponsive exitFramed : Prop) : Prop where
+  bootWitness : booted = true →
+    snapshotRestored ∧ workspaceMounted ∧ shellResponsive ∧ exitFramed
 
 structure ModeFeatures : Prop where
-  sandboxEvidence : ∀ host read inside denied unchanged exited,
-    sandboxAvailable host read inside denied unchanged exited = true → denied = true ∧ unchanged = true
-  directRequiresModeOrConfirmed : ∀ saved runtime ready,
-    launchMode runtime ready (effectiveMode false saved) = some .direct → saved = some .fullAccess
-  noUnverifiedFallback : ∀ mode runtime,
-    mode ≠ .fullAccess → launchMode runtime false mode = none
-  defaultAutomatic : effectiveMode false none = .automatic
-  allSessionsWithoutSandbox : ∀ saved, effectiveMode true saved = .fullAccess
-  fullNeverReviews : ∀ runtime ready, permissionReview runtime ready .fullAccess = false
-  onlyLocalCanSelect : ∀ runtime ready mode, settingAllowed false runtime ready mode = false
-  changedOfferRefuses : ∀ offered current, offered ≠ current → offeredLaunch offered current = none
+  defaultAutomatic : effectiveMode none = .automatic
+  unavailableDisables : terminalReady false = false
+  fullNeverReviews : needsCommandReview .fullAccess = false
+  reviewModesGate : needsCommandReview .automatic = true ∧ needsCommandReview .confirm = true
+  automaticNeverAsksOwner : asksOwnerOnRisk .automatic = false
+  confirmAsksOwner : asksOwnerOnRisk .confirm = true
+  onlyLocalCanSelect : ∀ runtime, settingAllowed false runtime = false
 
-theorem modesVerified : ModeFeatures := by
-  constructor
-  · intro host read inside denied unchanged exited ok
-    cases denied <;> cases unchanged <;> simp_all [sandboxAvailable]
-  · intro saved runtime ready
-    cases saved with
-    | none => cases runtime <;> cases ready <;> decide
-    | some mode => cases mode <;> cases runtime <;> cases ready <;> decide
-  · intro mode runtime restricted
-    cases mode <;> cases runtime <;> simp_all [launchMode]
-  · rfl
-  · intro saved; rfl
-  · intro runtime ready
-    cases runtime <;> rfl
-  · intros; rfl
-  · intro offered current changed
-    simp [offeredLaunch, changed]
+theorem modesVerified : ModeFeatures :=
+  ⟨rfl, rfl, rfl, ⟨rfl, rfl⟩, rfl, rfl, fun _ => rfl⟩
 
-/-- Each active Session has one writable workspace root: its project folder,
+/-- Each active Session has one default workspace directory: its project folder,
     or else a directory reserved for that Session under the host's general
     root. Moving a Session changes the root and fences earlier handles. -/
 inductive Binding where
@@ -219,7 +271,7 @@ def selectWorkdir (root : String) (join : String → String → String) : Option
   | some .ambiguous => none
 
 def workdirDescription : String :=
-  "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory. This does not change write permissions."
+  "Optional launch directory. Defaults to the Session workspace; relative paths resolve from it. Choose an existing directory."
 
 def withinLiveLineage (cancelled : List Bool) : Bool := !cancelled.any id
 
@@ -303,90 +355,16 @@ def launchArgs (command : String) : List String := ["--dl-command-bundle", comma
 
 def brokerChildArgs (command : String) : List String := ["--dl-command-pty-child", command]
 
-def commandPathArgs (hostReads : Bool) (args : List String) : List String :=
-  args ++ if hostReads then ["--dl-host-path"] else []
+def commandPathArgs (args : List String) : List String :=
+  args ++ ["--dl-host-path"]
 
-def launchPolicy (grants : List Sandbox.Grant) : Sandbox.Policy :=
-  { grants, exclusions := [], readOnly := false, hostReads := true }
-
-theorem sessionReadDoesNotNeedGrant (grants path) :
-    Sandbox.permits (launchPolicy grants).hostReads
-      (Sandbox.effective (launchPolicy grants)) .read path = true := by
-  apply Sandbox.hostReadsUnrestricted
-
-/- Implementation boundary: only the trusted host supplies the installed
-   image, pre-audited runtime read paths and the general root. A launch's
-   writable grant is its Session's canonical `workspace`, plus the launching
-   Worker's own reviewed sandbox scopes (AgentPermission.launchScopes); the
-   bundle and runtime paths cannot be written; other ordinary files are
-   readable and executable subject to OS permissions. The sandbox restricts
-   filesystem writes only; network access is not restricted.
-    The staged bundle is a read-only dependency. Revalidate the canonical
-    workspace binding, resolve the selected workdir to an existing canonical
-    directory without shell expansion, then admit it under the same sandbox
-    policy. The launch directory never contributes a grant. Existing application
-     data may not overlap the workspace or runtime grants. The shell prepends its
-     own bundle to the forwarded PATH in native search order. Source is a
-     single operand, never an option.
-    Only the effective full-access mode launches the same bundle as the app's
-     OS user, without changing connector privileges or inheriting
-    additional environment variables. A failed sandbox launch is never retried
-    as a direct launch. Full access is not a security boundary.
-
-   Each successful Issue is allowed one dispatch, outside the single writer.
-    Output is written as bytes in observed stdout/stderr order, in a private
-    temporary host archive scoped to the backend lifetime, with a separate
-    opaque ID not usable for input. No terminal/child inherits the file handle
-    or receives a writable grant for it. Text pages replace invalid UTF-8 but
-    do not split valid UTF-8; exports stream the exact stored bytes. An I/O gap
-    is explicit. A yield deadline is not exit. A supervisor exit gets
-   a bounded drain interval, with incompleteness recorded, and never asserts
-   that all descendants exited. Cancellation requests stop, not success.
-   The reserved basename/argv entry carries only an opaque command operand;
-   it sets the initial PATH before the requested source runs. A
-   spawned process with a lost receipt is not evidence of failure to start.
-
-     No cumulative call quota. Limits: 16 owned process handles globally and
-    16 KiB per output page, not a total log size. Ended handles may be evicted
-     without revoking archive reads. Old IDs are never rebound. Suspend, changes
-   to the admitted conversation and cancellation of any job in the launch's
-   ancestry fence the handle and request stop. Missing owner jobs fail closed.
-    Ordinary pipe launches have closed stdin; PTY launches require native
-    terminal transport under the selected launch mode and never downgrade. Empty input
-   polls without writing. Nonempty input is bounded (8 KiB) and submitted
-   at most once, serialized per process, and a write is not a new spawn.
-   A busy interaction is refused. A per-process writer accepts at most one
-   outstanding submission, which can remain pending after the call yields;
-   a failed write can be partial and must not be retried by the executor.
-    Implicit model observations advance only through bytes returned. Explicit
-    reads at a byte cursor do not advance the live cursor, and bypass process
-    lease and workspace admission because they never touch the process. On
-    exit or during drain, output IDs remain available but input IDs do not.
-   Report incomplete output at a deadline during drain. The wait deadline
-   never stops a process. Retain capacity for native I/O not yet retired.
-    The host may inspect a bounded output page for an active conversation
-    independently of model calls, including after a process exits.
-   A Windows PTY is attached by the confined broker with non-inherited pipe
-   handles. Its separate diagnostics pipe carries startup and child-exit
-   observations that the PTY output cannot supply. Exit of the broker without
-   a child-exit observation is a transport failure, not a shell exit code.
-   Only an explicit completed relay plus host EOF certifies complete output.
-   The broker's reserved child entry binds only the attached console and
-   checks native terminal status on all three standard descriptors before
-   evaluating any model-provided source.
-   No replay of a registered call. -/
-
-structure FeatureSpec (port : Sandbox.NativePort) : Prop where
+structure FeatureSpec : Prop where
   modes : ModeFeatures
-  isolatedLaunch : ∀ host p cmd handle, Sandbox.Open port host p cmd handle →
-    ∃ e, Sandbox.engineFor host = some e
-  nativeFailureStops : ∀ host p cmd plan handle, Sandbox.compile host p cmd = .ok plan →
-    ¬ port.admitted plan handle → ¬ Sandbox.Open port host p cmd handle
+  lifecycle : LifecycleFeatures
   embeddedShell : ∀ host, CommandRuntime.dispatch host (CommandRuntime.filename host "bash") =
     some (.shell false)
-  scopedEffects : Sandbox.PlatformAssumptions port → Sandbox.IsolationFeatures port
-  stopIsNotExit : ∀ s observation, Sandbox.advance s .cancel observation = s ∨
-    Sandbox.advance s .cancel observation = .stopping
+  stopIsNotExit : ∀ s observation, advanceProcess s .cancel observation = s ∨
+    advanceProcess s .cancel observation = .stopping
   distinctOwner : ∀ who h, usable who h = true → who = h.owner
   pollOnlyObserves : ∀ tty, effect .writeStdin true tty = .observe
   pipeInputClosed : effect .writeStdin false false = .refuse
@@ -403,10 +381,6 @@ structure FeatureSpec (port : Sandbox.NativePort) : Prop where
   processObservationNotError : ∀ phase inputFailed, phase ≠ .failed →
     resultFailed phase false inputFailed = false
   inputSubmissionError : ∀ phase, resultFailed phase true true = true
-  workdirKeepsPolicy : ∀ host p (cmd : Sandbox.Invocation) directory a b,
-    Sandbox.compile host p cmd = .ok a →
-    Sandbox.compile host p { cmd with directory := directory } = .ok b →
-    a.grants = b.grants ∧ a.exclusions = b.exclusions ∧ a.hostReads = b.hostReads
   workspaceRequiresBinding : ∀ root uuidName, workspace root uuidName none .general = none
   workspaceNeverAdopts : ∀ rows core candidate committed,
     assignWorkspace rows core candidate false committed = rows
@@ -418,10 +392,6 @@ structure FeatureSpec (port : Sandbox.NativePort) : Prop where
     readWindow 0 last cursor pageBytes = some (cursor, min last (cursor + pageBytes), 0)
   cursorReadOnly : ∀ id cursor, explicitRead id cursor true = false
 
-/-- A real transport must start the embedded binary under the selected
-    platform sandbox, with a usable runtime and the bundle visible to nested
-    commands. Process stdout/stderr drains must observe pipe EOF or report a
-    gap. Neither property follows from either library in isolation. -/
 inductive Stdio where | closed | pipe | terminal
   deriving DecidableEq
 
@@ -433,8 +403,8 @@ structure NativeIo where
   cookedInput : Nat → List UInt8 → List UInt8
   readsToCompletion : Nat → Prop
   inputReceived : Nat → List UInt8 → Prop
-  reportedExit : Nat → Sandbox.Exit → Prop
-  shellExit : Nat → Sandbox.Exit → Prop
+  reportedExit : Nat → Exit → Prop
+  shellExit : Nat → Exit → Prop
   drainClaimsComplete : Nat → Prop
   hostEof : Nat → Prop
   wasRelayed : Nat → Prop
@@ -454,7 +424,7 @@ structure PlatformAssumptions (io : NativeIo) : Prop where
     io.reportedExit handle exit → io.shellExit handle exit
 
 /-- The anonymous/unshareable archive is held by the host only. It is not
-    reachable by a sandboxed child through a pathname or inherited descriptor. -/
+    reachable by a child process through an inherited descriptor. -/
 structure ArchivePort where
   childCanOpen : Nat → Prop
   hostPrivate : Nat → Prop
@@ -462,40 +432,17 @@ structure ArchivePort where
 structure ArchiveAssumptions (port : ArchivePort) : Prop where
   noChildAccess : ∀ archive, port.hostPrivate archive → ¬ port.childCanOpen archive
 
-/-- Host-read launches resolve and execute a host PATH entry through both
-    native transports, including a nested shell and external pipeline. This
-    crosses environment forwarding, Rubash lookup and native process launch;
-    the PATH entry does not grant writes. -/
+/-- Direct launches resolve and execute a host PATH entry through both native
+    transports, including a nested shell and external pipeline. -/
 structure HostCommandAssumption where
   observed : Bool → Prop
   hostCommandRuns : ∀ tty, observed tty
 
-/-- Selecting a readable directory outside the writable workspace works at
-    native launch, even on systems that restrict subsequent `chdir`. Relative
-    I/O resolves there, including in an inheriting nested shell, without
-    gaining writes there or losing the original workspace write grant. -/
-structure HostWorkdirAssumption where
-  observed : Bool → Prop
-  readOnlyStartup : ∀ tty, observed tty
-
-/-- Native host probes can distinguish a working write boundary from a shell
-    that runs but can also modify a host-writable sibling marker. Direct mode
-    uses the same bundled shell and terminal transport with no sandbox policy. -/
-structure ModePort where
-  probePassed : Prop
-  fixedWriteBoundary : Prop
-  directObserved : Bool → Prop
-
-structure ModePortAssumptions (port : ModePort) : Prop where
-  fixedProbeDistinguishesWrites : port.probePassed ↔ port.fixedWriteBoundary
-  directBundleAndTransport : ∀ tty, port.directObserved tty
-
-theorem verified (port : Sandbox.NativePort) (sandbox : Sandbox.FeatureSpec port)
-    (commands : CommandRuntime.FeatureSpec) : FeatureSpec port := by
-  refine ⟨modesVerified, sandbox.noPlainLaunch port, sandbox.noFallback port, ?_, sandbox.isolate,
-    fun s o => sandbox.stopNotExit .cancel o (by decide) s, ?_, fun _ => rfl, rfl,
-    ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_,
-    exitIsObservation, failedSubmissionIsError, fun _ _ _ _ _ _ => Sandbox.samePolicy,
+theorem verified (commands : CommandRuntime.FeatureSpec) : FeatureSpec := by
+  refine ⟨modesVerified, lifecycleVerified, ?_,
+    fun s o => lifecycleVerified.stopNotExit .cancel o (by decide) s,
+    ?_, fun _ => rfl, rfl, ?_, fun _ => rfl, fun _ => rfl, ?_, ?_, ?_, rfl, ?_, ?_,
+    exitIsObservation, failedSubmissionIsError,
     fun _ _ => rfl, fun _ _ _ _ => rfl, assignedWorkspaceStable,
     fun _ _ _ => archiveReadScoped, fun _ _ _ _ => ownerReadScoped,
     fun _ _ => archivePageNoSkip, explicitReadNeverWrites⟩

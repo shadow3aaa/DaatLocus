@@ -1,10 +1,13 @@
 //! Account-scoped REST and GraphQL, with the read/write split determined locally.
+use crate::{
+    http_port::{self, HttpErrorKind, HttpMethod, HttpRequest, RedirectPolicy},
+    time_port::Duration,
+};
 use anyhow::{Context, Result, ensure};
 use async_graphql_parser::{parse_query, types::OperationType};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, time::Duration};
-use ureq::http::{HeaderValue, Method};
+use std::collections::BTreeMap;
 use url::Url;
 
 pub(crate) const READ: &str = "github_api_read";
@@ -32,15 +35,15 @@ pub enum GithubApiMethod {
     Delete,
 }
 
-impl From<GithubApiMethod> for Method {
+impl From<GithubApiMethod> for HttpMethod {
     fn from(method: GithubApiMethod) -> Self {
         match method {
-            GithubApiMethod::Get => Self::GET,
-            GithubApiMethod::Head => Self::HEAD,
-            GithubApiMethod::Post => Self::POST,
-            GithubApiMethod::Put => Self::PUT,
-            GithubApiMethod::Patch => Self::PATCH,
-            GithubApiMethod::Delete => Self::DELETE,
+            GithubApiMethod::Get => Self::Get,
+            GithubApiMethod::Head => Self::Head,
+            GithubApiMethod::Post => Self::Post,
+            GithubApiMethod::Put => Self::Put,
+            GithubApiMethod::Patch => Self::Patch,
+            GithubApiMethod::Delete => Self::Delete,
         }
     }
 }
@@ -89,7 +92,7 @@ pub(super) fn segment(part: &str) -> bool {
 }
 
 impl GithubApiRequest {
-    fn prepare(&self) -> Result<(Method, Url, Option<Value>, bool)> {
+    fn prepare(&self) -> Result<(HttpMethod, Url, Option<Value>, bool)> {
         ensure!(
             serde_json::to_vec(self)?.len() <= MAX_INPUT,
             "GitHub API arguments exceed the byte limit"
@@ -143,7 +146,7 @@ impl GithubApiRequest {
                 );
                 url.set_path("/graphql");
                 Ok((
-                    Method::POST,
+                    HttpMethod::Post,
                     url,
                     Some(json!({"query":query,"variables":variables})),
                     kind == OperationType::Query,
@@ -160,43 +163,31 @@ impl GithubApiRequest {
         Ok(())
     }
 
-    pub(crate) fn execute(&self, auth: &HeaderValue, for_read: bool) -> Result<Option<Value>> {
+    pub(crate) async fn execute(&self, auth: &str, for_read: bool) -> Result<Option<Value>> {
         let (method, url, body, read) = self.prepare()?;
         ensure!(
             read == for_read,
             "GitHub API request does not match the command's method class"
         );
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let mut request = HttpRequest::new(method, url.as_str())
             .https_only(true)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .into();
-        let mut request = ureq::http::Request::builder()
-            .method(method)
-            .uri(url.as_str())
+            .redirects(RedirectPolicy::None)
+            .global_timeout(Duration::from_secs(30))
             .header("accept", "application/vnd.github+json")
             .header("user-agent", "Daat-Locus-GitHub-API")
             .header("authorization", auth);
-        let bytes = if let Some(body) = body {
-            request = request.header("content-type", "application/json");
-            serde_json::to_vec(&body)?
-        } else {
-            Vec::new()
-        };
-        let mut response = match agent.run(request.body(&bytes[..])?) {
+        if let Some(body) = body {
+            request = request.json_body(&body)?;
+        }
+        let (head, mut stream) = match http_port::send_streaming(request).await {
             Ok(response) => response,
             Err(_) => return Ok(None),
         };
-        let status = response.status().as_u16();
+        let status = head.status;
         // Only expose authorization scope names, never request credentials or
         // provider headers generally. A 403 may also mean rate limits or policy.
         let scopes = |name| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|h| h.to_str().ok())
+            head.header(name)
                 .filter(|s| s.len() <= 1024)
                 .map(str::to_owned)
         };
@@ -209,20 +200,38 @@ impl GithubApiRequest {
         } else {
             None
         };
-        let link = response
-            .headers()
-            .get("link")
-            .and_then(|h| h.to_str().ok())
+        let link = head
+            .header("link")
             .filter(|s| s.len() <= 2048)
             .map(str::to_owned);
         let mut data = Vec::new();
-        let complete = response
-            .body_mut()
-            .as_reader()
-            .take(MAX_RESULT as u64 + 1)
-            .read_to_end(&mut data)
-            .is_ok()
-            && data.len() <= MAX_RESULT;
+        let mut read_ok = true;
+        loop {
+            match stream.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = (MAX_RESULT + 1).saturating_sub(data.len());
+                    if chunk.len() >= remaining {
+                        data.extend_from_slice(&chunk[..remaining]);
+                        if data.len() > MAX_RESULT {
+                            stream.abort();
+                            break;
+                        }
+                    } else {
+                        data.extend_from_slice(&chunk);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) if err.kind == HttpErrorKind::BodyTooLarge => {
+                    read_ok = false;
+                    break;
+                }
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        let complete = read_ok && data.len() <= MAX_RESULT;
         let parsed = if complete {
             serde_json::from_slice::<Value>(&data).ok()
         } else {

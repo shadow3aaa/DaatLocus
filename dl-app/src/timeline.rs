@@ -144,9 +144,29 @@ fn summary(call: &TraceCall) -> (tessera_ui::Asset, String, String) {
     match call.alias.as_str() {
         "bash" => (
             outlined::TERMINAL_SVG,
-            I18N.text("tool-exec"),
+            I18N.text(if without_execution(call) {
+                "tool-exec-blocked"
+            } else {
+                "tool-exec"
+            }),
             text_arg(args, "cmd"),
         ),
+        "browser" => {
+            let action = text_arg(args, "action");
+            let url = text_arg(args, "url");
+            let detail = if !url.is_empty() {
+                if action.is_empty() {
+                    url
+                } else {
+                    format!("{action}: {url}")
+                }
+            } else if !action.is_empty() {
+                action
+            } else {
+                compact(args)
+            };
+            (outlined::LANGUAGE_SVG, I18N.text("tool-browser"), detail)
+        }
         "write_stdin" => {
             let chars = text_arg(args, "chars");
             if chars.is_empty() {

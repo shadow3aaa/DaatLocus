@@ -268,7 +268,12 @@ pub(crate) fn avatar_setting() {
     let picking = remember(|| false);
     let busy = picking.get();
 
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_family = "wasm"
+    ))]
     tessera_ui::launch(busy, async move {
         if busy {
             let result = pick_avatar(profile).await;
@@ -288,7 +293,13 @@ pub(crate) fn avatar_setting() {
         .children(move || {
             avatar_picker(
                 current.is_none(),
-                !busy && cfg!(any(windows, target_os = "linux", target_os = "macos")),
+                !busy
+                    && cfg!(any(
+                        windows,
+                        target_os = "linux",
+                        target_os = "macos",
+                        target_family = "wasm"
+                    )),
                 Callback::new(move || picking.set(true)),
             );
             flow_row()
@@ -469,10 +480,14 @@ fn avatar_picker(has_avatar: bool, enabled: bool, select: Callback) {
         });
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    target_os = "macos",
+    target_family = "wasm"
+))]
 async fn pick_avatar(profile: ProfileState) -> Result<(), &'static str> {
     use dl_backend::PreparedAvatar;
-    use std::{fs::File, io::BufReader};
 
     let mut picker = rfd::AsyncFileDialog::new()
         .set_title(I18N.text("profile-avatar-choose"))
@@ -483,12 +498,22 @@ async fn pick_avatar(profile: ProfileState) -> Result<(), &'static str> {
     let Some(file) = picker.pick_file().await else {
         return Ok(());
     };
-    let path = file.path().to_owned();
-    let avatar = tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
-        let file = File::open(path).map_err(|_| "profile-avatar-read-error")?;
-        PreparedAvatar::decode(BufReader::new(file)).map_err(|_| "profile-avatar-decode-error")
-    })
-    .await?;
+    #[cfg(not(target_family = "wasm"))]
+    let avatar = {
+        use std::{fs::File, io::BufReader};
+        let path = file.path().to_owned();
+        tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
+            let file = File::open(path).map_err(|_| "profile-avatar-read-error")?;
+            PreparedAvatar::decode(BufReader::new(file)).map_err(|_| "profile-avatar-decode-error")
+        })
+        .await?
+    };
+    #[cfg(target_family = "wasm")]
+    let avatar = {
+        let bytes = file.read().await;
+        PreparedAvatar::decode(std::io::Cursor::new(bytes))
+            .map_err(|_| "profile-avatar-decode-error")?
+    };
     profile
         .update(UserProfileUpdate {
             avatar: ProfileChange::Set(ProfileAvatar::Image(avatar)),

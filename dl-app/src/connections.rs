@@ -1,16 +1,17 @@
 //! Host-local Session connections: the backend keeps routes in memory only, so
 //! the app stores their settings in its data directory and the credentials in
-//! the system keychain, and reapplies both whenever the writer activates.
+//! the system keychain (or WebCrypto vault on WASM), and reapplies both whenever
+//! the writer activates.
 use anyhow::{Context, Result};
-use dl_backend::{Actor, Backend};
+use dl_backend::{Actor, Backend, DeviceSecretStore};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
+use tessera_ui::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const FILE: &str = "connections.json";
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const KEYCHAIN: &str = "DaatLocus";
 
 // Ignore retired connection fields in older files.
@@ -59,18 +60,45 @@ impl Secret {
     }
 }
 
+pub(crate) fn open_external_url(url: &str) -> Result<()> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        open::that_detached(url)?;
+        Ok(())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let window = web_sys::window().context("Browser window is unavailable")?;
+        window
+            .open_with_url_and_target(url, "_blank")
+            .map_err(|err| anyhow::anyhow!("Could not open URL in browser: {err:?}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn file() -> Result<Option<PathBuf>> {
     Ok(crate::host::data_dir()?.map(|dir| dir.join(FILE)))
 }
 
 pub(crate) fn load() -> Result<BTreeMap<Actor, SessionConnections>> {
-    let Some(path) = file()? else {
-        return Ok(BTreeMap::new());
-    };
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("Invalid connections.json"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error.into()),
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Some(path) = file()? else {
+            return Ok(BTreeMap::new());
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("Invalid connections.json"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        match dl_backend::web_vfs::read_config_file(FILE) {
+            Some(bytes) => serde_json::from_slice(&bytes).context("Invalid connections.json"),
+            None => Ok(BTreeMap::new()),
+        }
     }
 }
 
@@ -105,14 +133,259 @@ fn put_secret(core: Actor, kind: Secret, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(target_family = "wasm")]
+fn secret(core: Actor, kind: Secret) -> Result<Option<String>> {
+    let domain = match kind {
+        Secret::Mcp => crate::web_secrets::SecretDomain::Mcp,
+        Secret::Github => crate::web_secrets::SecretDomain::Github,
+    };
+    crate::web_secrets::get(domain, &account(core, kind))
+}
+
+#[cfg(target_family = "wasm")]
+fn put_secret(core: Actor, kind: Secret, value: Option<&str>) -> Result<()> {
+    let domain = match kind {
+        Secret::Mcp => crate::web_secrets::SecretDomain::Mcp,
+        Secret::Github => crate::web_secrets::SecretDomain::Github,
+    };
+    crate::web_secrets::put(domain, &account(core, kind), value)
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_family = "wasm"
+)))]
 fn secret(_: Actor, _: Secret) -> Result<Option<String>> {
     Ok(None)
 }
 
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_family = "wasm"
+)))]
 fn put_secret(_: Actor, _: Secret, _: Option<&str>) -> Result<()> {
     anyhow::bail!("No system keychain on this platform")
+}
+
+// ---------------------------------------------------------------- DeviceSecretStore
+
+fn encode_seed_hex(seed: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in seed {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_seed_hex(encoded: &str) -> Result<[u8; 32]> {
+    let trimmed = encoded.trim();
+    anyhow::ensure!(
+        trimmed.len() == 64,
+        "Device signing seed must be 64 hex characters"
+    );
+    let mut out = [0u8; 32];
+    for (idx, chunk) in trimmed.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (chunk[0] as char)
+            .to_digit(16)
+            .context("Invalid hex digit in device signing seed")?;
+        let lo = (chunk[1] as char)
+            .to_digit(16)
+            .context("Invalid hex digit in device signing seed")?;
+        out[idx] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct MemoryDeviceSecrets {
+    seed: Mutex<Option<[u8; 32]>>,
+}
+
+impl DeviceSecretStore for MemoryDeviceSecrets {
+    fn load_signing_seed(&self) -> Result<Option<[u8; 32]>> {
+        Ok(*self.seed.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn save_signing_seed(&self, seed: &[u8; 32]) -> Result<()> {
+        *self.seed.lock().unwrap_or_else(|e| e.into_inner()) = Some(*seed);
+        Ok(())
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn read_seed_file(path: &Path) -> Result<Option<[u8; 32]>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            if bytes.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                Ok(Some(out))
+            } else {
+                let text = String::from_utf8(bytes).context("Corrupt device key file")?;
+                Ok(Some(decode_seed_hex(&text)?))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_seed_file(path: &Path, seed: &[u8; 32]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let hex = encode_seed_hex(seed);
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(hex.as_bytes())?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, hex.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+struct DesktopDeviceSecrets {
+    account: String,
+    fallback_file: PathBuf,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+impl DesktopDeviceSecrets {
+    fn new(dir: PathBuf) -> Self {
+        // Derive a deterministic account slug per data directory so separate
+        // DL_DATA_DIR profiles never overwrite one another's Ed25519 identity.
+        let mut fnv: u64 = 0xcbf29ce484222325;
+        for &byte in dir.to_string_lossy().as_bytes() {
+            fnv ^= u64::from(byte);
+            fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+        Self {
+            account: format!("device-signing-seed-{fnv:016x}"),
+            fallback_file: dir.join("device_identity.key"),
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+impl DeviceSecretStore for DesktopDeviceSecrets {
+    fn load_signing_seed(&self) -> Result<Option<[u8; 32]>> {
+        if let Ok(entry) = keyring::Entry::new(KEYCHAIN, &self.account) {
+            match entry.get_password() {
+                Ok(saved) => return Ok(Some(decode_seed_hex(&saved)?)),
+                Err(keyring::Error::NoEntry) => return read_seed_file(&self.fallback_file),
+                Err(_) => {}
+            }
+        }
+        read_seed_file(&self.fallback_file)
+    }
+
+    fn save_signing_seed(&self, seed: &[u8; 32]) -> Result<()> {
+        let hex = encode_seed_hex(seed);
+        if let Ok(entry) = keyring::Entry::new(KEYCHAIN, &self.account)
+            && entry.set_password(&hex).is_ok()
+        {
+            return Ok(());
+        }
+        write_seed_file(&self.fallback_file, seed)
+    }
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_family = "wasm"
+)))]
+struct AndroidFileDeviceSecrets {
+    file: PathBuf,
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_family = "wasm"
+)))]
+impl DeviceSecretStore for AndroidFileDeviceSecrets {
+    fn load_signing_seed(&self) -> Result<Option<[u8; 32]>> {
+        read_seed_file(&self.file)
+    }
+
+    fn save_signing_seed(&self, seed: &[u8; 32]) -> Result<()> {
+        write_seed_file(&self.file, seed)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+struct WebDeviceSecrets;
+
+#[cfg(target_family = "wasm")]
+impl DeviceSecretStore for WebDeviceSecrets {
+    fn load_signing_seed(&self) -> Result<Option<[u8; 32]>> {
+        match crate::web_secrets::device_secret("local-signing-seed")? {
+            Some(saved) => Ok(Some(decode_seed_hex(&saved)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn save_signing_seed(&self, seed: &[u8; 32]) -> Result<()> {
+        let hex = encode_seed_hex(seed);
+        crate::web_secrets::set_device_secret("local-signing-seed", Some(&hex))
+    }
+}
+
+pub(crate) fn device_secret_store(
+    data_dir: Option<PathBuf>,
+    in_memory: bool,
+) -> Box<dyn DeviceSecretStore> {
+    if in_memory {
+        return Box::new(MemoryDeviceSecrets::default());
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = data_dir;
+        Box::new(WebDeviceSecrets)
+    }
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        match data_dir {
+            Some(dir) => Box::new(DesktopDeviceSecrets::new(dir)),
+            None => Box::new(MemoryDeviceSecrets::default()),
+        }
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_family = "wasm"
+    )))]
+    {
+        match data_dir {
+            Some(dir) => Box::new(AndroidFileDeviceSecrets {
+                file: dir.join("device_identity.key"),
+            }),
+            None => Box::new(MemoryDeviceSecrets::default()),
+        }
+    }
 }
 
 /// A secret field left empty keeps the stored value; `Some("")` is not used.
@@ -240,25 +513,6 @@ pub(crate) fn github_login() -> Option<String> {
         .and_then(|auth| auth.login)
 }
 
-pub(crate) fn identify_github(mut auth: GithubAuthorization) -> Result<GithubAuthorization> {
-    let user: serde_json::Value = github_client()
-        .get("https://api.github.com/user")
-        .header("accept", "application/vnd.github+json")
-        .header("user-agent", "Daat-Locus")
-        .header("authorization", format!("Bearer {}", auth.token))
-        .call()?
-        .body_mut()
-        .read_json()?;
-    auth.login = Some(
-        user["login"]
-            .as_str()
-            .filter(|login| !login.is_empty())
-            .context("GitHub did not return an account")?
-            .to_owned(),
-    );
-    Ok(auth)
-}
-
 /// Replace the keychain credential and rebind active routes to it immediately.
 pub(crate) fn set_github_authorization(
     backend: &mut Backend,
@@ -281,6 +535,7 @@ pub(crate) fn set_github_authorization(
 }
 
 /// GitHub OAuth device-code sign-in, with no browser callback or app installation.
+#[allow(dead_code)]
 pub(crate) struct DeviceCode {
     pub user_code: String,
     device_code: String,
@@ -288,6 +543,22 @@ pub(crate) struct DeviceCode {
     deadline: Instant,
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct GithubRefresh {
+    previous: GithubAuthorization,
+    next: Option<GithubAuthorization>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn apply_github_refresh(backend: &mut Backend, refresh: GithubRefresh) -> Result<()> {
+    // A sign-out or a new sign-in while the request was running wins.
+    if github_authorization()?.as_ref() == Some(&refresh.previous) {
+        set_github_authorization(backend, refresh.next.as_ref())?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn github_client() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
@@ -296,6 +567,7 @@ fn github_client() -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn github_login_request(path: &'static str, form: &[(&str, &str)]) -> Result<serde_json::Value> {
     Ok(github_client()
         .post(path)
@@ -305,6 +577,7 @@ fn github_login_request(path: &'static str, form: &[(&str, &str)]) -> Result<ser
         .read_json()?)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn github_token_response(body: &serde_json::Value) -> Result<GithubAuthorization> {
     let token = body["access_token"]
         .as_str()
@@ -335,13 +608,29 @@ fn github_token_response(body: &serde_json::Value) -> Result<GithubAuthorization
     })
 }
 
-pub(crate) struct GithubRefresh {
-    previous: GithubAuthorization,
-    next: Option<GithubAuthorization>,
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn identify_github(mut auth: GithubAuthorization) -> Result<GithubAuthorization> {
+    let user: serde_json::Value = github_client()
+        .get("https://api.github.com/user")
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", "Daat-Locus")
+        .header("authorization", format!("Bearer {}", auth.token))
+        .call()?
+        .body_mut()
+        .read_json()?;
+    auth.login = Some(
+        user["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .context("GitHub did not return an account")?
+            .to_owned(),
+    );
+    Ok(auth)
 }
 
 /// Run off the backend thread. Refresh shortly before expiry; a transient
 /// error leaves the current credential in place for a later attempt.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn refresh_github_token() -> Result<Option<GithubRefresh>> {
     let Some(previous) = github_authorization()? else {
         return Ok(None);
@@ -373,14 +662,7 @@ pub(crate) fn refresh_github_token() -> Result<Option<GithubRefresh>> {
     Ok(Some(GithubRefresh { previous, next }))
 }
 
-pub(crate) fn apply_github_refresh(backend: &mut Backend, refresh: GithubRefresh) -> Result<()> {
-    // A sign-out or a new sign-in while the request was running wins.
-    if github_authorization()?.as_ref() == Some(&refresh.previous) {
-        set_github_authorization(backend, refresh.next.as_ref())?;
-    }
-    Ok(())
-}
-
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn github_device_start() -> Result<DeviceCode> {
     let started = Instant::now();
     // GitHub presents these scopes for consent. Existing OAuth tokens retain
@@ -415,6 +697,7 @@ pub(crate) fn github_device_start() -> Result<DeviceCode> {
 
 /// Wait for authorization off the UI thread. The caller commits the result
 /// only while the sign-in flow is still active.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn github_device_wait(
     code: &DeviceCode,
     keep_waiting: impl Fn() -> bool,
@@ -456,4 +739,22 @@ pub(crate) fn github_device_wait(
             None => anyhow::bail!("GitHub sign-in failed"),
         }
     }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn identify_github(_auth: GithubAuthorization) -> Result<GithubAuthorization> {
+    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn github_device_start() -> Result<DeviceCode> {
+    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn github_device_wait(
+    _code: &DeviceCode,
+    _keep_waiting: impl Fn() -> bool,
+) -> Result<GithubAuthorization> {
+    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
 }

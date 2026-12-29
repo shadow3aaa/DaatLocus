@@ -1,10 +1,10 @@
 //! Owner-created GitHub event subscriptions, independent of chat operations.
 use super::{Account, Binding, Ingress, PUBLIC_API, fetch, live, resolve_slug, valid_slug};
-use crate::{Actor, agent_routing::Channel, store::Store, timer::utc_ms};
+use crate::{Actor, agent_routing::Channel, spawn_port, store::Store, timer::utc_ms};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::{sync::mpsc, thread};
+use std::sync::mpsc;
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS github_event_tasks(
  id INTEGER PRIMARY KEY AUTOINCREMENT, core INTEGER NOT NULL, settings TEXT NOT NULL,
@@ -243,51 +243,51 @@ impl Runner {
         let interval = settings.interval_minutes;
         let token = account.token.clone();
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("dl-github-event-task".into())
-            .spawn(move || {
-                let _ = tx.send((|| {
-                    let repository = resolve_slug(&token, &settings.repository)?;
-                    let binding = Binding {
-                        core,
-                        connection: id,
-                        instance: 1,
-                        repository,
-                        api: url::Url::parse(PUBLIC_API)?,
+        spawn_port::spawn_future("dl-github-event-task", async move {
+            let result = async {
+                let repository = resolve_slug(&token, &settings.repository).await?;
+                let binding = Binding {
+                    core,
+                    connection: id,
+                    instance: 1,
+                    repository,
+                    api: url::Url::parse(PUBLIC_API)?,
+                };
+                let mut page = fetch(binding, Some(token), page).await?;
+                let mut past_boundary = false;
+                page.events.retain_mut(|event| {
+                    let Ok(body) =
+                        serde_json::from_str::<serde_json::Value>(&event.trigger.content)
+                    else {
+                        return false;
                     };
-                    let mut page = fetch(binding, Some(token), page)?;
-                    let mut past_boundary = false;
-                    page.events.retain_mut(|event| {
-                        let Ok(body) =
-                            serde_json::from_str::<serde_json::Value>(&event.trigger.content)
-                        else {
-                            return false;
-                        };
-                        if body["updated_at"]
-                            .as_str()
-                            .is_none_or(|date| date <= since.as_str())
-                        {
-                            past_boundary = true;
-                            return false;
-                        }
-                        let state = body["state"].as_str();
-                        if !match settings.filter {
-                            GithubPullFilter::All => matches!(state, Some("open" | "closed")),
-                            GithubPullFilter::Open => state == Some("open"),
-                            GithubPullFilter::Closed => state == Some("closed"),
-                        } {
-                            return false;
-                        }
-                        event.trigger.source_id = "github-automation".into();
-                        event.trigger.channel = Channel::Conversation;
-                        if !settings.message.is_empty() {
-                            event.trigger.content.clone_from(&settings.message);
-                        }
-                        true
-                    });
-                    Ok((page.events, if past_boundary { None } else { page.next }))
-                })());
-            })?;
+                    if body["updated_at"]
+                        .as_str()
+                        .is_none_or(|date| date <= since.as_str())
+                    {
+                        past_boundary = true;
+                        return false;
+                    }
+                    let state = body["state"].as_str();
+                    if !match settings.filter {
+                        GithubPullFilter::All => matches!(state, Some("open" | "closed")),
+                        GithubPullFilter::Open => state == Some("open"),
+                        GithubPullFilter::Closed => state == Some("closed"),
+                    } {
+                        return false;
+                    }
+                    event.trigger.source_id = "github-automation".into();
+                    event.trigger.channel = Channel::Conversation;
+                    if !settings.message.is_empty() {
+                        event.trigger.content.clone_from(&settings.message);
+                    }
+                    true
+                });
+                Ok((page.events, if past_boundary { None } else { page.next }))
+            }
+            .await;
+            let _ = tx.send(result);
+        })?;
         self.pending = Some(Ticket {
             id,
             core,

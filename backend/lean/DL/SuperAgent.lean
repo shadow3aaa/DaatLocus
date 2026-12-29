@@ -5,7 +5,6 @@ import DL.AgentIdle
 import DL.AgentIdleDispatch
 import DL.AgentTeam
 import DL.AgentNativeNote
-import DL.AgentNativePermission
 import DL.AgentNativeRead
 import DL.AgentNativeTerminal
 import DL.AgentNativeDelegate
@@ -22,8 +21,9 @@ import DL.AgentGithubRead
 import DL.AgentGithubWrite
 import DL.AgentWebFetch
 import DL.AgentWebSearch
-import DL.AgentPermission
-import DL.AgentAutoReview
+import DL.CommandMemory
+import DL.CommandReview
+import DL.AgentBrowser
 import DL.AgentWorkerDeletion
 import DL.AgentTimer
 
@@ -35,7 +35,7 @@ namespace DL.SuperAgent
     Provider binding; F07 issue and receipt; F08 MCP; F09 stop and async receipt;
     F10 Trigger identity; F11 Gate; F12 Assessment; F13 direct mailbox delivery;
     F14 GitHub; F15 speculative effects; F16 batches; F17 preemption and stop;
-    F18 notifications; F19 persistent scoped grants; F20 explicit review;
+    F18 notifications; F19 command memory; F20 command review; F21 built-in browser;
     This is a backend specification, not evidence that a Rust port or an
     external provider has been connected. -/
 structure Contract : Prop where
@@ -44,7 +44,6 @@ structure Contract : Prop where
   trace : AgentTrace.Contract
   team : AgentTeam.Contract
   nativeNote : AgentNativeNote.Contract
-  nativePermission : AgentNativePermission.Contract
   nativeRead : AgentNativeRead.Contract
   nativeTerminal : AgentNativeTerminal.Contract
   nativeDelegate : AgentNativeDelegate.Contract
@@ -62,8 +61,9 @@ structure Contract : Prop where
   channel : Thread.Channel.Contract
   dispatchOutbox : AgentDispatchOutbox.Contract
   noticeOutbox : AgentNoticeOutbox.Contract
-  permission : AgentPermission.Contract
-  autoReview : AgentAutoReview.Contract
+  commandMemory : CommandMemory.Contract
+  commandReview : CommandReview.Contract
+  browser : AgentBrowser.Contract
   workerDeletion : AgentWorkerDeletion.Contract
   tools : AgentTool.Contract
   bashTools : AgentTool.Bash.Contract
@@ -77,6 +77,6 @@ structure Contract : Prop where
   githubWrite : AgentGithubWrite.Contract
   webFetch : AgentWebFetch.Contract
   webSearch : AgentWebSearch.Contract
-  terminal : ∀ port, Sandbox.FeatureSpec port → CommandRuntime.FeatureSpec → Terminal.FeatureSpec port
+  terminal : CommandRuntime.FeatureSpec → Terminal.FeatureSpec
 
 end DL.SuperAgent

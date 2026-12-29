@@ -2,9 +2,9 @@
 //! gateway only serves its free tier to requests shaped like the official CLI.
 //! The identity is a provider preset, not a per-model option.
 use crate::header_template::{self, Context};
+use crate::time_port::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const AGENT: &str = "opencode/1.18.34 ai-sdk/provider-utils/4.0.40 runtime/bun/1.3.14";
 

@@ -2,14 +2,16 @@
 //! protocol evidence determines the result; response previews are inert text.
 use crate::{
     Model, Provider,
-    provider_auth::{OAuthBinding, ProviderWire, copilot_transport, resolve_probe_auth},
+    http_port::{self, HttpErrorKind, HttpRequest, RedirectPolicy},
+    provider_auth::{OAuthBinding, ProviderWire, copilot_transport, resolve_probe_auth_async},
+    time_port::Duration,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{io::Read, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 const TOOL: &str = "dl_connection_probe";
-const LIMIT: u64 = 256 * 1024;
+const LIMIT: usize = 256 * 1024;
 const BODY_PREVIEW_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,20 +65,43 @@ impl ProviderProbe {
         }
     }
 
-    /// Run the checks without saving anything. A false return from the
-    /// observer cancels subsequent requests; the current request is bounded.
-    pub fn run(self, publish: impl FnMut(ProbeCheck, ProbeStatus) -> bool) {
-        run(
+    /// Run the checks asynchronously without saving anything. A false return from
+    /// the observer cancels subsequent requests; the current request is bounded.
+    pub async fn run_async(self, publish: impl FnMut(ProbeCheck, ProbeStatus) -> bool) {
+        run_async(
             &self.provider,
             self.oauth.as_ref(),
             &self.model,
             self.session.as_deref(),
             publish,
-        );
+        )
+        .await;
+    }
+
+    /// Synchronous wrapper for native worker threads.
+    pub fn run(self, publish: impl FnMut(ProbeCheck, ProbeStatus) -> bool) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::spawn_port::block_on_native(self.run_async(publish));
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut publish = publish;
+            for check in ProbeCheck::ALL {
+                let status = ProbeStatus::Failed {
+                    reason: "Synchronous provider probing is unavailable on WASM; use run_async"
+                        .into(),
+                    response: None,
+                };
+                if !publish(check, status) {
+                    break;
+                }
+            }
+        }
     }
 }
 
-fn run(
+async fn run_async(
     provider: &Provider,
     oauth: Option<&OAuthBinding>,
     model: &Model,
@@ -109,28 +134,22 @@ fn run(
         .map(|(_, value)| value)
         .collect();
     secrets.extend(query_values.iter().map(|value| value.as_ref()));
-    let mut auth = None;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(12)))
-        .max_redirects(0)
-        .user_agent(ureq::config::AutoHeaderValue::None)
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let mut auth: Option<Result<crate::ResolvedAuth>> = None;
     for check in ProbeCheck::ALL {
         let status = if codex && check == ProbeCheck::Plain {
             ProbeStatus::Unsupported
         } else {
             let mut detail = None;
             let mut request_secrets = secrets.clone();
-            let result = (|| -> Result<ProbeResponse> {
+            if auth.is_none() && !model_id.trim().is_empty() && extras.is_ok() {
+                auth = Some(resolve_probe_auth_async(provider, oauth).await);
+            }
+            let result = async {
                 ensure!(!model_id.trim().is_empty(), "No model ID is configured");
                 let extras = extras.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                 let auth = auth
-                    .get_or_insert_with(|| {
-                        let auth = resolve_probe_auth(provider, oauth)?;
-                        Ok::<_, anyhow::Error>(auth)
-                    })
+                    .as_ref()
+                    .expect("auth initialized")
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("Authorization: {e:#}"))?;
                 let streamed = codex || check == ProbeCheck::Stream;
@@ -142,7 +161,9 @@ fn run(
                 } else {
                     std::borrow::Cow::Borrowed(endpoint.as_str())
                 };
-                let mut req = agent.post(transport.as_ref());
+                let mut req = HttpRequest::post(transport.as_ref())
+                    .redirects(RedirectPolicy::None)
+                    .global_timeout(Duration::from_secs(12));
                 if let Some((name, value)) = crate::provider_auth::inference_auth_header(
                     provider.kind(),
                     auth.token.as_deref(),
@@ -185,43 +206,68 @@ fn run(
                 let mut body = payload(wire, model_id, check, streamed);
                 crate::model_request::apply_generation_options(&mut body, model, wire);
                 extras.extend_body(&mut body, &context)?;
-                // Used only within this request and its sanitized report.
-                let mut response = req.send_json(body)?;
-                let status = response.status();
+                let req = req.json_body(&body)?;
+                let (head, mut stream) = http_port::send_streaming(req).await?;
+                let status_code = head.status;
                 let mut bytes = Vec::new();
-                let read = response
-                    .body_mut()
-                    .as_reader()
-                    .take(LIMIT + 1)
-                    .read_to_end(&mut bytes);
-                let over_limit = bytes.len() as u64 > LIMIT;
-                let body = String::from_utf8_lossy(&bytes);
+                let mut over_limit = false;
+                let mut read_err = None;
+                loop {
+                    match stream.next_chunk().await {
+                        Ok(Some(chunk)) => {
+                            let remaining = (LIMIT + 1).saturating_sub(bytes.len());
+                            if chunk.len() >= remaining {
+                                bytes.extend_from_slice(&chunk[..remaining]);
+                                if bytes.len() > LIMIT {
+                                    over_limit = true;
+                                    stream.abort();
+                                    break;
+                                }
+                            } else {
+                                bytes.extend_from_slice(&chunk);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) if err.kind == HttpErrorKind::BodyTooLarge => {
+                            over_limit = true;
+                            break;
+                        }
+                        Err(err) => {
+                            read_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let body_str = String::from_utf8_lossy(&bytes);
                 let mut response_secrets = request_secrets.clone();
                 response_secrets.extend(auth.token.as_deref());
                 response_secrets.extend(auth.headers.iter().filter_map(|(name, value)| {
                     (name == crate::provider_auth::CODEX_ACCOUNT_HEADER).then_some(value.as_str())
                 }));
                 let response = response_detail(
-                    status.as_u16(),
-                    &body,
-                    read.is_err() || over_limit,
+                    status_code,
+                    &body_str,
+                    read_err.is_some() || over_limit,
                     &response_secrets,
                 );
                 detail = Some(response.clone());
-                ensure!(status.is_success(), "HTTP {status}");
-                read?;
+                ensure!(head.is_success(), "HTTP {}", status_code);
+                if let Some(err) = read_err {
+                    return Err(err.into());
+                }
                 ensure!(!over_limit, "Response exceeded the {LIMIT}-byte limit");
-                let body = std::str::from_utf8(&bytes)?;
+                let body_str = std::str::from_utf8(&bytes)?;
                 let evidence = if streamed {
-                    sse(wire, body)?
+                    sse(wire, body_str)?
                 } else {
-                    let value = serde_json::from_str(body)?;
+                    let value = serde_json::from_str(body_str)?;
                     provider_error(&value)?;
                     json_evidence(wire, &value)
                 };
                 require_evidence(check, streamed, evidence)?;
                 Ok(response)
-            })();
+            }
+            .await;
             match result {
                 Ok(response) => ProbeStatus::Passed(response),
                 Err(error) => {
@@ -277,21 +323,12 @@ fn response_detail(status: u16, raw: &str, incomplete: bool, secrets: &[&str]) -
     }
 }
 
-pub(crate) fn http_error(response: &mut ureq::http::Response<ureq::Body>) -> anyhow::Error {
-    let status = response.status();
-    let mut bytes = Vec::new();
-    let read = response
-        .body_mut()
-        .as_reader()
-        .take(LIMIT)
-        .read_to_end(&mut bytes);
-    let raw = String::from_utf8_lossy(&bytes);
+pub(crate) fn http_error(status: u16, bytes: &[u8]) -> anyhow::Error {
+    let slice = &bytes[..bytes.len().min(LIMIT)];
+    let raw = String::from_utf8_lossy(slice);
     let raw = raw.trim();
     if raw.is_empty() {
-        match read {
-            Ok(_) => anyhow::anyhow!("HTTP {status}"),
-            Err(error) => anyhow::anyhow!("HTTP {status}: {error}"),
-        }
+        anyhow::anyhow!("HTTP {status}")
     } else {
         let value = serde_json::from_str::<Value>(raw).ok();
         let detail = value.as_ref().and_then(error_message).unwrap_or(raw);

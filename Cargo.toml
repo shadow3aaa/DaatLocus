@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/daat-locus-sandbox", "crates/tessera-markdown"]
+members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/tessera-markdown"]
 
 [workspace.dependencies]
 cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
@@ -11,6 +11,11 @@ tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "220
 tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
 tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
 tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
+tessera-webview = { git = "https://github.com/tessera-ui/tessera-webview", rev = "5adc1f6f1bc1c38eca7df6abbee44d049c87caff" }
+
+[patch.crates-io]
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
 tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
 
 [profile.dev]

@@ -1,4 +1,4 @@
-import DL.AgentPermission
+import DL.CommandReview
 import DL.AgentMailbox
 
 namespace DL.AgentWorkerDeletion
@@ -6,13 +6,14 @@ namespace DL.AgentWorkerDeletion
 open AgentTool (Owner)
 
 /-- Authority is projected from the Actor history and the durable tombstone
-    table. History and the highest allocated Actor ID are never erased. -/
+    table. History, Session/Project CommandMemory, and the highest allocated
+    Actor ID are never erased when a Worker retires. -/
 structure State where
   directory : Thread.Directory
   history : Runtime.State
   retired : Actor → Option Actor
   highest : Nat
-  reviews : AgentPermission.State
+  reviews : CommandReview.State
   mailbox : AgentMailbox.State
 
 def workerCore (s : State) (w : Actor) : Option Actor :=
@@ -44,14 +45,10 @@ def clearedMailbox (m : AgentMailbox.State) (o : Owner) : AgentMailbox.State :=
     receipts := fun t => if t.slot = slot then none else m.receipts t }
 
 def apply (s : State) (o : Owner) (after : Runtime.State) : State :=
-  {s with
+  { s with
     history := after
     retired := Thread.put s.retired o.worker (some o.session)
-    reviews := { s.reviews with
-      history := after
-      granted := s.reviews.granted.filter fun g => g.owner != o
-      pending := s.reviews.pending.filter fun a => a.grant.owner != o
-      audit := s.reviews.audit.filter fun a => a.1.grant.owner != o }
+    reviews := CommandReview.removeWorker s.reviews o
     mailbox := clearedMailbox s.mailbox o }
 
 inductive Stage (dev : Runtime.Device) (s : State) (o : Owner) : State → Prop where
@@ -60,11 +57,6 @@ inductive Stage (dev : Runtime.Device) (s : State) (o : Owner) : State → Prop 
     (∀ r, r.core = o.session → Runtime.assigned after r = some o.worker → ¬ Runtime.live after r) →
     Runtime.active after o.worker = none → Stage dev s o (apply s o after)
 
-/-- All grants, requests, mailbox subscriptions/deliveries/claims/receipts,
-    tombstone, cancellation facts and feed index publish together. SQLite's
-    single-writer transaction provides visibility; restart reuses the saved
-    tombstone and reconstructs authority from that projection. No receipt for
-    an already sent effect is synthesized by deletion. -/
 def commit (old staged : State) (ok : Bool) : State := if ok then staged else old
 
 structure SQLitePort where
@@ -77,9 +69,6 @@ structure SQLiteAssumptions (p : SQLitePort) : Prop where
 def callback (s : State) (o : Owner) (generation captured : Nat) (actorGuard : Bool) : Bool :=
   member s o && generation == captured && actorGuard
 
-def canIssue (s : State) (cap : AgentPermission.Grant → Bool) (g : AgentPermission.Grant)
-    (actorGuard : Bool) : Bool := AgentPermission.authorize (member s) cap s.reviews g actorGuard
-
 theorem cleanupReach {dev o before after} (h : Cleanup dev o before after)
     (ready : Reach (Runtime.model dev) before) : Reach (Runtime.model dev) after := by
   induction h with
@@ -90,16 +79,15 @@ theorem cleanupReach {dev o before after} (h : Cleanup dev o before after)
 structure Contract : Prop where
   deletion : ∀ dev s o out, Stage dev s o out →
     commit s out false = s ∧ commit s out true = out ∧
-    (∀ g ∈ out.reviews.granted, g.owner ≠ o) ∧
-    (∀ a ∈ out.reviews.pending, a.grant.owner ≠ o) ∧
-    (∀ a ∈ out.reviews.audit, a.1.grant.owner ≠ o) ∧
+    out.reviews.memory = s.reviews.memory ∧
+    (∀ r ∈ out.reviews.rows, r.owner = o → CommandReview.isUndispatchedPending r.phase = false) ∧
     out.mailbox.claims (o.session, o.worker) = none ∧
     (∀ thread msg, out.mailbox.threads.pending (((o.session, thread), o.worker), msg) = false) ∧
     (∀ t : AgentMailbox.Target, t.slot = (o.session, o.worker) → out.mailbox.receipts t = none) ∧
     (∀ r, r.core = o.session → Runtime.assigned out.history r = some o.worker → ¬ Runtime.live out.history r) ∧
     Runtime.active out.history o.worker = none ∧
     (∀ gen captured actorGuard, callback out o gen captured actorGuard = false) ∧
-    (∀ cap g actorGuard, g.owner = o → canIssue out cap g actorGuard = false) ∧ ¬ fresh out o.worker
+    ¬ fresh out o.worker
   unrelated : ∀ dev s o out, Stage dev s o out →
     ∀ other, other.worker ≠ o.worker → member out other = member s other
   restoredFence : ∀ s o, s.retired o.worker = some o.session →
@@ -113,17 +101,14 @@ theorem verified : Contract := by
   · intro dev s o out h
     cases h with
     | delete _ _ _ bound _ cancelled released =>
-      refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, cancelled, released, ?_, ?_, ?_⟩
-      · intro g mem; simpa [apply] using (List.mem_filter.mp mem).2
-      · intro a mem; simpa [apply] using (List.mem_filter.mp mem).2
-      · intro a mem; simpa [apply] using (List.mem_filter.mp mem).2
+      refine ⟨rfl, rfl, ?_, ?_, ?_, ?_, ?_, cancelled, released, ?_, ?_⟩
+      · exact CommandReview.verified.workerRemovalPreservesMemory s.reviews o
+      · intro r hMem hOwn
+        exact CommandReview.verified.workerRemovalClearsPending s.reviews o r hMem hOwn
       · simp [apply, clearedMailbox, Thread.put]
       · intro thread msg; simp [apply, clearedMailbox]
       · intro t same; simp [apply, clearedMailbox, same]
       · intros; simp [callback, member, workerCore, apply, Thread.put]
-      · intro cap g guard own
-        simp [canIssue, AgentPermission.authorize, AgentPermission.permitted, AgentPermission.admissible,
-          own, member, workerCore, apply, Thread.put]
       · simp [fresh, apply, Thread.put]
   · intro dev s o out h other ne
     cases h

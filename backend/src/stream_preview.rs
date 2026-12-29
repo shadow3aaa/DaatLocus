@@ -92,6 +92,7 @@ impl Previews {
 }
 
 /// Appends one attempt's assistant text and reasoning deltas separately.
+#[derive(Clone)]
 pub(crate) struct Sink {
     shared: Shared,
     key: Key,

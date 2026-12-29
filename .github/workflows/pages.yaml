@@ -1,0 +1,68 @@
+name: Deploy Web Client to GitHub Pages
+
+on:
+  push:
+    branches: [dl-next, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,i686-unknown-linux-musl
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli, Binaryen, and Zstandard
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen zstd
+          WB_VER=$(python3 -c '
+          import pathlib, tomllib
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          print(next(p["version"] for p in lock["package"] if p["name"] == "wasm-bindgen"))
+          ')
+          echo "Resolved wasm-bindgen version: $WB_VER"
+          BIN_DIR="$RUNNER_TEMP/wb-bin"
+          mkdir -p "$BIN_DIR"
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz"
+          if curl -fsSL "$URL" | tar -xz -C "$BIN_DIR" --strip-components=1; then
+            echo "$BIN_DIR" >> "$GITHUB_PATH"
+          else
+            cargo install wasm-bindgen-cli --version "$WB_VER" --locked
+          fi
+      - name: Build DaatLocus Web bundle and warm v86 Linux snapshot
+        run: python3 dl-app/web/prepare.py --build-wasm
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: target/web-runtime/site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

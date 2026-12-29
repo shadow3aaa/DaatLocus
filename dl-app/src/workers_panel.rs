@@ -91,7 +91,7 @@ fn phase_label(phase: &Phase) -> String {
         Phase::Waiting(reason) => match reason.as_str() {
             "child" | "team" => "activity-worker-waiting-workers",
             "device" => "activity-worker-waiting-tool",
-            "permission-review" => "activity-worker-waiting-permission",
+            "command-review" | "permission-review" => "activity-worker-waiting-command-review",
             _ => "activity-worker-waiting",
         },
         Phase::Finished(Outcome::Success(_)) => "worker-succeeded",
@@ -363,7 +363,7 @@ fn worker_detail(
             return;
         }
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            tessera_ui::sleep(std::time::Duration::from_secs(1)).await;
             retry_tick.with_mut(|n| *n = n.wrapping_add(1));
         }
     });
@@ -447,7 +447,8 @@ fn worker_detail(
                                 .style(label_large)
                                 .color(primary);
                             spacer().modifier(Modifier::new().height(Dp(4.0)));
-                            crate::conversation::message_markdown(body.text.as_str().into());
+                            crate::conversation::message_markdown(body.text.as_str().into())
+                                .session(core);
                         }
                         Phase::Finished(Outcome::Failure(reason)) => {
                             spacer().modifier(Modifier::new().height(Dp(16.0)));

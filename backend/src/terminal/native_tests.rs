@@ -1,80 +1,40 @@
-use super::*;
-use crate::{Body, Event, SessionBinding, kernel::Turn, store::Store};
-use std::fs;
+use super::process::{Child, Exit, Invocation, Transport};
+use daat_locus_bash::CommandPath;
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
-const CORE: crate::Actor = 1;
+const BURST_CHUNK: usize = 16 * 1024;
 
-#[test]
-#[ignore = "requires the platform sandbox and a built DL_TEST_BASH_IMAGE"]
-fn tool_port_write_is_scoped_to_one_sandbox_launch() {
-    // AgentTool.Bash.Platform.isolated: exercise the native launcher with the
-    // precise file grant. A launch without it must not append to this port.
-    let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE").expect("Set DL_TEST_BASH_IMAGE");
-    let command_root = tempfile::tempdir().unwrap();
-    let bundle = CommandPath::install(command_root.path(), &fs::read(bash_image).unwrap()).unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let private = tempfile::tempdir().unwrap();
-    let input = private.path().join("requests");
-    let output = private.path().join("responses");
-    fs::write(&input, "").unwrap();
-    fs::write(&output, "").unwrap();
-    let quote = |path: &Path| {
-        format!(
-            "'{}'",
-            path.display()
-                .to_string()
-                .replace('\\', "/")
-                .replace('\'', "'\\''")
-        )
-    };
-    let invoke = |write_port: bool, target: &Path| {
-        let policy = sandbox::Policy {
-            grants: if write_port {
-                vec![sandbox::Grant {
-                    path: input.clone(),
-                    access: sandbox::Access::Write,
-                }]
-            } else {
-                Vec::new()
-            },
-            host_reads: true,
-            ..Default::default()
-        };
-        let mut process = sandbox::Child::spawn(
-            &policy,
-            sandbox::Invocation {
-                executable: bundle.shell().canonicalize().unwrap(),
-                directory: workspace.path().canonicalize().unwrap(),
-                args: CommandPath::command_args(
-                    format!("printf marker >> {}", quote(target)),
-                    true,
-                ),
-            },
-        )
-        .unwrap();
-        observe(|| process.poll().unwrap()).success()
-    };
-    assert!(!invoke(false, &input));
-    assert!(!invoke(true, &output));
-    assert!(invoke(true, &input));
-    assert_eq!(fs::read_to_string(input).unwrap(), "marker");
-    assert!(fs::read_to_string(output).unwrap().is_empty());
-}
-
-// Use a freshly built dl-bash artifact. Explicit native runs fail rather than
-// passing silently on hosts without the required sandbox or command image.
-struct Fixture {
-    terminal: Terminal,
-    store: Store,
-    request: Request,
-    turn: Turn,
-    serial: u64,
+struct DirectFixture {
+    bundle: CommandPath,
     work: PathBuf,
     _root: tempfile::TempDir,
 }
 
-impl Fixture {
+struct RunningWorkload {
+    child: Child,
+    bridged: bool,
+    output: Arc<Mutex<Vec<u8>>>,
+    broker_state: Arc<Mutex<BrokerObservation>>,
+    readers: Vec<thread::JoinHandle<std::io::Result<()>>>,
+    stdin: Option<super::process::Input>,
+}
+
+#[derive(Default)]
+struct BrokerObservation {
+    started: bool,
+    exit: Option<Exit>,
+    drained: bool,
+}
+
+impl DirectFixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let work = root.path().join("project");
@@ -84,156 +44,195 @@ impl Fixture {
         fs::write(root.path().join("outside.txt"), "outside-fixture\n").unwrap();
         let bash_image = std::env::var_os("DL_TEST_BASH_IMAGE")
             .expect("Set DL_TEST_BASH_IMAGE to a freshly built dl-bash executable");
-        let mut store = Store::memory(crate::WelcomeText::default()).unwrap();
-        store.activate().unwrap();
-        store
-            .configure_terminal(TerminalOptions {
-                bash_image: std::fs::read(bash_image).unwrap().leak(),
-                command_root: root.path().join("command-runtime"),
-                runtime_reads: runtime_reads(),
-                general_root: root.path().join("general"),
-                skill_root: root.path().join("skills"),
-            })
-            .unwrap();
-        let g = store.generation;
-        let body = Body::from("Observe the native terminal boundary".to_owned());
-        store
-            .dispatch(
-                g,
-                Event::CreateProject(
-                    1,
-                    "Native terminal fixture".into(),
-                    work.to_str().unwrap().into(),
-                ),
-            )
-            .unwrap();
-        store
-            .dispatch(g, Event::MoveSession(CORE, SessionBinding::Folder(1)))
-            .unwrap();
-        let parent = Request::root(CORE, store.kernel.length);
-        store
-            .dispatch(
-                g,
-                Event::Accept(CORE, parent.key, body.clone(), parent.clone()),
-            )
-            .unwrap();
-        store.dispatch(g, Event::Tick(CORE)).unwrap();
-        let src = store.kernel.queues[&CORE].active.unwrap();
-        let worker = store.kernel.highest + 1;
-        store.dispatch(g, Event::Spawn(CORE, worker)).unwrap();
-        let request = parent.child(0);
-        store
-            .dispatch(
-                g,
-                Event::Delegate(parent, request.clone(), worker, body, src),
-            )
-            .unwrap();
-        store.dispatch(g, Event::Tick(worker)).unwrap();
-        let turn = store.kernel.queues[&worker].active.unwrap();
+        let bundle = CommandPath::install(
+            &root.path().join("command-runtime"),
+            &fs::read(bash_image).unwrap(),
+        )
+        .unwrap();
         Self {
-            terminal: Terminal::default(),
-            store,
-            request,
-            turn,
-            serial: 0,
-            work,
+            bundle,
+            work: work.canonicalize().unwrap(),
             _root: root,
         }
     }
 
-    fn call(&mut self, name: &str, arguments: Value) -> Value {
+    fn spawn(&self, cmd: &str, relative_workdir: Option<&str>, tty: bool) -> RunningWorkload {
+        let directory = match relative_workdir {
+            Some(rel) => self.work.join(rel).canonicalize().unwrap(),
+            None => self.work.clone(),
+        };
+        let (transport, args) = match (tty, cfg!(windows)) {
+            (true, true) => (
+                Transport::BrokerPipes,
+                CommandPath::pty_args(cmd.to_owned(), true),
+            ),
+            (true, false) => (
+                Transport::Pty,
+                CommandPath::command_args(cmd.to_owned(), true),
+            ),
+            (false, _) => (
+                Transport::Pipes,
+                CommandPath::command_args(cmd.to_owned(), true),
+            ),
+        };
+        let bridged = transport == Transport::BrokerPipes;
         let invocation = Invocation {
-            name: name.into(),
-            revision: terminal_tool_revision(),
-            arguments,
+            executable: self.bundle.shell().canonicalize().unwrap(),
+            directory,
+            args,
         };
-        let call = Call {
-            request: self.request.clone(),
-            serial: self.serial,
-            resource: RESOURCE,
-            action: serde_json::to_string(&invocation).unwrap(),
-        };
-        self.serial += 1;
-        let g = self.store.generation;
-        let selection = crate::native_terminal::Selection {
-            invocation,
-            alias: name.to_owned(),
-            correlation: crate::agent_tool::McpCorrelation {
-                binding: crate::agent_tool::McpProviderBinding {
-                    provider: "native-supervisor-probe".into(),
-                    model: "supervisor".into(),
-                    wire: crate::provider_auth::ProviderWire::ChatCompletions,
-                    endpoint: None,
-                },
-                call_id: format!("call_{}", call.serial),
-            },
-        };
-        let access = self
-            .store
-            .terminal
-            .as_ref()
-            .unwrap()
-            .access(self.store.mcp_db(), &self.store.kernel, CORE, &[])
-            .unwrap();
-        let issued = self
-            .store
-            .issue_terminal(g, self.turn, call, &selection)
-            .unwrap();
-        let (call, wait) = self.terminal.invoke_issued(&access, issued, None);
-        let wait = wait.unwrap_or_else(|error| panic!("{name}: {error:#}"));
-        let outcome = observe(|| self.terminal.poll(&wait).unwrap());
-        self.store
-            .record_terminal(g, self.turn, &call, &outcome)
-            .unwrap();
-        match outcome {
-            Outcome::Success(body) => serde_json::from_str(&body.text).unwrap(),
-            other => panic!("{name} could not observe the native workload: {other:?}"),
-        }
-    }
-
-    fn output_when(&self, ready: impl Fn(&TerminalOutput) -> bool) -> TerminalOutput {
-        observe(|| {
-            let out = self.terminal.output(CORE).pop()?;
-            assert_ne!(
-                out.status,
-                TerminalStatus::Failed,
-                "Native workload failed: {out:?}"
+        let mut child = Child::spawn(&invocation, transport).unwrap();
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let broker_state = Arc::new(Mutex::new(BrokerObservation::default()));
+        let mut readers = vec![spawn_drain(
+            child.take_stdout().expect("direct stdout unavailable"),
+            output.clone(),
+        )];
+        if transport == Transport::Pty {
+            assert!(
+                child.take_stderr().is_none(),
+                "Unix PTY transport must not synthesize a separate stderr pipe"
             );
-            if ready(&out) {
-                Some(out)
+        } else {
+            let stderr = child.take_stderr().expect("direct stderr unavailable");
+            readers.push(if bridged {
+                spawn_broker_control(stderr, output.clone(), broker_state.clone())
             } else {
-                assert_ne!(
-                    out.status,
-                    TerminalStatus::Exited,
-                    "Native workload exited before the expected observation: {out:?}"
-                );
-                None
-            }
-        })
+                spawn_drain(stderr, output.clone())
+            });
+        }
+        let stdin = if tty {
+            Some(child.take_stdin().expect("interactive stdin unavailable"))
+        } else {
+            assert!(
+                child.take_stdin().is_none(),
+                "Non-TTY pipes transport must keep stdin closed"
+            );
+            None
+        };
+        RunningWorkload {
+            child,
+            bridged,
+            output,
+            broker_state,
+            readers,
+            stdin,
+        }
     }
 }
 
-#[test]
-#[ignore = "requires native terminal transport and a built DL_TEST_BASH_IMAGE"]
-fn startup_probe_and_full_access_use_native_terminal() {
-    // DL.Terminal.ModePortAssumptions: the production probe must classify a
-    // working native write boundary; direct pipes/PTY must run the same bundle.
-    let mut fixture = Fixture::new();
-    assert_eq!(
-        fixture.store.terminal.as_ref().unwrap().sandbox(),
-        &SandboxStatus::Available
-    );
-    fixture
-        .store
-        .set_terminal_mode(CORE, TerminalMode::FullAccess)
-        .unwrap();
-    let sibling = fixture._root.path().join("outside.txt");
-    for tty in [false, true] {
-        fs::write(&sibling, "original").unwrap();
-        let reply = fixture.call("bash", json!({"cmd":"printf 'direct-fixture' > ../outside.txt && printf 'direct-ok'", "tty":tty, "yield_time_ms":5000}));
-        assert_eq!(reply["exit_code"], 0, "{reply}");
-        assert_eq!(fs::read_to_string(&sibling).unwrap(), "direct-fixture");
+impl RunningWorkload {
+    fn output_text(&self) -> String {
+        let bytes = self.output.lock().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    fn wait_for_output(&mut self, needle: &str) {
+        observe(|| {
+            if self.output_text().contains(needle) {
+                return Some(());
+            }
+            if let Some(exit) = self.child.poll().unwrap() {
+                panic!(
+                    "Native workload exited ({exit:?}) before emitting {needle:?}: {}",
+                    self.output_text()
+                );
+            }
+            None
+        });
+    }
+
+    fn write_input(&mut self, text: &str) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .expect("interactive stdin already closed");
+        stdin.write_all(text.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn finish(mut self) -> (Exit, String) {
+        let raw_exit = observe(|| self.child.poll().unwrap());
+        drop(self.stdin.take());
+        for reader in self.readers {
+            let until = Instant::now() + OBSERVATION_TIMEOUT;
+            while !reader.is_finished() {
+                assert!(
+                    Instant::now() < until,
+                    "Timed out draining native output stream after child exit"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            reader.join().unwrap().unwrap();
+        }
+        let exit = if self.bridged {
+            let state = self.broker_state.lock().unwrap();
+            assert!(state.started, "ConPTY broker did not confirm startup");
+            assert!(
+                state.drained,
+                "ConPTY broker did not confirm complete drain"
+            );
+            state.exit.expect("ConPTY broker did not report shell exit")
+        } else {
+            raw_exit
+        };
+        let bytes = Arc::try_unwrap(self.output)
+            .ok()
+            .expect("all output drainers finished")
+            .into_inner()
+            .unwrap();
+        (exit, String::from_utf8(bytes).expect("valid UTF-8 output"))
+    }
+}
+
+fn spawn_drain(
+    mut pipe: super::process::Output,
+    output: Arc<Mutex<Vec<u8>>>,
+) -> thread::JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = pipe.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            output.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    })
+}
+
+fn spawn_broker_control(
+    pipe: super::process::Output,
+    output: Arc<Mutex<Vec<u8>>>,
+    state: Arc<Mutex<BrokerObservation>>,
+) -> thread::JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        let mut pipe = BufReader::new(pipe);
+        loop {
+            let mut line = Vec::new();
+            if pipe.by_ref().take(4096).read_until(b'\n', &mut line)? == 0 {
+                return Ok(());
+            }
+            let record = std::str::from_utf8(&line)
+                .unwrap_or_default()
+                .trim_end_matches(['\r', '\n']);
+            let mut obs = state.lock().unwrap();
+            if record == CommandPath::PTY_STARTED {
+                obs.started = true;
+            } else if obs.started
+                && let Some(code) = record
+                    .strip_prefix(CommandPath::PTY_EXIT)
+                    .and_then(|s| s.parse().ok())
+            {
+                obs.exit = Some(Exit::Code(code));
+            } else if obs.exit.is_some() && record == CommandPath::PTY_DRAINED {
+                obs.drained = true;
+            } else {
+                drop(obs);
+                output.lock().unwrap().extend_from_slice(&line);
+            }
+        }
+    })
 }
 
 fn observe<T>(mut poll: impl FnMut() -> Option<T>) -> T {
@@ -244,95 +243,39 @@ fn observe<T>(mut poll: impl FnMut() -> Option<T>) -> T {
         }
         assert!(
             Instant::now() < until,
-            "Timed out observing the native terminal boundary"
+            "Timed out observing the direct native terminal boundary"
         );
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn runtime_reads() -> Vec<PathBuf> {
-    if let Some(paths) = std::env::var_os("DL_TEST_RUNTIME_READS") {
-        return std::env::split_paths(&paths).collect();
-    }
-    #[cfg(target_os = "linux")]
-    let paths = ["/lib", "/lib64", "/usr/lib", "/usr/lib64"].map(PathBuf::from);
-    #[cfg(target_os = "macos")]
-    let paths = ["/usr/lib", "/System/Library"].map(PathBuf::from);
-    #[cfg(windows)]
-    let paths = [PathBuf::from(std::env::var_os("SystemRoot").unwrap())];
-    paths
-        .into_iter()
-        .filter_map(|p| p.canonicalize().ok())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 #[test]
-#[ignore = "requires native sandbox with PTY and a built DL_TEST_BASH_IMAGE"]
-fn read_only_workdir_preserves_native_permissions() {
-    // DL.Terminal.HostWorkdirAssumption.readOnlyStartup: native sandbox and
-    // PTY launch must preserve the initial cwd, including for nested shells.
-    // Wrong relative I/O, a write outside, or losing writes inside refutes it.
-    let mut fixture = Fixture::new();
-    let outside = fixture.work.parent().unwrap().join("read only cwd");
-    fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("input.txt"), "external-cwd\n").unwrap();
-    let command = r#"
-        IFS= read -r line < input.txt || exit 50
-        printf 'parent:%s\n' "$line"
-        "$BASH" -c 'IFS= read -r line < input.txt && printf "nested:%s\n" "$line"' || exit 51
-        if (printf changed > input.txt); then exit 52; fi
-        printf 'workspace writable\n' > ../project/from-external-cwd.txt || exit 53
-    "#;
-    for workdir in [&outside, Path::new("../read only cwd")] {
-        for tty in [false, true] {
-            let grant_check = fixture.work.join("from-external-cwd.txt");
-            fixture.call("bash", json!({"cmd":command,"workdir":workdir,"tty":tty}));
-            let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
-            assert_eq!(out.exit_code, Some(0), "tty={tty}: {out:?}");
-            assert!(out.output.contains("parent:external-cwd"), "{out:?}");
-            assert!(out.output.contains("nested:external-cwd"), "{out:?}");
-            assert_eq!(
-                fs::read_to_string(outside.join("input.txt")).unwrap(),
-                "external-cwd\n"
-            );
-            assert_eq!(
-                fs::read_to_string(&grant_check).unwrap(),
-                "workspace writable\n"
-            );
-            fs::remove_file(grant_check).unwrap();
-        }
-    }
-}
-
-#[test]
-#[ignore = "requires native sandbox with PTY, a built DL_TEST_BASH_IMAGE and Git on the host PATH"]
+#[ignore = "requires native PTY/pipe transports, a built DL_TEST_BASH_IMAGE, and Git on the host PATH"]
 fn host_path_resolves_external_commands_in_both_transports() {
-    // DL.Terminal.HostCommandAssumption.hostCommandRuns: a real host executable
-    // must resolve and run in a nested shell and pipeline, not merely appear
-    // in the environment. The bundle does not provide git.
-    let mut fixture = Fixture::new();
+    // DL.Terminal.HostCommandAssumption.hostCommandRuns: observe the direct
+    // process supervisor (`super::process::Child::spawn`), forwarded
+    // `command_env()` PATH, and `dl-bash` nested shell + pipeline across both
+    // non-TTY pipes and interactive PTY transports. The bundle does not provide
+    // git; failure to resolve or execute git in either transport refutes it.
+    let fixture = DirectFixture::new();
     let command = r#""$BASH" -c 'set -o pipefail; command git --version | command head -n 1'"#;
     for tty in [false, true] {
-        fixture.call("bash", json!({"cmd":command,"tty":tty,"yield_time_ms":100}));
-        let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
-        assert_eq!(out.exit_code, Some(0), "tty={tty}: {out:?}");
-        assert!(out.output.contains("git version "), "tty={tty}: {out:?}");
+        let (exit, output) = fixture.spawn(command, None, tty).finish();
+        assert_eq!(exit, Exit::Code(0), "tty={tty}: {output}");
+        assert!(output.contains("git version "), "tty={tty}: {output}");
     }
 }
 
 #[test]
-#[ignore = "requires native sandbox with PTY and DL_TEST_BASH_IMAGE; no mock or fallback"]
-fn confined_pty_relays_native_input_and_bundle_output() {
-    // DL.Terminal.PlatformAssumptions.liveRelay/inputRelay/bundleVisible and
-    // DL.Sandbox.PlatformAssumptions.enforceScopes at the combined native PTY,
-    // sandbox and embedded-shell boundary. Their separate API docs do not
-    // establish this composition (notably the confined ConPTY broker).
-    // Refuted by buffering the prompt until input, losing the input or
-    // embedded applet output, failing to read an ordinary file outside the
-    // workspace, permitting a write there, or failing to write inside it.
-    let mut fixture = Fixture::new();
+#[ignore = "requires native PTY transport and a built DL_TEST_BASH_IMAGE; no mock or fallback"]
+fn direct_pty_relays_native_input_and_bundle_output() {
+    // DL.Terminal.PlatformAssumptions.{bundleVisible,nativeTty,liveRelay,inputRelay,exitTruthful}
+    // at the combined direct native PTY (Unix PTY / Windows ConPTY broker) and
+    // embedded `dl-bash` boundary. Refuted by buffering output emitted before
+    // stdin input (`liveRelay`), losing or failing to cook CR-terminated input
+    // (`inputRelay`), failing `tty -s` (`nativeTty`), failing embedded applets
+    // (`bundleVisible`), or misreporting exit status (`exitTruthful`).
+    let fixture = DirectFixture::new();
     let command = r#"
         printf 'ready-for-native-input\n'
         IFS= read -r word || exit 40
@@ -341,71 +284,48 @@ fn confined_pty_relays_native_input_and_bundle_output() {
         command cat input.txt | command rg -F inside-fixture || exit 43
         printf 'skip\nGREPlive\n' | grep -iEn 'greplive|other' | command head -n 1 || exit 47
         command cat ../../outside.txt || exit 44
-        (printf changed > ../../outside.txt) && exit 45
         printf written > created.txt || exit 46
         printf 'native-input:%s\n' "$word"
     "#;
-    let launch = fixture.call(
-        "bash",
-        json!({"cmd":command,"workdir":"nested cwd","tty":true,"yield_time_ms":100}),
-    );
-    let id = launch["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("No native PTY continuation: {launch}"));
-    fixture.output_when(|out| out.output.contains("ready-for-native-input"));
-    fixture.call(
-        "write_stdin",
-        json!({"session_id":id, "chars":"relay-fixture\r", "yield_time_ms":250}),
-    );
-    let out = fixture.output_when(|out| out.status == TerminalStatus::Exited);
+    let mut workload = fixture.spawn(command, Some("nested cwd"), true);
+    workload.wait_for_output("ready-for-native-input");
+    workload.write_input("relay-fixture\r");
+    let (exit, output) = workload.finish();
+    assert_eq!(exit, Exit::Code(0), "{output}");
     assert!(
-        out.output.contains("inside-fixture")
-            && out.output.contains("2:GREPlive")
-            && out.output.contains("native-input:relay-fixture")
-            && out.output.contains("outside-fixture"),
-        "{out:?}"
+        output.contains("inside-fixture")
+            && output.contains("2:GREPlive")
+            && output.contains("native-input:relay-fixture")
+            && output.contains("outside-fixture"),
+        "{output}"
     );
     assert_eq!(
-        fs::read_to_string(fixture.work.parent().unwrap().join("outside.txt")).unwrap(),
-        "outside-fixture\n"
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.work.join("nested cwd/created.txt")).unwrap(),
+        fs::read_to_string(Path::new(&fixture.work).join("nested cwd/created.txt")).unwrap(),
         "written"
     );
 }
 
 #[test]
-#[ignore = "requires the platform sandbox and a built DL_TEST_BASH_IMAGE"]
+#[ignore = "requires native pipe transport and a built DL_TEST_BASH_IMAGE"]
 fn native_pipe_drain_relays_a_large_burst_without_claiming_false_eof() {
-    // DL.Terminal.PlatformAssumptions.drainTruthful: observe the real native
-    // stdout pipe, sandboxed applet and supervisor's observed exit/drain.
-    // A successful complete drain whose exported bytes differ is a refutation.
-    let mut fixture = Fixture::new();
+    // DL.Terminal.PlatformAssumptions.drainTruthful: observe the real OS stdout
+    // pipe, direct `super::process::Child` exit detection, and concurrent host
+    // EOF drain over a multi-chunk UTF-8 burst. Claiming complete drain when
+    // the captured bytes differ from the emitted payload refutes the premise.
+    let fixture = DirectFixture::new();
     let data = format!(
         "{}{}\n",
-        "x".repeat(CHUNK - 1),
+        "x".repeat(BURST_CHUNK - 1),
         "终端 output\n".repeat(8192)
     );
     fs::write(fixture.work.join("long-output"), data.as_bytes()).unwrap();
-    let launch = fixture.call("bash", json!({"cmd":"command cat long-output"}));
-    let id = launch["output_id"].as_str().unwrap();
-    fixture.output_when(|out| out.status == TerminalStatus::Exited);
-    let mut observed = String::new();
-    let mut cursor = 0;
-    loop {
-        let page = fixture.terminal.read_owner(CORE, id, cursor).unwrap();
-        assert_eq!(page.exit_code, Some(0));
-        assert!(!page.output_incomplete, "native drain did not finish");
-        observed.push_str(&page.output);
-        cursor = page.next_output_cursor;
-        if !page.has_more_output {
-            break;
-        }
-    }
+    let (exit, observed) = fixture
+        .spawn("command cat long-output", None, false)
+        .finish();
+    assert_eq!(exit, Exit::Code(0));
     assert_eq!(observed.len(), data.len());
     assert!(
         observed == data,
-        "native relay did not capture the exact burst"
+        "native pipe drain did not capture the exact burst"
     );
 }

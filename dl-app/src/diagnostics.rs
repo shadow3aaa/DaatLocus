@@ -7,7 +7,7 @@ use tessera_components::md3::{
     text::text,
     theme::MaterialTheme,
 };
-use tessera_ui::{Callback, Dispatcher, launch_once, on, remember, tessera, use_context};
+use tessera_ui::{Callback, launch_once, remember, tessera, use_context};
 
 #[derive(Clone)]
 enum Export {
@@ -16,6 +16,9 @@ enum Export {
     Saved,
     Failed(String),
 }
+
+#[cfg(not(target_family = "wasm"))]
+use tessera_ui::{Dispatcher, on};
 
 async fn save(core: Actor, backend: Option<Weak<Mutex<Backend>>>) -> anyhow::Result<bool> {
     let mut picker = rfd::AsyncFileDialog::new()
@@ -28,22 +31,42 @@ async fn save(core: Actor, backend: Option<Weak<Mutex<Backend>>>) -> anyhow::Res
     let Some(file) = picker.save_file().await else {
         return Ok(false);
     };
-    let path = file.path().to_owned();
-    on(Dispatcher::Io, async move {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let path = file.path().to_owned();
+        on(Dispatcher::Io, async move {
+            use anyhow::Context;
+            let backend = backend
+                .and_then(|b| b.upgrade())
+                .context("Backend unavailable")?;
+            let file = std::fs::File::create(path)?;
+            let mut writer = std::io::BufWriter::new(file);
+            let backend = backend
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
+            backend.write_session_diagnostics(core, &mut writer)?;
+            std::io::Write::flush(&mut writer)?;
+            Ok(true)
+        })
+        .await
+    }
+    #[cfg(target_family = "wasm")]
+    {
         use anyhow::Context;
-        let backend = backend
-            .and_then(|b| b.upgrade())
-            .context("Backend unavailable")?;
-        let file = std::fs::File::create(path)?;
-        let mut writer = std::io::BufWriter::new(file);
-        let backend = backend
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
-        backend.write_session_diagnostics(core, &mut writer)?;
-        std::io::Write::flush(&mut writer)?;
+        let bytes = {
+            let backend = backend
+                .and_then(|b| b.upgrade())
+                .context("Backend unavailable")?;
+            let backend = backend
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
+            let mut out = Vec::new();
+            backend.write_session_diagnostics(core, &mut out)?;
+            out
+        };
+        file.write(&bytes).await?;
         Ok(true)
-    })
-    .await
+    }
 }
 
 #[tessera]

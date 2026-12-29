@@ -56,7 +56,7 @@ pub fn light_scene(child: RenderSlot) {
     launch_once(async move {
         let start = with_frame_time(|now| now).await;
         loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tessera_ui::sleep(Duration::from_millis(50)).await;
             with_frame_time(|now| {
                 let elapsed = now.saturating_duration_since(start).as_secs_f64();
                 angle.set(((elapsed % 48.0) * std::f64::consts::TAU / 48.0) as f32);

@@ -3,18 +3,20 @@ use super::{
     DEADLINE, McpHttpOptions, VERSION,
     wire::{Incoming, reply_id, server_method},
 };
+use crate::{
+    http_port::{self, HttpByteStream, HttpRequest, HttpResponseHead, RedirectPolicy},
+    spawn_port,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    io::{BufRead, BufReader, Read},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
         mpsc,
     },
-    thread,
 };
-use ureq::http::{HeaderMap, HeaderName, HeaderValue};
 
 const OPEN: u8 = 0;
 const FAILED: u8 = 1;
@@ -28,14 +30,41 @@ const POST_CANCELLING: u8 = 4;
 const SESSION: &str = "mcp-session-id";
 const PROTOCOL: &str = "mcp-protocol-version";
 
+fn is_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_visible_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b))
+}
+
 #[derive(Clone)]
 pub(super) struct Route {
     endpoint: url::Url,
-    headers: HeaderMap,
-    agent: ureq::Agent,
+    headers: Vec<(String, String)>,
 }
 
 impl Route {
+    #[allow(dead_code)]
     pub fn new(options: McpHttpOptions) -> Result<Self> {
         Self::with_headers(options, &Default::default())
     }
@@ -60,13 +89,17 @@ impl Route {
                 && endpoint.fragment().is_none(),
             "MCP endpoint must use HTTPS or a loopback HTTP address, without credentials, query or fragment"
         );
-        let mut headers = HeaderMap::new();
+        let mut seen = BTreeSet::new();
+        let mut headers = Vec::with_capacity(extra.len() + 1);
         for (name, value) in extra {
-            let name = HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| anyhow::anyhow!("Invalid MCP header name"))?;
+            ensure!(
+                !name.is_empty() && name.bytes().all(is_tchar),
+                "Invalid MCP header name"
+            );
+            let lower = name.to_ascii_lowercase();
             ensure!(
                 !matches!(
-                    name.as_str(),
+                    lower.as_str(),
                     "host"
                         | "content-length"
                         | "transfer-encoding"
@@ -77,17 +110,13 @@ impl Route {
                 ),
                 "MCP protocol headers are set by the client"
             );
-            let mut value = HeaderValue::from_str(value)
-                .map_err(|_| anyhow::anyhow!("Invalid MCP header value"))?;
-            value.set_sensitive(true);
-            ensure!(
-                headers.insert(name, value).is_none(),
-                "Duplicate MCP header name"
-            );
+            ensure!(is_visible_header_value(value), "Invalid MCP header value");
+            ensure!(seen.insert(lower.clone()), "Duplicate MCP header name");
+            headers.push((lower, value.clone()));
         }
         if let Some(token) = options.bearer {
             ensure!(
-                !headers.contains_key("authorization"),
+                !seen.contains("authorization"),
                 "Provide either bearer or an Authorization header"
             );
             ensure!(
@@ -96,22 +125,9 @@ impl Route {
                     && token.bytes().all(|c| (0x21..=0x7e).contains(&c)),
                 "Invalid MCP bearer token"
             );
-            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
-            value.set_sensitive(true);
-            headers.insert("authorization", value);
+            headers.push(("authorization".into(), format!("Bearer {token}")));
         }
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_connect(Some(DEADLINE))
-            .build()
-            .into();
-        Ok(Self {
-            endpoint,
-            headers,
-            agent,
-        })
+        Ok(Self { endpoint, headers })
     }
 }
 
@@ -123,7 +139,7 @@ pub(super) struct Http {
 struct Exchange {
     epoch: u64,
     route: Route,
-    session: Mutex<Option<HeaderValue>>,
+    session: Mutex<Option<String>>,
     status: AtomicU8,
     outgoing: mpsc::Sender<Incoming>,
 }
@@ -168,13 +184,21 @@ impl ToolPost {
     /// Do not send a cancel POST ahead of a tool POST that has not started.
     /// The peer can still observe a race once the two exchanges are in flight.
     pub fn cancel(&self) -> bool {
-        self.0
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
-                POST_QUEUED => Some(POST_CANCELLED),
-                POST_STARTED => Some(POST_CANCELLING),
-                _ => None,
-            })
-            == Ok(POST_STARTED)
+        let mut current = self.0.load(Ordering::Acquire);
+        loop {
+            let next = match current {
+                POST_QUEUED => POST_CANCELLED,
+                POST_STARTED => POST_CANCELLING,
+                _ => return false,
+            };
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(prev) => return prev == POST_STARTED,
+                Err(actual) => current = actual,
+            }
+        }
     }
 }
 
@@ -208,26 +232,25 @@ impl Http {
         let body = serde_json::to_vec(&packet)?;
         ensure!(!self.closed(), "MCP HTTP transport is closed");
         let state = Arc::clone(&self.state);
-        let started = thread::Builder::new()
-            .name("dl-mcp-http".into())
-            .spawn(move || {
-                let failed = state.status.load(Ordering::Acquire) == OPEN
-                    && state.post(purpose, body, dispatch.as_deref()).is_err();
-                let cancelled = dispatch.is_some_and(|dispatch| {
-                    matches!(
-                        dispatch.swap(POST_FINISHED, Ordering::AcqRel),
-                        POST_CANCELLED | POST_CANCELLING
-                    )
-                });
-                // The peer may close the original stream without its result.
-                // That and refusal of the advisory POST do not fail siblings.
-                if failed && !cancelled && purpose != Purpose::Cancellation {
-                    state.fail(FAILED);
-                }
+        spawn_port::spawn_future("dl-mcp-http", async move {
+            let failed = state.status.load(Ordering::Acquire) == OPEN
+                && state
+                    .post(purpose, body, dispatch.as_deref())
+                    .await
+                    .is_err();
+            let cancelled = dispatch.is_some_and(|dispatch| {
+                matches!(
+                    dispatch.swap(POST_FINISHED, Ordering::AcqRel),
+                    POST_CANCELLED | POST_CANCELLING
+                )
             });
-        started
-            .map(|_| ())
-            .context("Could not start MCP HTTP exchange")
+            // The peer may close the original stream without its result.
+            // That and refusal of the advisory POST do not fail siblings.
+            if failed && !cancelled && purpose != Purpose::Cancellation {
+                state.fail(FAILED);
+            }
+        })
+        .context("Could not start MCP HTTP exchange")
     }
 
     pub fn poll(&self) -> Option<Incoming> {
@@ -253,19 +276,18 @@ impl Drop for Http {
         };
         let route = self.state.route.clone();
         // Best effort, never considered a stop acknowledgement.
-        let _ = thread::Builder::new()
-            .name("dl-mcp-http-close".into())
-            .spawn(move || {
-                let mut request = route
-                    .agent
-                    .delete(route.endpoint.as_str())
-                    .header(PROTOCOL, VERSION)
-                    .header(SESSION, session);
-                for (name, value) in &route.headers {
-                    request = request.header(name, value.clone());
-                }
-                let _ = request.call();
-            });
+        let _ = spawn_port::spawn_future("dl-mcp-http-close", async move {
+            let mut request = HttpRequest::delete(route.endpoint.as_str())
+                .redirects(RedirectPolicy::None)
+                .disable_system_proxy(true)
+                .connect_timeout(DEADLINE)
+                .header(PROTOCOL, VERSION)
+                .header(SESSION, session);
+            for (name, value) in &route.headers {
+                request = request.header(name.as_str(), value.as_str());
+            }
+            let _ = http_port::send_bytes(request).await;
+        });
     }
 }
 
@@ -286,15 +308,22 @@ impl Exchange {
             .map_err(|_| anyhow::anyhow!("MCP HTTP inbox unavailable"))
     }
 
-    fn post(&self, purpose: Purpose, body: Vec<u8>, dispatch: Option<&AtomicU8>) -> Result<()> {
+    async fn post(
+        &self,
+        purpose: Purpose,
+        body: Vec<u8>,
+        dispatch: Option<&AtomicU8>,
+    ) -> Result<()> {
         let route = &self.route;
-        let mut req = route
-            .agent
-            .post(route.endpoint.as_str())
+        let mut req = HttpRequest::post(route.endpoint.as_str())
+            .redirects(RedirectPolicy::None)
+            .disable_system_proxy(true)
+            .connect_timeout(DEADLINE)
             .header("accept", "application/json, text/event-stream")
-            .header("content-type", "application/json");
+            .header("content-type", "application/json")
+            .bytes_body(body);
         for (name, value) in &route.headers {
-            req = req.header(name, value.clone());
+            req = req.header(name.as_str(), value.as_str());
         }
         let session = if purpose == Purpose::Initialize {
             None
@@ -306,7 +335,7 @@ impl Exchange {
                 .clone()
         };
         if let Some(value) = &session {
-            req = req.header(SESSION, value);
+            req = req.header(SESSION, value.as_str());
         }
         ensure!(
             self.status.load(Ordering::Acquire) == OPEN,
@@ -324,15 +353,17 @@ impl Exchange {
         {
             return Ok(());
         }
-        let mut response = req
-            .send(&body)
+        let (head, mut stream) = http_port::send_streaming(req)
+            .await
             .map_err(|_| anyhow::anyhow!("MCP HTTP POST failed"))?;
-        let status = response.status().as_u16();
+        let status = head.status;
         if status == 404 && session.is_some() {
+            stream.abort();
             self.fail(EXPIRED);
             return Ok(());
         }
         let Some(expected) = purpose.expected() else {
+            stream.abort();
             ensure!(
                 status == 202,
                 "MCP HTTP server did not acknowledge a notification or response"
@@ -344,14 +375,12 @@ impl Exchange {
         };
         ensure!(status == 200, "MCP HTTP request had no successful reply");
         let token = if purpose == Purpose::Initialize {
-            initial_session(response.headers())?
+            initial_session(&head)?
         } else {
             None
         };
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+        let mime = head
+            .content_type()
             .and_then(|v| v.split(';').next())
             .map(str::trim)
             .context("Missing MCP response content type")?;
@@ -360,18 +389,17 @@ impl Exchange {
             sse || mime.eq_ignore_ascii_case("application/json"),
             "Unsupported MCP response content type"
         );
-        let mut reader = response.body_mut().as_reader();
         let reply = if sse {
-            read_events(BufReader::new(&mut reader), expected, |value| {
+            read_events(&mut stream, expected, |value| {
                 ensure!(
                     matches!(purpose, Purpose::Request(_)),
                     "Unexpected server message during MCP initialization"
                 );
                 self.publish(Incoming::Frame(self.epoch, value))
-            })?
+            })
+            .await?
         } else {
-            let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
+            let data = stream.collect_all().await?;
             let value = decode(&data)?;
             ensure!(
                 reply_id(&value) == Some(expected),
@@ -394,8 +422,12 @@ impl Exchange {
     }
 }
 
-fn initial_session(headers: &HeaderMap) -> Result<Option<HeaderValue>> {
-    let mut values = headers.get_all(SESSION).iter();
+fn initial_session(head: &HttpResponseHead) -> Result<Option<String>> {
+    let mut values = head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(SESSION))
+        .map(|(_, v)| v.as_str());
     let Some(value) = values.next() else {
         return Ok(None);
     };
@@ -406,9 +438,7 @@ fn initial_session(headers: &HeaderMap) -> Result<Option<HeaderValue>> {
             && bytes.iter().all(|c| (0x21..=0x7e).contains(c)),
         "Invalid MCP HTTP session header"
     );
-    let mut value = value.clone();
-    value.set_sensitive(true);
-    Ok(Some(value))
+    Ok(Some(value.to_owned()))
 }
 
 fn decode(bytes: &[u8]) -> Result<Value> {
@@ -421,18 +451,20 @@ fn decode(bytes: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-fn read_events(
-    mut reader: impl BufRead,
+async fn read_events(
+    stream: &mut HttpByteStream,
     id: u64,
     mut message: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let mut first = true;
+    let mut buf = Vec::<u8>::new();
+    let mut pos = 0_usize;
     let mut line = Vec::new();
     let mut data = Vec::new();
     let mut skip_lf = false;
     loop {
         line.clear();
-        if !event_line(&mut reader, &mut line, &mut skip_lf)? {
+        if !next_event_line(stream, &mut buf, &mut pos, &mut line, &mut skip_lf).await? {
             break;
         }
         let raw = if std::mem::take(&mut first) {
@@ -454,6 +486,7 @@ fn read_events(
                         reply_id(&value) == Some(id),
                         "MCP SSE reply ID does not match its POST"
                     );
+                    stream.abort();
                     return Ok(value);
                 }
             }
@@ -467,22 +500,39 @@ fn read_events(
     anyhow::bail!("MCP SSE stream ended without a matched reply")
 }
 
-fn event_line(reader: &mut impl BufRead, out: &mut Vec<u8>, skip_lf: &mut bool) -> Result<bool> {
+async fn next_event_line(
+    stream: &mut HttpByteStream,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    out: &mut Vec<u8>,
+    skip_lf: &mut bool,
+) -> Result<bool> {
     loop {
-        let bytes = reader.fill_buf()?;
-        if bytes.is_empty() {
-            return Ok(false);
+        if *pos >= buf.len() {
+            buf.clear();
+            *pos = 0;
+            let Some(chunk) = stream.next_chunk().await? else {
+                return Ok(false);
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            *buf = chunk;
         }
-        let start = usize::from(std::mem::take(skip_lf) && bytes[0] == b'\n');
-        let rest = &bytes[start..];
+        if std::mem::take(skip_lf) && buf[*pos] == b'\n' {
+            *pos += 1;
+            if *pos >= buf.len() {
+                continue;
+            }
+        }
+        let rest = &buf[*pos..];
         if let Some(end) = rest.iter().position(|&b| b == b'\r' || b == b'\n') {
             out.extend_from_slice(&rest[..end]);
             *skip_lf = rest[end] == b'\r';
-            reader.consume(start + end + 1);
+            *pos += end + 1;
             return Ok(true);
         }
         out.extend_from_slice(rest);
-        let n = bytes.len();
-        reader.consume(n);
+        *pos = buf.len();
     }
 }

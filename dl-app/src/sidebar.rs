@@ -1,30 +1,33 @@
 use crate::{
     app::safe_dialog,
-    host::{DirectoryUpdates, edit_directory},
+    host::{DirectoryUpdates, await_remote_call, edit_directory, with_backend},
     profile::drawer_footer,
     res::I18N,
 };
 use dl_backend::{
-    Actor, Backend, ForkPoint, Project, ProjectId, Session, SessionBinding, SessionStatus,
+    Actor, Backend, DeviceId, DeviceIdentity, ForkExecution, ForkPoint, PairedDevice, Project,
+    ProjectId, Reachability, Session, SessionBinding, SessionRef, SessionStatus, TurnKey,
+    UnifiedSession,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 use tessera_components::{
-    alignment::{CrossAxisAlignment, MainAxisAlignment},
+    alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     boxed::boxed,
     column::column,
     flow_row::flow_row,
     md3::{
         button::{ButtonVariant, button},
+        chip::chip,
         dialog::{DialogController, basic_dialog},
         icon::icon,
         icon_button::{IconButtonSize, icon_button},
         lazy_list::{LazyListController, lazy_column},
         list_item::list_item,
         material_icons::{filled, outlined},
-        menus::{MenuController, menu_anchor, menu_item},
+        menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
         progress::linear_progress_indicator,
         scrollable::ScrollBarBehavior,
         split_buttons::{
@@ -43,27 +46,49 @@ use tessera_components::{
 use tessera_foundation::modifier::{ModifierExt as _, Padding, SemanticsArgs};
 use tessera_ui::{
     Callback, Dp, LayoutCoordinates, Model, ModelInit, Modifier, RenderSlot, State, key,
-    modifier::FocusModifierExt as _, remember, tessera, use_context,
+    modifier::FocusModifierExt as _, remember, spawn_local, tessera, use_context,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum DialogTarget {
     #[cfg(target_os = "android")]
     FolderSession,
     RenameProject(ProjectId),
     RenameSession(Actor),
     MoveSession(Actor),
-    Fork(Actor, ForkPoint),
+    Fork(SessionRef, ForkPoint),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum SelectedSession {
+    Local(Actor),
+    Remote(SessionRef),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RemoteDeviceGroup {
+    peer: PairedDevice,
+    reachability: Reachability,
+    sessions: Vec<UnifiedSession>,
 }
 
 pub struct SidebarModel {
-    selected: State<Option<Actor>>,
+    selected: State<Option<SelectedSession>>,
     collapsed: State<BTreeSet<ProjectId>>,
+    collapsed_devices: State<BTreeSet<DeviceId>>,
     directory: State<Option<Result<Arc<Directory>, String>>>,
     dialog: State<DialogController>,
     dialog_target: State<Option<DialogTarget>>,
     name: State<String>,
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fork_device: State<Option<DeviceId>>,
+    fork_binding: State<SessionBinding>,
+    fork_busy: State<bool>,
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_family = "wasm"
+    ))]
     picking_folder: State<bool>,
     error: State<Option<String>>,
     scroll: State<LazyListController>,
@@ -74,11 +99,20 @@ impl ModelInit for SidebarModel {
         Self {
             selected: State::new(None),
             collapsed: State::new(BTreeSet::new()),
+            collapsed_devices: State::new(BTreeSet::new()),
             directory: State::new(None),
             dialog: State::new(DialogController::new(false)),
             dialog_target: State::new(None),
             name: State::new(String::new()),
-            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            fork_device: State::new(None),
+            fork_binding: State::new(SessionBinding::Unbound),
+            fork_busy: State::new(false),
+            #[cfg(any(
+                windows,
+                target_os = "macos",
+                target_os = "linux",
+                target_family = "wasm"
+            ))]
             picking_folder: State::new(false),
             error: State::new(None),
             scroll: State::new(LazyListController::new()),
@@ -93,6 +127,8 @@ struct Directory {
     sessions: Vec<Session>,
     groups: BTreeMap<SessionBinding, Vec<usize>>,
     transitions: BTreeMap<Actor, RowTransition>,
+    local_device: DeviceIdentity,
+    remote_devices: Vec<RemoteDeviceGroup>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -124,6 +160,10 @@ impl Directory {
             first,
             projects,
             mut sessions,
+            local_device,
+            paired_devices,
+            unified_projects,
+            unified_sessions,
         }: crate::host::Snapshot,
         previous: Option<&Self>,
     ) -> Self {
@@ -159,14 +199,64 @@ impl Directory {
         for (i, s) in sessions.iter().enumerate() {
             groups.entry(s.binding).or_default().push(i);
         }
+        let remote_devices = paired_devices
+            .into_iter()
+            .filter(|peer| peer.device_id != local_device.device_id)
+            .map(|peer| {
+                let peer_sessions: Vec<UnifiedSession> = unified_sessions
+                    .iter()
+                    .filter(|s| {
+                        !s.is_local
+                            && s.session_ref.owner == peer.device_id
+                            && s.status == SessionStatus::Active
+                    })
+                    .cloned()
+                    .collect();
+                let reachability = peer_sessions
+                    .first()
+                    .map(|s| s.reachability)
+                    .or_else(|| {
+                        unified_projects
+                            .iter()
+                            .find(|p| !p.is_local && p.owner == peer.device_id)
+                            .map(|p| p.reachability)
+                    })
+                    .or_else(|| {
+                        unified_sessions
+                            .iter()
+                            .find(|s| !s.is_local && s.session_ref.owner == peer.device_id)
+                            .map(|s| s.reachability)
+                    })
+                    .unwrap_or(Reachability::Offline);
+                RemoteDeviceGroup {
+                    peer,
+                    reachability,
+                    sessions: peer_sessions,
+                }
+            })
+            .collect();
         Self {
             first,
             projects,
             sessions,
             groups,
             transitions,
+            local_device,
+            remote_devices,
         }
     }
+}
+
+fn sync_viewed_session(selected: Option<&SelectedSession>) {
+    let _ = with_backend(|b| {
+        let target = match selected {
+            Some(SelectedSession::Local(core)) => Some(b.local_session_ref(*core)),
+            Some(SelectedSession::Remote(sref)) => Some(sref.clone()),
+            None => None,
+        };
+        let _ = b.set_viewed_session(target);
+        Ok(())
+    });
 }
 
 impl SidebarModel {
@@ -193,7 +283,7 @@ impl SidebarModel {
                 .ok()
                 .and_then(|d| d.transitions.values().map(|m| m.start + m.duration()).min());
             model.with(|m| match &result {
-                Ok(d) => m.select_active(&d.sessions, d.first),
+                Ok(d) => m.select_active(&d.sessions, &d.remote_devices, d.first),
                 Err(_) => {
                     m.selected.set_if_changed(None);
                 }
@@ -201,13 +291,23 @@ impl SidebarModel {
             state.set(Some(result));
             // Retire outgoing rows even when the feed is idle or the row is offscreen.
             if let Some(end) = deadline {
-                match tokio::time::timeout(
-                    end.saturating_duration_since(tessera_ui::time::Instant::now()),
-                    changes.changed(),
-                )
-                .await
-                {
-                    Ok(Err(_)) => break,
+                let wait = end.saturating_duration_since(tessera_ui::time::Instant::now());
+                let mut timer = std::pin::pin!(tessera_ui::sleep(wait));
+                let mut changed = std::pin::pin!(changes.changed());
+                let outcome = std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(res) =
+                        std::future::Future::poll(changed.as_mut(), cx)
+                    {
+                        return std::task::Poll::Ready(Some(res));
+                    }
+                    if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    std::task::Poll::Pending
+                })
+                .await;
+                match outcome {
+                    Some(Err(_)) => break,
                     _ => continue,
                 }
             }
@@ -216,27 +316,68 @@ impl SidebarModel {
             }
         }
     }
+
     pub fn current_title(&self) -> Option<String> {
-        let id = self.selection()?;
+        match self.selected.get()? {
+            SelectedSession::Local(id) => self.directory.with(|d| {
+                let sessions = &d.as_ref()?.as_ref().ok()?.sessions;
+                sessions
+                    .binary_search_by_key(&id, |s| s.core)
+                    .ok()
+                    .map(|i| sessions[i].title.clone())
+            }),
+            SelectedSession::Remote(sref) => self.directory.with(|d| {
+                let groups = &d.as_ref()?.as_ref().ok()?.remote_devices;
+                groups
+                    .iter()
+                    .flat_map(|g| g.sessions.iter())
+                    .find(|s| s.session_ref == sref)
+                    .map(|s| s.title.clone())
+            }),
+        }
+    }
+
+    pub(crate) fn selection(&self) -> Option<Actor> {
+        match self.selected.get() {
+            Some(SelectedSession::Local(core)) => Some(core),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn selected_remote(&self) -> Option<UnifiedSession> {
+        let SelectedSession::Remote(sref) = self.selected.get()? else {
+            return None;
+        };
         self.directory.with(|d| {
-            let sessions = &d.as_ref()?.as_ref().ok()?.sessions;
-            sessions
-                .binary_search_by_key(&id, |s| s.core)
-                .ok()
-                .map(|i| sessions[i].title.clone())
+            let groups = &d.as_ref()?.as_ref().ok()?.remote_devices;
+            groups
+                .iter()
+                .flat_map(|g| g.sessions.iter())
+                .find(|s| s.session_ref == sref)
+                .cloned()
         })
     }
-    pub(crate) fn selection(&self) -> Option<Actor> {
-        self.selected.get()
-    }
-    fn select_active(&self, sessions: &[Session], first: Actor) {
-        let valid = self.selection().is_some_and(|id| {
-            sessions
+
+    fn select_active(
+        &self,
+        sessions: &[Session],
+        remote_devices: &[RemoteDeviceGroup],
+        first: Actor,
+    ) {
+        let valid = match self.selected.get() {
+            Some(SelectedSession::Local(id)) => sessions
                 .binary_search_by_key(&id, |s| s.core)
-                .is_ok_and(|i| sessions[i].status == SessionStatus::Active)
-        });
+                .is_ok_and(|i| sessions[i].status == SessionStatus::Active),
+            Some(SelectedSession::Remote(sref)) => remote_devices
+                .iter()
+                .flat_map(|g| g.sessions.iter())
+                .any(|s| s.session_ref == sref),
+            None => false,
+        };
         if !valid {
-            self.selected.set(Some(first));
+            let next = SelectedSession::Local(first);
+            sync_viewed_session(Some(&next));
+            self.selected.set(Some(next));
         }
     }
 }
@@ -249,7 +390,8 @@ fn run<T>(
         Ok((v, snapshot)) => {
             model.with(|m| {
                 if let Some(snapshot) = snapshot {
-                    m.select_active(&snapshot.sessions, snapshot.first);
+                    let temp = Directory::from_snapshot((*snapshot).clone(), None);
+                    m.select_active(&temp.sessions, &temp.remote_devices, temp.first);
                 } else {
                     m.selected.set_if_changed(None);
                 }
@@ -268,27 +410,163 @@ fn open_dialog(model: Model<SidebarModel>, target: DialogTarget, initial: String
     model.with(|m| {
         m.error.set(None);
         m.name.set(initial);
+        m.fork_busy.set(false);
         m.dialog_target.set(Some(target));
         m.dialog.with_mut(DialogController::open);
     });
 }
 
 pub(crate) fn request_fork(model: Model<SidebarModel>, source: Actor, point: ForkPoint) {
-    if model.with(SidebarModel::selection) == Some(source) {
-        open_dialog(model, DialogTarget::Fork(source, point), String::new());
-    }
-}
-
-fn confirm_fork(model: Model<SidebarModel>, source: Actor, point: ForkPoint, close: Callback) {
-    let target = DialogTarget::Fork(source, point);
-    if !model
-        .with(|m| m.dialog_target.get() == Some(target) && m.dialog.with(DialogController::is_open))
-    {
+    if model.with(SidebarModel::selection) != Some(source) {
         return;
     }
-    if let Some(fresh) = run(model, |backend| backend.fork_session(source, point)) {
-        close.call();
-        model.with(|m| m.selected.set(Some(fresh)));
+    let Ok((source_ref, local_id, default_binding)) = with_backend(|b| {
+        let local_id = b.local_device().device_id;
+        let binding = b
+            .session_records()
+            .into_iter()
+            .find(|s| s.core == source)
+            .map_or(SessionBinding::Unbound, |s| s.binding);
+        Ok((b.local_session_ref(source), local_id, binding))
+    }) else {
+        return;
+    };
+    model.with(|m| {
+        m.fork_device.set(Some(local_id));
+        m.fork_binding.set(default_binding);
+    });
+    open_dialog(model, DialogTarget::Fork(source_ref, point), String::new());
+}
+
+fn request_remote_migrate(model: Model<SidebarModel>, remote: UnifiedSession) {
+    let Ok(local_id) = with_backend(|b| Ok(b.local_device().device_id)) else {
+        return;
+    };
+    model.with(|m| {
+        m.fork_device.set(Some(local_id));
+        m.fork_binding.set(SessionBinding::Unbound);
+    });
+    let point = ForkPoint::Owner {
+        key: TurnKey::Local(0),
+        ordinal: 0,
+    };
+    open_dialog(
+        model,
+        DialogTarget::Fork(remote.session_ref, point),
+        remote.title,
+    );
+}
+
+fn apply_forked_selection(
+    model: Model<SidebarModel>,
+    new_ref: SessionRef,
+    binding: SessionBinding,
+) {
+    let is_local =
+        with_backend(|b| Ok(b.local_device().device_id == new_ref.owner)).unwrap_or(false);
+    let _ = edit_directory(|_| Ok(()));
+    let next = if is_local {
+        if let SessionBinding::Folder(project) = binding {
+            model.with(|m| {
+                m.collapsed.with_mut(|ids| {
+                    ids.remove(&project);
+                });
+            });
+        }
+        SelectedSession::Local(new_ref.core)
+    } else {
+        model.with(|m| {
+            m.collapsed_devices.with_mut(|ids| {
+                ids.remove(&new_ref.owner);
+            });
+        });
+        SelectedSession::Remote(new_ref)
+    };
+    sync_viewed_session(Some(&next));
+    model.with(|m| m.selected.set(Some(next)));
+}
+
+fn confirm_fork(
+    model: Model<SidebarModel>,
+    source_ref: SessionRef,
+    point: ForkPoint,
+    close: Callback,
+) {
+    let target = DialogTarget::Fork(source_ref.clone(), point);
+    if !model.with(|m| {
+        m.dialog_target.get() == Some(target.clone())
+            && m.dialog.with(DialogController::is_open)
+            && !m.fork_busy.get()
+    }) {
+        return;
+    }
+    let (target_device_opt, target_binding, custom_title) = model.with(|m| {
+        let raw = m.name.get();
+        let trimmed = raw.trim();
+        (
+            m.fork_device.get(),
+            m.fork_binding.get(),
+            (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+        )
+    });
+    let dispatch_res = with_backend(|b| {
+        let local_id = b.local_device().device_id;
+        let target_device = target_device_opt.unwrap_or_else(|| local_id.clone());
+        // Fast local path when source & target are both this device, unmoved, and untitled.
+        if source_ref.owner == local_id
+            && target_device == local_id
+            && custom_title.is_none()
+            && b.session_records()
+                .iter()
+                .any(|s| s.core == source_ref.core && s.binding == target_binding)
+        {
+            let fresh = b.fork_session(source_ref.core, point)?;
+            return Ok(ForkExecution::Immediate(SessionRef::new(local_id, fresh)));
+        }
+        b.prepare_fork(
+            &source_ref,
+            point,
+            &target_device,
+            target_binding,
+            custom_title,
+        )
+    });
+    match dispatch_res {
+        Ok(ForkExecution::Immediate(new_ref)) => {
+            close.call();
+            apply_forked_selection(model, new_ref, target_binding);
+        }
+        Ok(ForkExecution::Remote(remote_call)) => {
+            model.with(|m| {
+                m.fork_busy.set(true);
+                m.error.set(None);
+            });
+            spawn_local(async move {
+                let outcome = await_remote_call(remote_call).await;
+                let still_same = model.with(|m| {
+                    m.fork_busy.set(false);
+                    m.dialog_target.get() == Some(target)
+                        && m.dialog.with(DialogController::is_open)
+                });
+                match outcome {
+                    Ok(new_ref) => {
+                        if still_same {
+                            close.call();
+                        }
+                        apply_forked_selection(model, new_ref, target_binding);
+                    }
+                    Err(err) => {
+                        if still_same {
+                            model.with(|m| m.error.set(Some(format!("{err:#}"))));
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+        Err(err) => {
+            model.with(|m| m.error.set(Some(format!("{err:#}"))));
+        }
     }
 }
 
@@ -300,8 +578,10 @@ fn create_session(model: Model<SidebarModel>, binding: SessionBinding, close: Ca
 }
 
 fn select_new_session(model: Model<SidebarModel>, binding: SessionBinding, id: Actor) {
+    let next = SelectedSession::Local(id);
+    sync_viewed_session(Some(&next));
     model.with(|m| {
-        m.selected.set(Some(id));
+        m.selected.set(Some(next));
         if let SessionBinding::Folder(project) = binding {
             m.collapsed.with_mut(|ids| ids.remove(&project));
         }
@@ -342,7 +622,12 @@ fn open_folder_picker(model: Model<SidebarModel>, close: Callback) {
         close.call();
         open_dialog(model, DialogTarget::FolderSession, String::new());
     }
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_family = "wasm"
+    ))]
     model.with(|m| m.picking_folder.set(true));
     let _ = (model, close);
 }
@@ -369,8 +654,60 @@ async fn pick_project_folder(model: Model<SidebarModel>) {
     model.with(|m| m.picking_folder.set(false));
 }
 
+#[cfg(target_family = "wasm")]
+async fn pick_project_folder(model: Model<SidebarModel>) {
+    use wasm_bindgen::JsCast as _;
+    let imported: Result<Option<String>, String> = async {
+        let win = web_sys::window().ok_or_else(|| String::from("Browser window unavailable"))?;
+        let boot = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("__DL_BOOT__"))
+            .map_err(|_| String::from("Folder import bridge is unavailable"))?;
+        let import_fn = js_sys::Reflect::get(
+            &boot,
+            &wasm_bindgen::JsValue::from_str("importHostDirectoryToOpfs"),
+        )
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+        .ok_or_else(|| String::from("OPFS folder import is unavailable"))?;
+        let promise: js_sys::Promise = import_fn
+            .call0(&boot)
+            .map_err(|e| format!("{e:?}"))?
+            .dyn_into()
+            .map_err(|_| String::from("Invalid import promise"))?;
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(val) => Ok(val.as_string()),
+            Err(err) => {
+                let msg = js_sys::Reflect::get(&err, &wasm_bindgen::JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_else(|| format!("{err:?}"));
+                if msg.contains("AbortError") || msg.contains("No folder selected") {
+                    Ok(None)
+                } else {
+                    Err(msg)
+                }
+            }
+        }
+    }
+    .await;
+    match imported {
+        Ok(Some(dest_folder)) => {
+            let display = dest_folder
+                .strip_prefix("project-")
+                .unwrap_or(&dest_folder)
+                .to_owned();
+            run(model, |backend| {
+                backend.create_project(display, dest_folder)
+            });
+        }
+        Ok(None) => {}
+        Err(reason) => model.with(|m| m.error.set(Some(reason))),
+    }
+    model.with(|m| m.picking_folder.set(false));
+}
+
 fn close_dialog(model: Model<SidebarModel>) {
     model.with(|m| {
+        m.fork_busy.set(false);
         m.dialog.with_mut(DialogController::close);
     });
 }
@@ -392,7 +729,12 @@ pub fn drawer_body(close: Callback, collapse: Callback, open_settings: Callback,
 
 #[tessera]
 pub fn dialog_host(model: Model<SidebarModel>) {
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_family = "wasm"
+    ))]
     if model.with(|m| m.picking_folder.get()) {
         tessera_ui::launch_once(pick_project_folder(model));
     }
@@ -416,22 +758,25 @@ pub fn dialog_host(model: Model<SidebarModel>) {
                 });
             return;
         }
+        let label_key = dialog_label(&target);
         safe_dialog(dismiss)
             .controller(controller)
-            .accessibility_label(I18N.text(dialog_label(target)))
+            .accessibility_label(I18N.text(label_key))
             .content(move || {
+                let target = target.clone();
                 boxed()
                     .modifier(Modifier::new().width(TextFieldDefaults::MIN_WIDTH))
                     .children(move || {
-                        key(target, || match target {
+                        let key_target = target.clone();
+                        key(key_target, move || match target.clone() {
                             DialogTarget::MoveSession(id) => {
                                 move_session_dialog(id, dismiss);
                             }
-                            DialogTarget::Fork(source, point) => {
-                                fork_dialog(source, point, dismiss);
+                            DialogTarget::Fork(source_ref, point) => {
+                                fork_dialog(source_ref, point, dismiss);
                             }
-                            _ => {
-                                rename_dialog(target, dismiss);
+                            other => {
+                                rename_dialog(other, dismiss);
                             }
                         });
                     });
@@ -550,6 +895,280 @@ fn directory_list(model: Model<SidebarModel>, close: Callback, gutter: Dp) {
         }
     }
     add_sessions(SessionBinding::Unbound, 1.0);
+
+    let collapsed_devices = model.with(|m| m.collapsed_devices.get());
+    for group in &data.remote_devices {
+        let peer_id = group.peer.device_id.clone();
+        let expanded = !collapsed_devices.contains(&peer_id);
+        let group_for_header = group.clone();
+        list.item_with_key(("remote-device", peer_id.0.clone()), move || {
+            remote_device_heading(group_for_header.clone(), expanded);
+        });
+        if expanded {
+            if group.sessions.is_empty() {
+                let online = group.reachability.is_online();
+                list.item_with_key(("remote-empty", peer_id.0.clone()), move || {
+                    remote_empty_hint(online);
+                });
+            } else {
+                let sessions = group.sessions.clone();
+                let keys = sessions.clone();
+                list.items_with_key(
+                    sessions.len(),
+                    move |i| {
+                        (
+                            "remote-session",
+                            keys[i].session_ref.owner.0.clone(),
+                            keys[i].session_ref.core,
+                        )
+                    },
+                    move |i| {
+                        remote_session_item(sessions[i].clone(), close);
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn reachability_label(reachability: Reachability) -> String {
+    I18N.text(match reachability {
+        Reachability::Online { .. } => "device-status-online",
+        Reachability::Connecting => "device-status-connecting",
+        Reachability::Offline => "device-status-offline",
+    })
+}
+
+#[tessera]
+fn remote_device_heading(model: Model<SidebarModel>, group: RemoteDeviceGroup, expanded: bool) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let scheme = theme.color_scheme;
+    let peer_id = group.peer.device_id.clone();
+    let badge = peer_id.short_badge();
+    let title = I18N.format(
+        "device-remote-badge",
+        [
+            ("name", group.peer.display_name.clone().into()),
+            ("badge", badge.into()),
+        ],
+    );
+    let status = reachability_label(group.reachability);
+    let online = group.reachability.is_online();
+    surface()
+        .modifier(
+            Modifier::new()
+                .fill_max_width()
+                .padding_symmetric(Dp::ZERO, Dp(4.0))
+                .semantics(SemanticsArgs {
+                    expanded: Some(expanded),
+                    ..Default::default()
+                }),
+        )
+        .shape(theme.shapes.small)
+        .style(tessera_ui::Color::TRANSPARENT.into())
+        .accessibility_label(format!("{title} · {status}"))
+        .on_click(move || {
+            let peer_id = peer_id.clone();
+            model.with(|m| {
+                m.collapsed_devices.with_mut(|ids| {
+                    if !ids.remove(&peer_id) {
+                        ids.insert(peer_id);
+                    }
+                });
+            });
+        })
+        .child(move || {
+            let title = title.clone();
+            let status = status.clone();
+            row()
+                .modifier(Modifier::new().fill_max_width().padding(Padding::new(
+                    ROW_LABEL_INSET,
+                    Dp(8.0),
+                    Dp(12.0),
+                    Dp(8.0),
+                )))
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    icon()
+                        .size(Dp(18.0))
+                        .painter(outlined::DEVICES_SVG)
+                        .tint(if online {
+                            scheme.primary
+                        } else {
+                            scheme.on_surface_variant
+                        });
+                    spacer().modifier(Modifier::new().width(Dp(8.0)));
+                    text(title.clone())
+                        .modifier(Modifier::new().weight(1.0))
+                        .single_line(true)
+                        .style(theme.typography.label_medium)
+                        .color(scheme.on_surface);
+                    text(status.clone())
+                        .single_line(true)
+                        .style(theme.typography.label_small)
+                        .color(if online {
+                            scheme.primary
+                        } else {
+                            scheme.on_surface_variant
+                        });
+                });
+        });
+}
+
+#[tessera]
+fn remote_empty_hint(online: bool) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    text(I18N.text(if online {
+        "device-no-sessions"
+    } else {
+        "device-offline-hint"
+    }))
+    .modifier(Modifier::new().padding(Padding::new(
+        Dp(ROW_LABEL_INSET.0 + 26.0),
+        Dp(4.0),
+        Dp(12.0),
+        Dp(8.0),
+    )))
+    .style(theme.typography.body_small)
+    .color(theme.color_scheme.on_surface_variant);
+}
+
+#[tessera]
+fn remote_session_item(model: Model<SidebarModel>, remote: UnifiedSession, close: Callback) {
+    let target_ref = remote.session_ref.clone();
+    let selected =
+        model.with(|m| m.selected.get() == Some(SelectedSession::Remote(target_ref.clone())));
+    let label = match &remote.project_name {
+        Some(project) if !project.is_empty() => format!("{} · {}", project, remote.title),
+        _ => remote.title.clone(),
+    };
+    let migrate_session = remote.clone();
+    let select_ref = remote.session_ref.clone();
+    directory_entry(
+        EntryKind::Session {
+            nested: true,
+            selected,
+        },
+        label,
+        Callback::new(move || {
+            let next = SelectedSession::Remote(select_ref.clone());
+            sync_viewed_session(Some(&next));
+            model.with(|m| m.selected.set(Some(next)));
+            close.call();
+        }),
+        RenderSlot::new(move || {
+            let migrate = migrate_session.clone();
+            icon_button()
+                .standard()
+                .enabled(migrate.reachability.is_online())
+                .size(IconButtonSize::ExtraSmall)
+                .round()
+                .icon(outlined::FORK_RIGHT_SVG)
+                .modifier(Modifier::new().width(ROW_ACTION_WIDTH))
+                .accessibility_label(I18N.text("device-migrate-fork"))
+                .on_click(move || request_remote_migrate(model, migrate.clone()));
+        }),
+    );
+}
+
+/// Workspace summary view rendered when a remote paired device's session is selected,
+/// offering one-click migration (fork) onto this device.
+#[tessera]
+pub fn remote_session_view(model: Model<SidebarModel>, remote: UnifiedSession) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let scheme = theme.color_scheme;
+    let online = remote.reachability.is_online();
+    let status = reachability_label(remote.reachability);
+    let badge = remote.session_ref.owner.short_badge();
+    let folder = remote
+        .project_name
+        .clone()
+        .or_else(|| remote.project_folder.clone())
+        .unwrap_or_else(|| I18N.text("drawer-ungrouped"));
+    boxed()
+        .modifier(Modifier::new().fill_max_size().padding_all(Dp(24.0)))
+        .alignment(Alignment::Center)
+        .children(move || {
+            let remote = remote.clone();
+            let status = status.clone();
+            let badge = badge.clone();
+            let folder = folder.clone();
+            surface()
+                .modifier(Modifier::new().width(Dp(560.0)))
+                .shape(theme.shapes.extra_large)
+                .style(scheme.surface_container_low.into())
+                .block_input(false)
+                .child(move || {
+                    let remote = remote.clone();
+                    let status = status.clone();
+                    let badge = badge.clone();
+                    let folder = folder.clone();
+                    column()
+                        .modifier(Modifier::new().fill_max_width().padding_all(Dp(24.0)))
+                        .children(move || {
+                            row()
+                                .modifier(Modifier::new().fill_max_width())
+                                .cross_axis_alignment(CrossAxisAlignment::Center)
+                                .children({
+                                    let owner_name = remote.owner_name.clone();
+                                    let platform = remote.owner_platform.clone();
+                                    let badge = badge.clone();
+                                    let status = status.clone();
+                                    move || {
+                                        icon()
+                                            .painter(outlined::DEVICES_SVG)
+                                            .size(Dp(22.0))
+                                            .tint(scheme.primary);
+                                        spacer().modifier(Modifier::new().width(Dp(10.0)));
+                                        text(format!("{owner_name} · {badge} ({platform})"))
+                                            .modifier(Modifier::new().weight(1.0))
+                                            .single_line(true)
+                                            .style(theme.typography.label_large)
+                                            .color(scheme.on_surface_variant);
+                                        chip().assist(status.clone());
+                                    }
+                                });
+                            spacer().modifier(Modifier::new().height(Dp(12.0)));
+                            text(remote.title.clone())
+                                .style(theme.typography.headline_small)
+                                .color(scheme.on_surface);
+                            spacer().modifier(Modifier::new().height(Dp(8.0)));
+                            text(I18N.format(
+                                "device-remote-folder",
+                                [("folder", folder.clone().into())],
+                            ))
+                            .style(theme.typography.body_medium)
+                            .color(scheme.on_surface_variant);
+                            if remote.has_live_work {
+                                spacer().modifier(Modifier::new().height(Dp(6.0)));
+                                text(I18N.text("device-remote-live-work"))
+                                    .style(theme.typography.body_small)
+                                    .color(scheme.primary);
+                            }
+                            spacer().modifier(Modifier::new().height(Dp(16.0)));
+                            text(I18N.text("device-remote-session-description"))
+                                .style(theme.typography.body_medium)
+                                .color(scheme.on_surface_variant);
+                            spacer().modifier(Modifier::new().height(Dp(20.0)));
+                            let migrate_target = remote.clone();
+                            row()
+                                .modifier(Modifier::new().fill_max_width())
+                                .main_axis_alignment(MainAxisAlignment::End)
+                                .children(move || {
+                                    let migrate_target = migrate_target.clone();
+                                    button()
+                                        .variant(ButtonVariant::Filled)
+                                        .enabled(online)
+                                        .leading_icon(|| icon().painter(outlined::FORK_RIGHT_SVG))
+                                        .accessibility_label(I18N.text("device-migrate-fork"))
+                                        .on_click(move || {
+                                            request_remote_migrate(model, migrate_target.clone());
+                                        })
+                                        .child(|| text(I18N.text("device-migrate-fork")));
+                                });
+                        });
+                });
+        });
 }
 
 #[derive(Clone, Copy)]
@@ -679,7 +1298,8 @@ fn create_actions(enabled: bool, new_session: Callback, new_project: Callback) {
                                     windows,
                                     target_os = "macos",
                                     target_os = "linux",
-                                    target_os = "android"
+                                    target_os = "android",
+                                    target_family = "wasm"
                                 )),
                         )
                         .expanded(menu.with(MenuController::is_open))
@@ -884,8 +1504,10 @@ fn session_item(model: Model<SidebarModel>, session: Session, close: Callback) {
         },
         session.title.clone(),
         Callback::new(move || {
+            let next = SelectedSession::Local(id);
+            sync_viewed_session(Some(&next));
             model.with(|m| {
-                m.selected.set(Some(id));
+                m.selected.set(Some(next));
             });
             close.call();
         }),
@@ -972,30 +1594,240 @@ fn move_session_dialog(model: Model<SidebarModel>, id: Actor, close: Callback) {
 }
 
 #[tessera]
-fn fork_dialog(model: Model<SidebarModel>, source: Actor, point: ForkPoint, close: Callback) {
-    let error = model.with(|m| m.error.get());
+fn fork_dialog(
+    model: Model<SidebarModel>,
+    source_ref: SessionRef,
+    point: ForkPoint,
+    close: Callback,
+) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
+    let error = model.with(|m| m.error.get());
+    let busy = model.with(|m| m.fork_busy.get());
+    let (local_device, online_peers) = model.with(|m| {
+        m.directory
+            .with(|d| match d.as_ref().and_then(|r| r.as_ref().ok()) {
+                Some(dir) => {
+                    let peers: Vec<(DeviceId, String)> = dir
+                        .remote_devices
+                        .iter()
+                        .filter(|g| g.reachability.is_online())
+                        .map(|g| {
+                            (
+                                g.peer.device_id.clone(),
+                                format!(
+                                    "{} · {}",
+                                    g.peer.display_name,
+                                    g.peer.device_id.short_badge()
+                                ),
+                            )
+                        })
+                        .collect();
+                    (Some(dir.local_device.clone()), peers)
+                }
+                None => (with_backend(|b| Ok(b.local_device())).ok(), Vec::new()),
+            })
+    });
+    let local_id = local_device
+        .as_ref()
+        .map(|d| d.device_id.clone())
+        .unwrap_or_else(|| DeviceId(String::new()));
+    let local_label = I18N.format(
+        "device-this-device",
+        [(
+            "name",
+            local_device
+                .as_ref()
+                .map_or_else(String::new, |d| d.display_name.clone())
+                .into(),
+        )],
+    );
+    let target_device = model
+        .with(|m| m.fork_device.get())
+        .unwrap_or_else(|| local_id.clone());
+    let mut device_choices = vec![(local_id.clone(), local_label.clone())];
+    for (pid, plabel) in online_peers {
+        if pid != local_id {
+            device_choices.push((pid, plabel));
+        }
+    }
+    let selected_device_label = device_choices
+        .iter()
+        .find(|(id, _)| *id == target_device)
+        .map(|(_, label)| label.clone())
+        .unwrap_or(local_label);
+
+    let target_projects = with_backend(|b| Ok(b.projects_on(&target_device))).unwrap_or_default();
+    let current_binding = model.with(|m| m.fork_binding.get());
+    let valid_binding = match current_binding {
+        SessionBinding::Unbound => SessionBinding::Unbound,
+        SessionBinding::Folder(pid) => {
+            if target_projects.iter().any(|p| p.id == pid) {
+                SessionBinding::Folder(pid)
+            } else {
+                SessionBinding::Unbound
+            }
+        }
+    };
+    let selected_folder_label = match valid_binding {
+        SessionBinding::Unbound => I18N.text("drawer-ungrouped"),
+        SessionBinding::Folder(pid) => target_projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map_or_else(|| I18N.text("drawer-ungrouped"), |p| p.name.clone()),
+    };
+
+    let device_menu = remember(MenuController::new);
+    let device_anchor = remember(LayoutCoordinates::default);
+    let folder_menu = remember(MenuController::new);
+    let folder_anchor = remember(LayoutCoordinates::default);
+
     basic_dialog()
         .headline(I18N.text("message-fork-title"))
         .content(move || {
-            text(I18N.text("message-fork-description"));
-            if let Some(reason) = &error {
-                text(I18N.format("message-fork-error", [("reason", reason.clone().into())]))
-                    .color(theme.color_scheme.error);
-            }
+            let device_choices = device_choices.clone();
+            let selected_device_label = selected_device_label.clone();
+            let target_projects = target_projects.clone();
+            let selected_folder_label = selected_folder_label.clone();
+            let error = error.clone();
+            column()
+                .modifier(Modifier::new().fill_max_width())
+                .children(move || {
+                    text(I18N.text("message-fork-description"))
+                        .style(theme.typography.body_medium)
+                        .color(theme.color_scheme.on_surface_variant);
+                    spacer().modifier(Modifier::new().height(Dp(16.0)));
+
+                    text(I18N.text("message-fork-target-device"))
+                        .style(theme.typography.label_large)
+                        .color(theme.color_scheme.primary);
+                    spacer().modifier(Modifier::new().height(Dp(6.0)));
+                    let dev_label = selected_device_label.clone();
+                    let dev_choices = device_choices.clone();
+                    menu_anchor()
+                        .controller(device_menu)
+                        .window_anchor(device_anchor)
+                        .placement(MenuPlacement::BelowStart)
+                        .anchor_content(move || {
+                            let dev_label = dev_label.clone();
+                            button()
+                                .variant(ButtonVariant::Outlined)
+                                .enabled(!busy)
+                                .modifier(Modifier::new().fill_max_width().on_layout_coordinates(
+                                    move |c| {
+                                        device_anchor.set_if_changed(c);
+                                    },
+                                ))
+                                .trailing_icon(|| icon().painter(filled::EXPAND_MORE_SVG))
+                                .accessibility_label(I18N.text("message-fork-target-device"))
+                                .on_click(move || device_menu.with_mut(MenuController::toggle))
+                                .child(move || text(dev_label.clone()).single_line(true));
+                        })
+                        .menu_content(move |scope| {
+                            for (dev_id, label) in dev_choices.clone() {
+                                menu_item()
+                                    .menu(scope.clone())
+                                    .label(label)
+                                    .on_click(move || {
+                                        let dev_id = dev_id.clone();
+                                        model.with(|m| {
+                                            if m.fork_device.get() != Some(dev_id.clone()) {
+                                                m.fork_device.set(Some(dev_id));
+                                                m.fork_binding.set(SessionBinding::Unbound);
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    text(I18N.text("message-fork-target-folder"))
+                        .style(theme.typography.label_large)
+                        .color(theme.color_scheme.primary);
+                    spacer().modifier(Modifier::new().height(Dp(6.0)));
+                    let fold_label = selected_folder_label.clone();
+                    let projects = target_projects.clone();
+                    menu_anchor()
+                        .controller(folder_menu)
+                        .window_anchor(folder_anchor)
+                        .placement(MenuPlacement::BelowStart)
+                        .anchor_content(move || {
+                            let fold_label = fold_label.clone();
+                            button()
+                                .variant(ButtonVariant::Outlined)
+                                .enabled(!busy)
+                                .modifier(Modifier::new().fill_max_width().on_layout_coordinates(
+                                    move |c| {
+                                        folder_anchor.set_if_changed(c);
+                                    },
+                                ))
+                                .trailing_icon(|| icon().painter(filled::EXPAND_MORE_SVG))
+                                .accessibility_label(I18N.text("message-fork-target-folder"))
+                                .on_click(move || folder_menu.with_mut(MenuController::toggle))
+                                .child(move || text(fold_label.clone()).single_line(true));
+                        })
+                        .menu_content(move |scope| {
+                            menu_item()
+                                .menu(scope.clone())
+                                .label(I18N.text("drawer-ungrouped"))
+                                .on_click(move || {
+                                    model.with(|m| m.fork_binding.set(SessionBinding::Unbound));
+                                });
+                            for project in projects.clone() {
+                                let pid = project.id;
+                                menu_item()
+                                    .menu(scope.clone())
+                                    .label(project.name)
+                                    .on_click(move || {
+                                        model.with(|m| {
+                                            m.fork_binding.set(SessionBinding::Folder(pid))
+                                        });
+                                    });
+                            }
+                        });
+
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    text_field()
+                        .outlined()
+                        .enabled(!busy)
+                        .modifier(Modifier::new().fill_max_width())
+                        .label(I18N.text("message-fork-title-label"))
+                        .initial_text(model.with(|m| m.name.get()))
+                        .on_change(move |value: String| {
+                            model.with(|m| m.name.set(value.clone()));
+                            value
+                        });
+
+                    if busy {
+                        spacer().modifier(Modifier::new().height(Dp(10.0)));
+                        text(I18N.text("message-fork-working"))
+                            .style(theme.typography.body_small)
+                            .color(theme.color_scheme.on_surface_variant);
+                    }
+                    if let Some(reason) = &error {
+                        spacer().modifier(Modifier::new().height(Dp(8.0)));
+                        text(
+                            I18N.format("message-fork-error", [("reason", reason.clone().into())]),
+                        )
+                        .style(theme.typography.body_small)
+                        .color(theme.color_scheme.error);
+                    }
+                });
         })
         .dismiss_button(move || {
             button()
                 .variant(ButtonVariant::Text)
+                .enabled(!busy)
                 .accessibility_label(I18N.text("drawer-cancel"))
                 .on_click_shared(close)
                 .child(|| text(I18N.text("drawer-cancel")));
         })
         .confirm_button(move || {
+            let source_ref = source_ref.clone();
             button()
                 .variant(ButtonVariant::Text)
+                .enabled(!busy)
                 .accessibility_label(I18N.text("message-fork-confirm"))
-                .on_click(move || confirm_fork(model, source, point, close))
+                .on_click(move || confirm_fork(model, source_ref.clone(), point, close))
                 .child(|| text(I18N.text("message-fork-confirm")));
         });
 }
@@ -1004,6 +1836,7 @@ fn fork_dialog(model: Model<SidebarModel>, source: Actor, point: ForkPoint, clos
 fn rename_dialog(model: Model<SidebarModel>, target: DialogTarget, close: Callback) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     column().children(move || {
+        let target = target.clone();
         text(I18N.text("drawer-rename"))
             .style(theme.typography.headline_small)
             .color(theme.color_scheme.on_surface);
@@ -1027,19 +1860,20 @@ fn rename_dialog(model: Model<SidebarModel>, target: DialogTarget, close: Callba
             .item_spacing(Dp(8.0))
             .line_spacing(Dp(8.0))
             .children(move || {
+                let target = target.clone();
                 button()
                     .variant(ButtonVariant::Text)
                     .on_click_shared(close)
                     .child(|| text(I18N.text("drawer-cancel")));
                 button()
                     .enabled(model.with(|m| !m.name.get().trim().is_empty()))
-                    .on_click(move || save_name(model, target, close))
+                    .on_click(move || save_name(model, target.clone(), close))
                     .child(|| text(I18N.text("drawer-save")));
             });
     });
 }
 
-fn dialog_label(target: DialogTarget) -> &'static str {
+fn dialog_label(target: &DialogTarget) -> &'static str {
     match target {
         DialogTarget::MoveSession(_) => "drawer-move",
         DialogTarget::Fork(..) => "message-fork-title",

@@ -1,19 +1,21 @@
 //! Translation of DL.Runtime.ModelDiscovery, including its HTTP platform boundary.
 use crate::{
     ModelApi, Provider,
-    provider_auth::{OAuthBinding, copilot_transport, resolve_probe_auth},
+    http_port::{self, HttpError, HttpErrorKind, HttpRequest, RedirectPolicy},
+    provider_auth::{
+        AuthHttpStatusError, OAuthBinding, copilot_transport, resolve_probe_auth_async,
+    },
+    time_port::Duration,
 };
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    io::ErrorKind,
     sync::OnceLock,
-    time::Duration,
 };
 
 const PAGE_LIMIT: usize = 8;
 const MODEL_LIMIT: usize = 4096;
-const BYTE_LIMIT: u64 = 4 * 1024 * 1024;
+const BYTE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -86,31 +88,54 @@ pub enum CatalogError {
     RepeatedCursor,
 }
 
-fn transport_error(stage: CatalogStage, error: &ureq::Error) -> CatalogError {
+fn transport_error(stage: CatalogStage, error: &HttpError) -> CatalogError {
     use CatalogTransport::*;
-    use ureq::Error;
-    let cause = match error {
-        Error::StatusCode(status) => return CatalogError::Http(stage, *status),
-        Error::Timeout(_) => Timeout,
-        Error::HostNotFound => HostNotFound,
-        Error::Io(e) => match e.kind() {
-            ErrorKind::ConnectionRefused => Refused,
-            ErrorKind::TimedOut => Timeout,
-            ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::BrokenPipe => Disconnected,
-            _ => Other,
-        },
-        Error::Tls(_) | Error::Rustls(_) | Error::TlsRequired => Tls,
-        Error::TooManyRedirects | Error::RedirectFailed => Redirect,
-        Error::Http(_) | Error::Protocol(_) | Error::LargeResponseHeader(..) => InvalidHttp,
-        _ => Other,
+    if error.kind == HttpErrorKind::BodyTooLarge && stage == CatalogStage::Catalog {
+        return CatalogError::BodyTooLarge;
+    }
+    let lower = error.message.to_ascii_lowercase();
+    let cause = match error.kind {
+        HttpErrorKind::ConnectTimeout
+        | HttpErrorKind::SendTimeout
+        | HttpErrorKind::RecvResponseTimeout
+        | HttpErrorKind::ReadTimeout
+        | HttpErrorKind::GlobalTimeout => Timeout,
+        HttpErrorKind::RedirectBlocked => Redirect,
+        HttpErrorKind::InvalidRequest => InvalidHttp,
+        HttpErrorKind::ConnectionFailed
+        | HttpErrorKind::CorsOrNetworkBlocked
+        | HttpErrorKind::Other => {
+            if lower.contains("refused") {
+                Refused
+            } else if lower.contains("dns")
+                || lower.contains("host not found")
+                || lower.contains("failed to lookup")
+                || lower.contains("name or service not known")
+            {
+                HostNotFound
+            } else if lower.contains("tls")
+                || lower.contains("rustls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+            {
+                Tls
+            } else if lower.contains("reset")
+                || lower.contains("aborted")
+                || lower.contains("eof")
+                || lower.contains("broken pipe")
+                || lower.contains("disconnected")
+            {
+                Disconnected
+            } else {
+                Other
+            }
+        }
+        HttpErrorKind::BodyTooLarge | HttpErrorKind::Cancelled => Other,
     };
     CatalogError::Transport(stage, cause)
 }
 
-fn catalog_auth(
+async fn catalog_auth(
     provider: &Provider,
     oauth: Option<&OAuthBinding>,
 ) -> Result<crate::ResolvedAuth, CatalogError> {
@@ -119,7 +144,9 @@ fn catalog_auth(
             if oauth.is_none() {
                 return Err(CatalogError::MissingCodexLogin);
             }
-            resolve_probe_auth(provider, oauth).map_err(|_| CatalogError::UnusableCodexCredential)
+            resolve_probe_auth_async(provider, oauth)
+                .await
+                .map_err(|_| CatalogError::UnusableCodexCredential)
         }
         Provider::GithubCopilot {
             github_token,
@@ -128,12 +155,21 @@ fn catalog_auth(
             if oauth.is_none() && (github_token.trim().is_empty() || !auth_file.is_empty()) {
                 return Err(CatalogError::MissingCopilotToken);
             }
-            resolve_probe_auth(provider, oauth).map_err(|e| match e.downcast_ref::<ureq::Error>() {
-                Some(ureq::Error::Json(_)) | None => CatalogError::InvalidCopilotTokenResponse,
-                Some(e) => transport_error(CatalogStage::Authorization, e),
-            })
+            resolve_probe_auth_async(provider, oauth)
+                .await
+                .map_err(|e| {
+                    if let Some(status) = e.downcast_ref::<AuthHttpStatusError>() {
+                        CatalogError::Http(CatalogStage::Authorization, status.0)
+                    } else if let Some(http_err) = e.downcast_ref::<HttpError>() {
+                        transport_error(CatalogStage::Authorization, http_err)
+                    } else {
+                        CatalogError::InvalidCopilotTokenResponse
+                    }
+                })
         }
-        _ => Ok(resolve_probe_auth(provider, oauth).map_err(|_| CatalogError::InvalidEndpoint)?),
+        _ => Ok(resolve_probe_auth_async(provider, oauth)
+            .await
+            .map_err(|_| CatalogError::InvalidEndpoint)?),
     }
 }
 
@@ -146,6 +182,21 @@ impl ModelDiscovery {
     }
 
     pub fn run(self) -> Result<Vec<DiscoveredModel>, CatalogError> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::spawn_port::block_on_native(self.run_async())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            Err(CatalogError::Transport(
+                CatalogStage::Catalog,
+                CatalogTransport::Other,
+            ))
+        }
+    }
+
+    pub async fn run_async(self) -> Result<Vec<DiscoveredModel>, CatalogError> {
         let provider = self.0;
         let configured = provider.base_url();
         let base = configured.trim().trim_end_matches('/');
@@ -190,9 +241,11 @@ impl ModelDiscovery {
             }
         };
         let copilot = matches!(provider, Provider::GithubCopilot { .. });
-        let copilot_auth = copilot
-            .then(|| catalog_auth(&provider, self.1.as_ref()))
-            .transpose()?;
+        let copilot_auth = if copilot {
+            Some(catalog_auth(&provider, self.1.as_ref()).await?)
+        } else {
+            None
+        };
         let url = if copilot {
             let base = copilot_auth
                 .as_ref()
@@ -202,10 +255,8 @@ impl ModelDiscovery {
         } else {
             url
         };
-        let uri = url
-            .parse::<ureq::http::Uri>()
-            .map_err(|_| CatalogError::InvalidEndpoint)?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.host().is_none() {
+        let uri = url::Url::parse(&url).map_err(|_| CatalogError::InvalidEndpoint)?;
+        if !matches!(uri.scheme(), "http" | "https") || uri.host().is_none() {
             return Err(CatalogError::InvalidEndpoint);
         }
         let reference = ReferenceIndex::bundled();
@@ -213,25 +264,27 @@ impl ModelDiscovery {
         let auth = if copilot || anonymous {
             copilot_auth
         } else {
-            Some(catalog_auth(&provider, self.1.as_ref())?)
+            Some(catalog_auth(&provider, self.1.as_ref()).await?)
         };
         let transport = if copilot {
             copilot_transport(&url)
         } else {
             std::borrow::Cow::Borrowed(url.as_str())
         };
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(12)))
-            .max_redirects(0)
-            .build()
-            .into();
         let mut rows = Vec::new();
         let mut seen = HashSet::new();
         let mut cursors = HashSet::new();
         let mut cursor: Option<String> = None;
         for _ in 0..PAGE_LIMIT {
-            let mut request = agent
-                .get(transport.as_ref())
+            let mut target_url =
+                url::Url::parse(transport.as_ref()).map_err(|_| CatalogError::InvalidEndpoint)?;
+            if let Some(cursor) = &cursor {
+                target_url.query_pairs_mut().append_pair("after_id", cursor);
+            }
+            let mut request = HttpRequest::get(target_url.as_str())
+                .redirects(RedirectPolicy::None)
+                .global_timeout(Duration::from_secs(12))
+                .max_body_bytes(BYTE_LIMIT)
                 .header("Accept", "application/json");
             if let Some(auth) = &auth {
                 if let Some((name, value)) = crate::provider_auth::inference_auth_header(
@@ -247,28 +300,14 @@ impl ModelDiscovery {
             if format == Format::Anthropic {
                 request = request.header("anthropic-version", "2023-06-01");
             }
-            if let Some(cursor) = &cursor {
-                request = request.query("after_id", cursor);
-            }
-            let mut response = request
-                .call()
+            let (head, bytes) = http_port::send_bytes(request)
+                .await
                 .map_err(|e| transport_error(CatalogStage::Catalog, &e))?;
-            if !response.status().is_success() {
-                return Err(CatalogError::Http(
-                    CatalogStage::Catalog,
-                    response.status().as_u16(),
-                ));
+            if !head.is_success() {
+                return Err(CatalogError::Http(CatalogStage::Catalog, head.status));
             }
-            let parsed: Value = response
-                .body_mut()
-                .with_config()
-                .limit(BYTE_LIMIT)
-                .read_json()
-                .map_err(|e| match e {
-                    ureq::Error::BodyExceedsLimit(_) => CatalogError::BodyTooLarge,
-                    ureq::Error::Json(_) => CatalogError::InvalidJson,
-                    e => transport_error(CatalogStage::Catalog, &e),
-                })?;
+            let parsed: Value =
+                serde_json::from_slice(&bytes).map_err(|_| CatalogError::InvalidJson)?;
             let field = if matches!(format, Format::Codex | Format::Gemini) {
                 "models"
             } else {
@@ -376,7 +415,7 @@ pub(crate) fn bundled_catalog(provider: &Provider) -> Option<&'static str> {
     } else {
         base
     };
-    let uri = normalized.parse::<ureq::http::Uri>().ok()?;
+    let uri = url::Url::parse(&normalized).ok()?;
     ReferenceIndex::bundled().catalog_for_base(&uri, uri.path())
 }
 
@@ -460,13 +499,17 @@ impl ReferenceIndex {
         })
     }
 
-    fn catalog_for_endpoint(&self, uri: &ureq::http::Uri) -> Option<&'static str> {
+    fn catalog_for_endpoint(&self, uri: &url::Url) -> Option<&'static str> {
         self.catalog_for_base(uri, uri.path().strip_suffix("/models")?)
     }
 
-    fn catalog_for_base(&self, uri: &ureq::http::Uri, path: &str) -> Option<&'static str> {
-        let scheme = uri.scheme_str()?;
-        let authority = uri.authority()?.as_str().to_ascii_lowercase();
+    fn catalog_for_base(&self, uri: &url::Url, path: &str) -> Option<&'static str> {
+        let scheme = uri.scheme();
+        let host = uri.host_str()?.to_ascii_lowercase();
+        let authority = match uri.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        };
         let path = path.trim_end_matches('/');
         self.bases
             .get(format!("{scheme}://{authority}{path}").as_str())

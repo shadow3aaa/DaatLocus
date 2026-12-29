@@ -1,21 +1,30 @@
 //! GitHub HTTPS checkout in a staged directory; no Git subprocesses.
-use super::{Completion, GithubWriteReceipt};
+use super::Completion;
+#[cfg(not(target_family = "wasm"))]
+use super::GithubWriteReceipt;
+#[cfg(not(target_family = "wasm"))]
 use anyhow::{Context, Result, ensure};
+#[cfg(not(target_family = "wasm"))]
 use git2::{
     AutotagOption, BranchType, ConfigLevel, ErrorCode, FetchOptions, Oid, RemoteCallbacks,
     RemoteUpdateFlags, Repository, RepositoryInitOptions, build::CheckoutBuilder,
 };
+use std::path::Path;
+#[cfg(not(target_family = "wasm"))]
 use std::{
     io,
-    path::Path,
     sync::OnceLock,
     time::{Duration, Instant},
 };
+#[cfg(not(target_family = "wasm"))]
 use ureq::http::HeaderValue;
 
+#[cfg(not(target_family = "wasm"))]
 mod http;
 
+#[cfg(not(target_family = "wasm"))]
 const BRANCHES: &str = "+refs/heads/*:refs/remotes/origin/*";
+#[cfg(not(target_family = "wasm"))]
 const PICK: &str = "refs/dl/checkout";
 
 pub(super) fn valid_destination(name: &str) -> bool {
@@ -36,6 +45,7 @@ pub(super) fn valid_destination(name: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn isolated_repository(path: &Path) -> Result<Repository> {
     static INIT: OnceLock<Result<(), git2::Error>> = OnceLock::new();
     INIT.get_or_init(|| {
@@ -65,6 +75,7 @@ fn isolated_repository(path: &Path) -> Result<Repository> {
     Ok(repo)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn checkout(repo: &Repository, url: &str, git_ref: Option<&str>, pull: Option<u64>) -> Result<()> {
     let mut origin = repo.remote("origin", url)?;
     ensure!(origin.url()? == url, "Unexpected GitHub clone remote");
@@ -141,6 +152,7 @@ fn checkout(repo: &Repository, url: &str, git_ref: Option<&str>, pull: Option<u6
 }
 
 /// Publish without replacing even an empty directory created by another task.
+#[cfg(not(target_family = "wasm"))]
 fn publish(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -214,8 +226,9 @@ fn publish(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn execute(
-    auth: &HeaderValue,
+    auth: &str,
     slug: &str,
     workspace: &Path,
     destination: &str,
@@ -223,6 +236,7 @@ pub(super) fn execute(
     pull: Option<u64>,
 ) -> Completion {
     let checked = (|| -> Result<_> {
+        let auth = HeaderValue::from_str(auth)?;
         ensure!(
             super::super::valid_slug(slug)
                 && valid_destination(destination)
@@ -238,7 +252,7 @@ pub(super) fn execute(
         let staging = tempfile::Builder::new()
             .prefix(".dl-github-")
             .tempdir_in(workspace)?;
-        http::with_remote(&url, auth, || {
+        http::with_remote(&url, &auth, || {
             checkout(&isolated_repository(staging.path())?, &url, git_ref, pull)
         })?;
         ensure!(
@@ -260,4 +274,16 @@ pub(super) fn execute(
         api_result: None,
         checkout: Some(target.to_string_lossy().into_owned()),
     })
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn execute(
+    _auth: &str,
+    _slug: &str,
+    _workspace: &Path,
+    _destination: &str,
+    _git_ref: Option<&str>,
+    _pull: Option<u64>,
+) -> Completion {
+    Completion::NotSent("Host filesystem git clone is unavailable in the browser".into())
 }

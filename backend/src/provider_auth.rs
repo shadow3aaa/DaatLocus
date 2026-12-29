@@ -4,17 +4,29 @@
 //! provider's actual HTTP responses.
 
 use crate::config::Provider;
+use crate::http_port::{self, HttpError, HttpRequest, HttpResponseHead, RedirectPolicy};
+use crate::time_port::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(not(target_family = "wasm"))]
+use std::fs;
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
-use ureq::Agent;
 use url::Url;
+
+#[derive(Debug)]
+pub(crate) struct AuthHttpStatusError(pub u16);
+
+impl std::fmt::Display for AuthHttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for AuthHttpStatusError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderWire {
@@ -142,27 +154,34 @@ impl OAuthBinding {
         }
     }
 
-    fn resolve(&self, provider: &Provider, for_request: bool) -> Result<ResolvedAuth> {
+    async fn resolve_async(&self, provider: &Provider, for_request: bool) -> Result<ResolvedAuth> {
         match self {
             Self::File(path) => {
                 resolve_oauth(provider, read_credential(path)?, for_request, |next| {
                     write_credential(path, &next)
                 })
+                .await
             }
             Self::Memory { seed, cell } => {
-                let mut current = cell
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("OAuth binding is unavailable"))?;
-                let stored = match &*current {
-                    Some(stored) => stored.clone(),
-                    None => {
-                        read_credential(seed.as_deref().context("OAuth binding is unavailable")?)?
+                let stored = {
+                    let current = cell
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("OAuth binding is unavailable"))?;
+                    match &*current {
+                        Some(stored) => stored.clone(),
+                        None => read_credential(
+                            seed.as_deref().context("OAuth binding is unavailable")?,
+                        )?,
                     }
                 };
                 resolve_oauth(provider, stored, for_request, |next| {
+                    let mut current = cell
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("OAuth binding is unavailable"))?;
                     *current = Some(next);
                     Ok(())
                 })
+                .await
             }
         }
     }
@@ -191,18 +210,30 @@ pub struct ProviderAuthorization {
 }
 
 impl ProviderLogin {
-    pub fn start(kind: ProviderKind) -> Result<Self> {
+    pub async fn start_async(kind: ProviderKind) -> Result<Self> {
         ensure!(kind.device_oauth(), "provider does not use device sign-in");
-        let mut challenge = start_device(kind)?;
+        let mut challenge = start_device_async(kind).await?;
         challenge.next_poll_at_ms = next_poll(challenge.interval_secs);
         Ok(Self { kind, challenge })
+    }
+
+    pub fn start(kind: ProviderKind) -> Result<Self> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::spawn_port::block_on_native(Self::start_async(kind))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = kind;
+            bail!("Synchronous device OAuth start is unavailable on WASM; use start_async")
+        }
     }
 
     pub fn challenge(&self) -> &DeviceChallenge {
         &self.challenge
     }
 
-    pub fn poll(&mut self) -> Result<(PollState, Option<ProviderAuthorization>)> {
+    pub async fn poll_async(&mut self) -> Result<(PollState, Option<ProviderAuthorization>)> {
         let expired = |challenge: &DeviceChallenge| {
             challenge.expires_at_ms > 0 && challenge.expires_at_ms <= now_ms()
         };
@@ -212,7 +243,7 @@ impl ProviderLogin {
         if self.challenge.next_poll_at_ms > now_ms() {
             return Ok((PollState::Pending, None));
         }
-        let (status, credential) = poll_device(self.kind, &self.challenge)?;
+        let (status, credential) = poll_device_async(self.kind, &self.challenge).await?;
         if expired(&self.challenge) {
             return Ok((PollState::Expired, None));
         }
@@ -232,6 +263,17 @@ impl ProviderLogin {
             None
         };
         Ok((status, authorization))
+    }
+
+    pub fn poll(&mut self) -> Result<(PollState, Option<ProviderAuthorization>)> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::spawn_port::block_on_native(self.poll_async())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            bail!("Synchronous device OAuth polling is unavailable on WASM; use poll_async")
+        }
     }
 }
 
@@ -325,18 +367,42 @@ pub fn finish(
     }
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn web_oauth_key(path: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains(".."))
+        .context("invalid credential filename")?;
+    Ok(format!("oauth/{name}"))
+}
+
 pub fn write_credential(path: &Path, value: &StoredCredential) -> Result<()> {
-    let parent = path.parent().context("credential path has no parent")?;
-    fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec_pretty(value)?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, bytes)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let parent = path.parent().context("credential path has no parent")?;
+        fs::create_dir_all(parent)?;
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, bytes)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let key = web_oauth_key(path)?;
+        crate::web_vfs::write_config_file_atomic(&key, &bytes).map_err(|err| anyhow::anyhow!(err))
+    }
 }
 
 pub fn read_credential(path: &Path) -> Result<StoredCredential> {
+    #[cfg(not(target_family = "wasm"))]
     let bytes = fs::read(path).context("credential file is unavailable")?;
+    #[cfg(target_family = "wasm")]
+    let bytes = {
+        let key = web_oauth_key(path)?;
+        crate::web_vfs::read_config_file(&key).context("credential file is unavailable")?
+    };
     let value: StoredCredential =
         serde_json::from_slice(&bytes).context("credential file is invalid")?;
     ensure!(
@@ -351,66 +417,75 @@ pub fn import_external(
     provider: String,
     expected_subject: Option<&str>,
 ) -> Result<StoredCredential> {
-    let bytes = fs::read(path).context("external credential file is unavailable")?;
-    let value = match serde_json::from_slice::<StoredCredential>(&bytes) {
-        Ok(value) => value,
-        Err(_) => {
-            let json: Value =
-                serde_json::from_slice(&bytes).context("external credential file is invalid")?;
-            let tokens = json
-                .get("tokens")
-                .and_then(Value::as_object)
-                .context("external credential file has no tokens object")?;
-            let access_token = tokens
-                .get("access_token")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .context("external credential has no access token")?;
-            StoredCredential {
-                provider: provider.clone(),
-                credential: Credential {
-                    access_token: access_token.to_owned(),
-                    id_token: tokens
-                        .get("id_token")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    refresh_token: tokens
-                        .get("refresh_token")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    expires_at_ms: 0,
-                    account_id: tokens
-                        .get("account_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    subject: None,
-                    server: None,
-                    org_id: None,
-                },
-                imported_from: Some(path.to_owned()),
-                external_refresh: true,
-            }
-        }
-    };
-    if let (Some(expected), Some(actual)) = (expected_subject, value.credential.subject.as_deref())
+    #[cfg(target_family = "wasm")]
     {
-        ensure!(
-            expected == actual,
-            "external credential identity changed; import it again"
-        );
+        let _ = (path, provider, expected_subject);
+        bail!("external host credential files are unavailable in the browser")
     }
-    ensure!(
-        value.credential.expires_at_ms <= 0
-            || !refresh_due(value.credential.expires_at_ms, now_ms()),
-        "external credential is expired"
-    );
-    Ok(StoredCredential {
-        provider,
-        imported_from: Some(path.to_owned()),
-        external_refresh: true,
-        ..value
-    })
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let bytes = fs::read(path).context("external credential file is unavailable")?;
+        let value = match serde_json::from_slice::<StoredCredential>(&bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                let json: Value = serde_json::from_slice(&bytes)
+                    .context("external credential file is invalid")?;
+                let tokens = json
+                    .get("tokens")
+                    .and_then(Value::as_object)
+                    .context("external credential file has no tokens object")?;
+                let access_token = tokens
+                    .get("access_token")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .context("external credential has no access token")?;
+                StoredCredential {
+                    provider: provider.clone(),
+                    credential: Credential {
+                        access_token: access_token.to_owned(),
+                        id_token: tokens
+                            .get("id_token")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        refresh_token: tokens
+                            .get("refresh_token")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        expires_at_ms: 0,
+                        account_id: tokens
+                            .get("account_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        subject: None,
+                        server: None,
+                        org_id: None,
+                    },
+                    imported_from: Some(path.to_owned()),
+                    external_refresh: true,
+                }
+            }
+        };
+        if let (Some(expected), Some(actual)) =
+            (expected_subject, value.credential.subject.as_deref())
+        {
+            ensure!(
+                expected == actual,
+                "external credential identity changed; import it again"
+            );
+        }
+        ensure!(
+            value.credential.expires_at_ms <= 0
+                || !refresh_due(value.credential.expires_at_ms, now_ms()),
+            "external credential is expired"
+        );
+        Ok(StoredCredential {
+            provider,
+            imported_from: Some(path.to_owned()),
+            external_refresh: true,
+            ..value
+        })
+    }
 }
 
 const GITHUB_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
@@ -492,19 +567,20 @@ pub struct ResolvedAuth {
 }
 
 fn continuation_identity(bytes: &[u8]) -> [u8; 32] {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut identity = [0; 32];
-    identity.copy_from_slice(digest.as_ref());
-    identity
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
 }
 
-fn json_agent() -> Result<Agent> {
-    Ok(Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .build()
-        .into())
+const AUTH_MAX_BYTES: usize = 512 * 1024;
+
+fn auth_request(req: HttpRequest) -> HttpRequest {
+    req.redirects(RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(15))
+        .max_body_bytes(AUTH_MAX_BYTES)
+}
+
+async fn send_auth(req: HttpRequest) -> Result<(HttpResponseHead, Vec<u8>), HttpError> {
+    http_port::send_bytes(auth_request(req)).await
 }
 
 fn string(value: &Value, key: &str) -> Result<String> {
@@ -545,20 +621,21 @@ fn console_verification_url(server: &str, value: &Value) -> Result<String> {
         .into())
 }
 
-pub fn start_device(kind: ProviderKind) -> Result<DeviceChallenge> {
-    let agent = json_agent()?;
+pub async fn start_device_async(kind: ProviderKind) -> Result<DeviceChallenge> {
     match kind {
         ProviderKind::GithubCopilot => {
-            let response = agent
-                .post(copilot_transport("https://github.com/login/device/code").as_ref())
-                .header("Accept", "application/json")
-                .send_form([("client_id", GITHUB_CLIENT_ID), ("scope", "read:user")])?;
+            let req = HttpRequest::post(
+                copilot_transport("https://github.com/login/device/code").as_ref(),
+            )
+            .header("Accept", "application/json")
+            .form_body(&[("client_id", GITHUB_CLIENT_ID), ("scope", "read:user")]);
+            let (head, bytes) = send_auth(req).await?;
             ensure!(
-                response.status().is_success(),
+                head.is_success(),
                 "GitHub device request returned HTTP {}",
-                response.status()
+                head.status
             );
-            let value: Value = response.into_body().read_json()?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             Ok(DeviceChallenge {
                 id: string(&value, "device_code")?,
                 user_code: string(&value, "user_code")?,
@@ -575,11 +652,10 @@ pub fn start_device(kind: ProviderKind) -> Result<DeviceChallenge> {
         }
         ProviderKind::Codex => {
             let issuer = endpoint_env("DL_CODEX_ISSUER", CODEX_ISSUER);
-            let value: Value = agent
-                .post(&format!("{issuer}/api/accounts/deviceauth/usercode"))
-                .send_json(serde_json::json!({"client_id": CODEX_CLIENT_ID}))?
-                .into_body()
-                .read_json()?;
+            let req = HttpRequest::post(format!("{issuer}/api/accounts/deviceauth/usercode"))
+                .json_body(&serde_json::json!({"client_id": CODEX_CLIENT_ID}))?;
+            let (_, bytes) = send_auth(req).await?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             Ok(DeviceChallenge {
                 id: string(&value, "device_auth_id")?,
                 user_code: string(&value, "user_code")?,
@@ -596,14 +672,11 @@ pub fn start_device(kind: ProviderKind) -> Result<DeviceChallenge> {
         }
         ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
             let server = endpoint_env("DL_OPENCODE_SERVER", OPENCODE_SERVER);
-            let value: Value = agent
-                .post(&format!(
-                    "{}/auth/device/code",
-                    server.trim_end_matches('/')
-                ))
-                .send_json(serde_json::json!({"client_id": OPENCODE_CLIENT_ID}))?
-                .into_body()
-                .read_json()?;
+            let req =
+                HttpRequest::post(format!("{}/auth/device/code", server.trim_end_matches('/')))
+                    .json_body(&serde_json::json!({"client_id": OPENCODE_CLIENT_ID}))?;
+            let (_, bytes) = send_auth(req).await?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             Ok(DeviceChallenge {
                 id: string(&value, "device_code")?,
                 user_code: string(&value, "user_code")?,
@@ -618,27 +691,40 @@ pub fn start_device(kind: ProviderKind) -> Result<DeviceChallenge> {
     }
 }
 
-pub fn poll_device(
+pub fn start_device(kind: ProviderKind) -> Result<DeviceChallenge> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        crate::spawn_port::block_on_native(start_device_async(kind))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = kind;
+        bail!("Synchronous device authentication is unavailable on WASM; use start_device_async")
+    }
+}
+
+pub async fn poll_device_async(
     kind: ProviderKind,
     challenge: &DeviceChallenge,
 ) -> Result<(PollState, Option<Credential>)> {
-    let agent = json_agent()?;
     match kind {
         ProviderKind::GithubCopilot => {
-            let response = agent
-                .post(copilot_transport("https://github.com/login/oauth/access_token").as_ref())
-                .header("Accept", "application/json")
-                .send_form([
-                    ("client_id", GITHUB_CLIENT_ID),
-                    ("device_code", challenge.id.as_str()),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ])?;
-            let status = response.status();
-            let value: Value = response.into_body().read_json()?;
+            let req = HttpRequest::post(
+                copilot_transport("https://github.com/login/oauth/access_token").as_ref(),
+            )
+            .header("Accept", "application/json")
+            .form_body(&[
+                ("client_id", GITHUB_CLIENT_ID),
+                ("device_code", challenge.id.as_str()),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ]);
+            let (head, bytes) = send_auth(req).await?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             if value.get("access_token").is_some() {
                 ensure!(
-                    status.is_success(),
-                    "GitHub token request returned HTTP {status}"
+                    head.is_success(),
+                    "GitHub token request returned HTTP {}",
+                    head.status
                 );
                 let token = string(&value, "access_token")?;
                 return Ok((
@@ -658,31 +744,38 @@ pub fn poll_device(
             let state = poll_error(&value);
             ensure!(
                 state != PollState::Failed,
-                "Invalid GitHub device token response (HTTP {status})"
+                "Invalid GitHub device token response (HTTP {})",
+                head.status
             );
             Ok((state, None))
         }
         ProviderKind::Codex => {
             let issuer = endpoint_env("DL_CODEX_ISSUER", CODEX_ISSUER);
-            let response = agent.post(&format!("{issuer}/api/accounts/deviceauth/token")).send_json(serde_json::json!({"device_auth_id": challenge.id, "user_code": challenge.user_code}));
-            let response = match response {
+            let req = HttpRequest::post(format!("{issuer}/api/accounts/deviceauth/token"))
+                .json_body(&serde_json::json!({
+                    "device_auth_id": challenge.id,
+                    "user_code": challenge.user_code
+                }))?;
+            let (_, bytes) = match send_auth(req).await {
                 Ok(response) => response,
                 Err(_) => return Ok((PollState::Pending, None)),
             };
-            let value: Value = response.into_body().read_json()?;
+            let value: Value = serde_json::from_slice(&bytes)?;
             if value.get("authorization_code").is_none() {
                 return Ok((poll_error(&value), None));
             }
             let code = string(&value, "authorization_code")?;
             let verifier = string(&value, "code_verifier")?;
-            let response = agent.post(&format!("{issuer}/oauth/token")).send_form([
+            let redirect_uri = format!("{issuer}/deviceauth/callback");
+            let token_req = HttpRequest::post(format!("{issuer}/oauth/token")).form_body(&[
                 ("grant_type", "authorization_code"),
                 ("code", code.as_str()),
-                ("redirect_uri", &format!("{issuer}/deviceauth/callback")),
+                ("redirect_uri", redirect_uri.as_str()),
                 ("client_id", CODEX_CLIENT_ID),
                 ("code_verifier", verifier.as_str()),
-            ])?;
-            let value: Value = response.into_body().read_json()?;
+            ]);
+            let (_, token_bytes) = send_auth(token_req).await?;
+            let value: Value = serde_json::from_slice(&token_bytes)?;
             Ok((
                 PollState::Ready,
                 Some(Credential {
@@ -699,8 +792,18 @@ pub fn poll_device(
         }
         ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
             let server = endpoint_env("DL_OPENCODE_SERVER", OPENCODE_SERVER);
-            let response = match agent.post(&format!("{server}/auth/device/token")).send_json(serde_json::json!({"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":challenge.id,"client_id":OPENCODE_CLIENT_ID})) { Ok(response) => response, Err(_) => return Ok((PollState::Pending, None)) };
-            let value: Value = response.into_body().read_json()?;
+            let req = HttpRequest::post(format!("{server}/auth/device/token")).json_body(
+                &serde_json::json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    "device_code": challenge.id,
+                    "client_id": OPENCODE_CLIENT_ID,
+                }),
+            )?;
+            let (_, bytes) = match send_auth(req).await {
+                Ok(response) => response,
+                Err(_) => return Ok((PollState::Pending, None)),
+            };
+            let value: Value = serde_json::from_slice(&bytes)?;
             if let Some(token) = value["access_token"].as_str() {
                 return Ok((
                     PollState::Ready,
@@ -726,6 +829,21 @@ pub fn poll_device(
     }
 }
 
+pub fn poll_device(
+    kind: ProviderKind,
+    challenge: &DeviceChallenge,
+) -> Result<(PollState, Option<Credential>)> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        crate::spawn_port::block_on_native(poll_device_async(kind, challenge))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (kind, challenge);
+        bail!("Synchronous device polling is unavailable on WASM; use poll_device_async")
+    }
+}
+
 fn poll_error(value: &Value) -> PollState {
     match value["error"].as_str() {
         Some("authorization_pending") => PollState::Pending,
@@ -745,7 +863,10 @@ fn expiry_from_value(value: &Value) -> i64 {
         })
 }
 
-fn refresh_credential(kind: ProviderKind, stored: &StoredCredential) -> Result<StoredCredential> {
+async fn refresh_credential(
+    kind: ProviderKind,
+    stored: &StoredCredential,
+) -> Result<StoredCredential> {
     ensure!(
         !stored.external_refresh,
         "external credentials are never refreshed by DL"
@@ -754,13 +875,33 @@ fn refresh_credential(kind: ProviderKind, stored: &StoredCredential) -> Result<S
         !stored.credential.refresh_token.trim().is_empty(),
         "credential has expired without a refresh token"
     );
-    let agent = json_agent()?;
     let value: Value = match kind {
-        ProviderKind::Codex => agent.post(&endpoint_env("DL_CODEX_REFRESH_URL", CODEX_REFRESH_URL)).send_json(serde_json::json!({"client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": stored.credential.refresh_token}))?.into_body().read_json()?,
+        ProviderKind::Codex => {
+            let req = HttpRequest::post(endpoint_env("DL_CODEX_REFRESH_URL", CODEX_REFRESH_URL))
+                .json_body(&serde_json::json!({
+                    "client_id": CODEX_CLIENT_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": stored.credential.refresh_token,
+                }))?;
+            let (_, bytes) = send_auth(req).await?;
+            serde_json::from_slice(&bytes)?
+        }
         ProviderKind::OpenCodeZen | ProviderKind::OpenCodeGo => {
             let default_server = endpoint_env("DL_OPENCODE_SERVER", OPENCODE_SERVER);
-            let server = stored.credential.server.as_deref().unwrap_or(&default_server);
-            agent.post(&format!("{server}/auth/device/token")).send_json(serde_json::json!({"grant_type":"refresh_token","refresh_token":stored.credential.refresh_token,"client_id":OPENCODE_CLIENT_ID}))?.into_body().read_json()?
+            let server = stored
+                .credential
+                .server
+                .as_deref()
+                .unwrap_or(&default_server);
+            let req = HttpRequest::post(format!("{server}/auth/device/token")).json_body(
+                &serde_json::json!({
+                    "grant_type": "refresh_token",
+                    "refresh_token": stored.credential.refresh_token,
+                    "client_id": OPENCODE_CLIENT_ID,
+                }),
+            )?;
+            let (_, bytes) = send_auth(req).await?;
+            serde_json::from_slice(&bytes)?
         }
         _ => bail!("provider does not support refresh"),
     };
@@ -786,7 +927,7 @@ fn refresh_credential(kind: ProviderKind, stored: &StoredCredential) -> Result<S
     })
 }
 
-fn ensure_opencode_org(agent: &Agent, credential: &mut Credential, diagnostic: bool) -> Result<()> {
+async fn ensure_opencode_org(credential: &mut Credential, diagnostic: bool) -> Result<()> {
     if credential
         .org_id
         .as_deref()
@@ -796,16 +937,14 @@ fn ensure_opencode_org(agent: &Agent, credential: &mut Credential, diagnostic: b
     }
     let default_server = endpoint_env("DL_OPENCODE_SERVER", OPENCODE_SERVER);
     let server = credential.server.as_deref().unwrap_or(&default_server);
-    let mut response = agent
-        .get(&format!("{server}/api/orgs"))
-        .header(
-            "Authorization",
-            format!("Bearer {}", credential.access_token),
-        )
-        .call()?;
-    if !response.status().is_success() {
+    let req = HttpRequest::get(format!("{server}/api/orgs")).header(
+        "Authorization",
+        format!("Bearer {}", credential.access_token),
+    );
+    let (head, bytes) = send_auth(req).await?;
+    if !head.is_success() {
         if diagnostic {
-            let error = crate::provider_probe::http_error(&mut response);
+            let error = crate::provider_probe::http_error(head.status, &bytes);
             bail!(
                 "{}",
                 crate::provider_probe::redact_secrets(
@@ -814,12 +953,9 @@ fn ensure_opencode_org(agent: &Agent, credential: &mut Credential, diagnostic: b
                 )
             );
         }
-        bail!(
-            "OpenCode workspace lookup returned HTTP {}",
-            response.status()
-        );
+        bail!("OpenCode workspace lookup returned HTTP {}", head.status);
     }
-    let value: Value = response.into_body().read_json()?;
+    let value: Value = serde_json::from_slice(&bytes)?;
     credential.org_id = value
         .as_array()
         .and_then(|items| items.first())
@@ -878,20 +1014,18 @@ fn copilot_session_base(token: &str) -> Result<String> {
     }
 }
 
-fn exchange_copilot_session(github_token: &str) -> Result<ResolvedAuth> {
-    let response = json_agent()?
-        .get(copilot_transport(COPILOT_EXCHANGE_URL).as_ref())
+async fn exchange_copilot_session(github_token: &str) -> Result<ResolvedAuth> {
+    let req = HttpRequest::get(copilot_transport(COPILOT_EXCHANGE_URL).as_ref())
         .header("Authorization", format!("Bearer {github_token}"))
         .header("Accept", "application/json")
         .header("User-Agent", COPILOT_USER_AGENT)
         .header("Editor-Version", COPILOT_EDITOR_VERSION)
-        .header("X-Github-Api-Version", COPILOT_API_VERSION)
-        .call()?;
-    if !response.status().is_success() {
-        return Err(ureq::Error::StatusCode(response.status().as_u16()))
-            .context("Copilot token exchange");
+        .header("X-Github-Api-Version", COPILOT_API_VERSION);
+    let (head, bytes) = send_auth(req).await?;
+    if !head.is_success() {
+        return Err(AuthHttpStatusError(head.status)).context("Copilot token exchange");
     }
-    let value: Value = response.into_body().read_json()?;
+    let value: Value = serde_json::from_slice(&bytes)?;
     let token = string(&value, "token")?;
     ensure!(
         token != github_token,
@@ -916,21 +1050,21 @@ fn exchange_copilot_session(github_token: &str) -> Result<ResolvedAuth> {
     })
 }
 
-pub(crate) fn resolve_request_auth(
+pub(crate) async fn resolve_request_auth_async(
     provider: &Provider,
     oauth: Option<&OAuthBinding>,
 ) -> Result<ResolvedAuth> {
-    resolve_auth(provider, oauth, true)
+    resolve_auth_async(provider, oauth, true).await
 }
 
-pub(crate) fn resolve_probe_auth(
+pub(crate) async fn resolve_probe_auth_async(
     provider: &Provider,
     oauth: Option<&OAuthBinding>,
 ) -> Result<ResolvedAuth> {
-    resolve_auth(provider, oauth, false)
+    resolve_auth_async(provider, oauth, false).await
 }
 
-fn resolve_auth(
+async fn resolve_auth_async(
     provider: &Provider,
     oauth: Option<&OAuthBinding>,
     for_request: bool,
@@ -949,7 +1083,7 @@ fn resolve_auth(
             github_token,
             auth_file,
         } if oauth.is_none() && auth_file.is_empty() && !github_token.trim().is_empty() => {
-            exchange_copilot_session(github_token)
+            exchange_copilot_session(github_token).await
         }
         Provider::Codex {
             api_key: Some(api_key),
@@ -977,15 +1111,19 @@ fn resolve_auth(
         Provider::GithubCopilot { .. } | Provider::Codex { .. } | Provider::OpenCodeGo { .. } => {
             oauth
                 .context("Sign in before using this provider")?
-                .resolve(provider, for_request)
+                .resolve_async(provider, for_request)
+                .await
         }
-        Provider::OpenCodeZen { .. } => oauth
-            .context("Sign in before using this provider")?
-            .resolve(provider, for_request),
+        Provider::OpenCodeZen { .. } => {
+            oauth
+                .context("Sign in before using this provider")?
+                .resolve_async(provider, for_request)
+                .await
+        }
     }
 }
 
-fn resolve_oauth(
+async fn resolve_oauth(
     provider: &Provider,
     mut stored: StoredCredential,
     for_request: bool,
@@ -1001,10 +1139,10 @@ fn resolve_oauth(
             usable_for_probe(&stored.credential),
             "Sign in again to use GitHub Copilot"
         );
-        return exchange_copilot_session(&stored.credential.access_token);
+        return exchange_copilot_session(&stored.credential.access_token).await;
     }
     if for_request && refresh_due(stored.credential.expires_at_ms, now_ms()) {
-        stored = refresh_credential(kind, &stored)?;
+        stored = refresh_credential(kind, &stored).await?;
         commit(stored.clone())?;
     }
     ensure!(
@@ -1028,7 +1166,7 @@ fn resolve_oauth(
             stored.credential.server = Some(OPENCODE_SERVER.into());
         }
         let before = stored.credential.org_id.clone();
-        ensure_opencode_org(&json_agent()?, &mut stored.credential, !for_request)?;
+        ensure_opencode_org(&mut stored.credential, !for_request).await?;
         if for_request && before != stored.credential.org_id {
             commit(stored.clone())?;
         }

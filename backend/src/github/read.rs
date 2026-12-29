@@ -2,18 +2,21 @@
 //! search share the same durable allowance (AgentGithubRead.ReadScope).
 use super::{Binding, Github, Route, decode, live, positive, search};
 use crate::{
-    Actor, Request, agent_tool::McpCorrelation, kernel::Turn, mcp::WorkerReceipt, store::Store,
+    Actor, Request,
+    agent_tool::McpCorrelation,
+    http_port::{self, HttpRequest, HttpResponseHead, RedirectPolicy},
+    kernel::Turn,
+    mcp::WorkerReceipt,
+    spawn_port::{self, PlatformSend},
+    store::Store,
+    time_port::Duration,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io::Read,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use std::sync::{Arc, mpsc};
 
 // Retired attestation calls cannot be replayed. Settle only their old pending
 // rows as failures so their original Provider correlations can still resume.
@@ -359,14 +362,15 @@ impl Github {
             args,
             &selected.correlation,
             route,
-            move || {
+            async move {
                 if let Some(slug) = slug {
                     queried.repository = super::resolve_slug(
                         auth.as_ref().context("GitHub account is unavailable")?,
                         &slug,
-                    )?;
+                    )
+                    .await?;
                 }
-                fetch(api, auth, queried)
+                fetch(api, auth, queried).await
             },
         )
     }
@@ -396,9 +400,10 @@ impl Github {
             json!({"api":request}),
             &selected.correlation,
             ReadFence::Account(account.epoch.clone()),
-            move || {
+            async move {
                 let result = request
-                    .execute(&auth, true)?
+                    .execute(&auth, true)
+                    .await?
                     .context("GitHub API response unavailable")?;
                 Ok(serde_json::to_string(&result)?)
             },
@@ -432,7 +437,7 @@ impl Github {
             json!({"search":query,"epoch":account.epoch}),
             &selected.correlation,
             ReadFence::Account(account.epoch.clone()),
-            move || search::fetch(token, query),
+            async move { search::fetch(token, query).await },
         )
     }
 }
@@ -445,7 +450,7 @@ fn start_read(
     args: Value,
     correlation: &McpCorrelation,
     route: ReadFence,
-    fetch: impl FnOnce() -> Result<String> + Send + 'static,
+    fetch: impl std::future::Future<Output = Result<String>> + PlatformSend + 'static,
 ) -> Result<Option<Pending>> {
     let db = s.mcp_db();
     let request = serde_json::to_string(r)?;
@@ -459,11 +464,9 @@ fn start_read(
     tx.commit()?;
     let (sender, receiver) = mpsc::channel();
     // A failed spawn disconnects the receiver and is recorded as failed.
-    let _ = std::thread::Builder::new()
-        .name("dl-github-read".into())
-        .spawn(move || {
-            let _ = sender.send(fetch().ok());
-        });
+    let _ = spawn_port::spawn_future("dl-github-read", async move {
+        let _ = sender.send(fetch.await.ok());
+    });
     Ok(Some(Pending {
         seq,
         scope,
@@ -624,59 +627,44 @@ fn history_matching(
 
 pub(super) struct ReadClient {
     api: url::Url,
-    token: Option<ureq::http::HeaderValue>,
-    agent: ureq::Agent,
+    token: Option<String>,
 }
 
 impl ReadClient {
-    pub(super) fn new(api: url::Url, token: Option<ureq::http::HeaderValue>) -> Self {
-        Self {
-            api,
-            token,
-            agent: ureq::Agent::config_builder()
-                .https_only(true)
-                .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(15)))
-                .build()
-                .into(),
-        }
+    pub(super) fn new(api: url::Url, token: Option<String>) -> Self {
+        Self { api, token }
     }
 
-    pub(super) fn get(
+    pub(super) async fn get(
         &self,
         url: &url::Url,
         accept: &str,
         page: Option<u64>,
     ) -> Result<(Vec<u8>, Option<u64>)> {
-        let mut req = self
-            .agent
-            .get(url.as_str())
+        let mut req = HttpRequest::get(url.as_str())
+            .https_only(true)
+            .redirects(RedirectPolicy::None)
+            .global_timeout(Duration::from_secs(15))
+            .max_body_bytes(super::MAX_PAYLOAD)
             .header("accept", accept)
             .header("user-agent", "Daat-Locus-GitHub-Read");
         if let Some(auth) = &self.token {
             req = req.header("authorization", auth);
         }
-        let mut reply = req.call()?;
-        ensure!(reply.status() == 200, "GitHub returned no read result");
+        let (head, body) = http_port::send_bytes(req).await?;
+        ensure!(head.status == 200, "GitHub returned no read result");
         let next = match page {
-            Some(n) => next_page(reply.headers(), url, n)?,
+            Some(n) => next_page(&head, url, n)?,
             None => None,
         };
-        let mut bytes = Vec::new();
-        reply
-            .body_mut()
-            .with_config()
-            .limit(super::MAX_PAYLOAD as u64)
-            .reader()
-            .read_to_end(&mut bytes)?;
-        Ok((bytes, next))
+        Ok((body, next))
     }
 
-    fn json(&self, path: &str) -> Result<Value> {
-        decode(&self.get(&self.api.join(path)?, JSON, None)?.0)
+    async fn json(&self, path: &str) -> Result<Value> {
+        decode(&self.get(&self.api.join(path)?, JSON, None).await?.0)
     }
 
-    fn page(
+    async fn page(
         &self,
         path: &str,
         page: u64,
@@ -689,17 +677,21 @@ impl ReadClient {
         if let Some(state) = state {
             url.query_pairs_mut().append_pair("state", state.as_str());
         }
-        let (bytes, next) = self.get(&url, JSON, Some(page))?;
+        let (bytes, next) = self.get(&url, JSON, Some(page)).await?;
         Ok((decode(&bytes)?, next))
     }
 }
 
 // GitHub can use canonical names instead of numeric repository paths in Link.
 // An advertised URL supplies only a page number; it is never requested.
-fn next_page(headers: &ureq::http::HeaderMap, url: &url::Url, page: u64) -> Result<Option<u64>> {
+fn next_page(head: &HttpResponseHead, url: &url::Url, page: u64) -> Result<Option<u64>> {
     let mut next = None;
-    for line in headers.get_all("link") {
-        for entry in line.to_str()?.split(',') {
+    for (_, line) in head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("link"))
+    {
+        for entry in line.split(',') {
             let Some((target, relation)) = entry.trim().split_once('>') else {
                 continue;
             };
@@ -766,7 +758,12 @@ fn sha(value: &Value) -> Result<&str> {
         .context("Missing GitHub SHA")
 }
 
-fn contents(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64) -> Result<Value> {
+async fn contents(
+    client: &ReadClient,
+    root: &str,
+    scope: &GithubReadScope,
+    page: u64,
+) -> Result<Value> {
     let path = scope.path.as_deref().unwrap_or_default();
     let mut url = client.api.join(&format!("{root}/contents"))?;
     if !path.is_empty() {
@@ -777,7 +774,7 @@ fn contents(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64)
     if let Some(git_ref) = &scope.git_ref {
         url.query_pairs_mut().append_pair("ref", git_ref);
     }
-    let value = decode(&client.get(&url, JSON, None)?.0)?;
+    let value = decode(&client.get(&url, JSON, None).await?.0)?;
     if let Some(rows) = value.as_array() {
         let start = window_start(page, PAGE_SIZE, rows.len());
         let mut entries = Vec::new();
@@ -834,11 +831,7 @@ fn contents(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64)
     )
 }
 
-fn fetch(
-    api: url::Url,
-    token: Option<ureq::http::HeaderValue>,
-    scope: GithubReadScope,
-) -> Result<String> {
+async fn fetch(api: url::Url, token: Option<String>, scope: GithubReadScope) -> Result<String> {
     let repo = scope.repository;
     let root = format!("repositories/{repo}");
     let client = ReadClient::new(api, token);
@@ -847,7 +840,7 @@ fn fetch(
     let state = Some(scope.state.unwrap_or(GithubReadState::All));
     let op = scope.operation;
     let value = if matches!(op, Issue | Issues | IssueComments | Repository) {
-        let repository = client.json(&root)?;
+        let repository = client.json(&root).await?;
         ensure!(
             positive(&repository["id"])? == repo,
             "GitHub repository does not match the read scope"
@@ -855,13 +848,13 @@ fn fetch(
         if op == Repository {
             json!({"id":repo,"name":super::bounded_text(&repository["full_name"]),"description":super::bounded_text(&repository["description"]),"default_branch":super::bounded_text(&repository["default_branch"]),"private":repository["private"],"archived":repository["archived"],"has_issues":repository["has_issues"]})
         } else {
-            issues(&client, &root, &repository, &scope, page, state)?
+            issues(&client, &root, &repository, &scope, page, state).await?
         }
     } else {
         match op {
-            Contents => contents(&client, &root, &scope, page)?,
+            Contents => contents(&client, &root, &scope, page).await?,
             Branches => {
-                let (value, next) = client.page(&format!("{root}/branches"), page, None)?;
+                let (value, next) = client.page(&format!("{root}/branches"), page, None).await?;
                 let mut branches = Vec::new();
                 for row in page_rows(&value)? {
                     let name = row["name"].as_str().context("Missing GitHub branch name")?;
@@ -870,7 +863,7 @@ fn fetch(
                 json!({"page":page,"next_page":next,"branches":branches})
             }
             Pulls => {
-                let (value, next) = client.page(&format!("{root}/pulls"), page, state)?;
+                let (value, next) = client.page(&format!("{root}/pulls"), page, state).await?;
                 let mut pulls = Vec::new();
                 for row in page_rows(&value)? {
                     ensure!(
@@ -881,7 +874,7 @@ fn fetch(
                 }
                 json!({"page":page,"next_page":next,"pulls":pulls})
             }
-            _ => pull(&client, &root, &scope, page)?,
+            _ => pull(&client, &root, &scope, page).await?,
         }
     };
     let text = match (op, value) {
@@ -895,7 +888,7 @@ fn fetch(
     Ok(text)
 }
 
-fn issues(
+async fn issues(
     client: &ReadClient,
     root: &str,
     repository: &Value,
@@ -931,21 +924,21 @@ fn issues(
                 == Some(&expected)
     };
     if let Some(number) = scope.number {
-        let row = client.json(&format!("{root}/issues/{number}"))?;
+        let row = client.json(&format!("{root}/issues/{number}")).await?;
         ensure!(
             evidence(&row, number),
             "GitHub issue does not match the read scope"
         );
         if scope.operation == GithubReadOperation::IssueComments {
             let target = client.api.join(&format!("repos/{name}/issues/{number}"))?;
-            comments(client, root, number, target.as_str(), page)
+            comments(client, root, number, target.as_str(), page).await
         } else {
             Ok(
                 json!({"number":number,"title":super::bounded_text(&row["title"]),"state":field(&row,"state",16),"body":super::bounded_text(&row["body"])}),
             )
         }
     } else {
-        let (value, next) = client.page(&format!("{root}/issues"), page, state)?;
+        let (value, next) = client.page(&format!("{root}/issues"), page, state).await?;
         let rows = page_rows(&value)?;
         let mut summaries = Vec::new();
         for row in rows.iter().filter(|row| row.get("pull_request").is_none()) {
@@ -960,14 +953,16 @@ fn issues(
     }
 }
 
-fn comments(
+async fn comments(
     client: &ReadClient,
     root: &str,
     number: u64,
     issue_url: &str,
     page: u64,
 ) -> Result<Value> {
-    let (value, next) = client.page(&format!("{root}/issues/{number}/comments"), page, None)?;
+    let (value, next) = client
+        .page(&format!("{root}/issues/{number}/comments"), page, None)
+        .await?;
     let mut comments = Vec::new();
     for row in page_rows(&value)? {
         ensure!(
@@ -979,11 +974,16 @@ fn comments(
     Ok(json!({"page":page,"next_page":next,"comments":comments}))
 }
 
-fn pull(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64) -> Result<Value> {
+async fn pull(
+    client: &ReadClient,
+    root: &str,
+    scope: &GithubReadScope,
+    page: u64,
+) -> Result<Value> {
     use GithubReadOperation::*;
     let pull = scope.number.context("Missing GitHub PR number")?;
     let path = format!("{root}/pulls/{pull}");
-    let pr = client.json(&path)?;
+    let pr = client.json(&path).await?;
     ensure!(
         positive(&pr["base"]["repo"]["id"])? == scope.repository
             && positive(&pr["number"])? == pull,
@@ -1003,17 +1003,18 @@ fn pull(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64) -> 
                     &client.api.join(&path)?,
                     "application/vnd.github.diff",
                     None,
-                )?
+                )
+                .await?
                 .0,
         )?),
         PullComments => {
             let url = pr["issue_url"]
                 .as_str()
                 .context("Missing GitHub PR issue URL")?;
-            comments(client, root, pull, url, page)?
+            comments(client, root, pull, url, page).await?
         }
         Files => {
-            let (value, next) = client.page(&format!("{path}/files"), page, None)?;
+            let (value, next) = client.page(&format!("{path}/files"), page, None).await?;
             let summary: Vec<_> = page_rows(&value)?
                 .iter()
                 .map(|row| {
@@ -1026,14 +1027,15 @@ fn pull(client: &ReadClient, root: &str, scope: &GithubReadScope, page: u64) -> 
             json!({"page":page,"next_page":next,"files":summary})
         }
         Reviews => {
-            let (value, next) = client.page(&format!("{path}/reviews"), page, None)?;
+            let (value, next) = client.page(&format!("{path}/reviews"), page, None).await?;
             let summary: Vec<_> = page_rows(&value)?.iter().map(|row| json!({"id":row["id"].as_u64(),"author":field(&row["user"],"login",64),"state":field(row,"state",24),"body":field(row,"body",LIST_TEXT),"commit_id":field(row,"commit_id",40)})).collect();
             json!({"page":page,"next_page":next,"reviews":summary})
         }
         Checks => {
             let head = sha(&pr["head"]["sha"])?;
-            let (value, next) =
-                client.page(&format!("{root}/commits/{head}/check-runs"), page, None)?;
+            let (value, next) = client
+                .page(&format!("{root}/commits/{head}/check-runs"), page, None)
+                .await?;
             let rows = page_rows(&value["check_runs"])?;
             ensure!(
                 rows.iter().all(|r| r["head_sha"] == head),

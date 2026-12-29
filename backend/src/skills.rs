@@ -3,9 +3,13 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(not(target_family = "wasm"))]
 use std::fs::{self, File};
+#[cfg(not(target_family = "wasm"))]
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Entry {
@@ -16,6 +20,7 @@ pub struct Entry {
 
 pub(crate) type Catalog = BTreeMap<String, Entry>;
 
+#[cfg(not(target_family = "wasm"))]
 #[derive(Deserialize)]
 struct Frontmatter {
     name: Option<String>,
@@ -25,6 +30,7 @@ struct Frontmatter {
     metadata: Option<yaml_serde::Value>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn opted_out(frontmatter: &Frontmatter) -> bool {
     if let Some(value) = frontmatter.metadata.as_ref()
         && let Some(value) = value.get("opencode/autoinvoke")
@@ -35,6 +41,7 @@ fn opted_out(frontmatter: &Frontmatter) -> bool {
     frontmatter.disable_model_invocation == Some(true)
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn manifests(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let manifest = directory.join("SKILL.md");
     if let Ok(metadata) = fs::symlink_metadata(&manifest)
@@ -64,6 +71,7 @@ fn manifests(root: &Path, directory: &Path, out: &mut Vec<PathBuf>) -> Result<()
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn frontmatter(file: &Path) -> std::io::Result<Option<String>> {
     let mut reader = BufReader::new(File::open(file)?);
     let mut line = String::new();
@@ -84,6 +92,7 @@ fn frontmatter(file: &Path) -> std::io::Result<Option<String>> {
 }
 
 /// Sources are ordered lowest to highest precedence; later IDs replace earlier ones.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn scan(sources: &[(PathBuf, String, PathBuf)]) -> Result<Catalog> {
     let mut result = Catalog::new();
     for (source, bash_root, boundary) in sources {
@@ -162,6 +171,11 @@ pub(crate) fn scan(sources: &[(PathBuf, String, PathBuf)]) -> Result<Catalog> {
         }
     }
     Ok(result)
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn scan(_sources: &[(PathBuf, String, PathBuf)]) -> Result<Catalog> {
+    Ok(Catalog::new())
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

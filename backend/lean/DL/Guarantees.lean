@@ -7,6 +7,8 @@ import DL.Native
 import DL.Adapter
 import DL.Editing
 import DL.Fork
+import DL.CrossDeviceFork
+import DL.DeviceFederation
 import DL.FrontendSettings
 import DL.UserProfile
 import DL.HeaderTemplate
@@ -15,7 +17,6 @@ import DL.ProviderProbe
 import DL.ModelDiscovery
 import DL.ProviderNetwork
 import DL.ProviderModels
-import DL.Sandbox
 import DL.CommandRuntime
 import DL.Terminal
 import DL.Thread
@@ -33,8 +34,8 @@ theorem commandRuntimeVerified : CommandRuntime.FeatureSpec := CommandRuntime.ve
 theorem sessionAgentReloadVerified : SessionAgentReload.Contract :=
   SessionAgentReload.verified
 
-theorem terminalVerified (port : Sandbox.NativePort) : Terminal.FeatureSpec port :=
-  Terminal.verified port (Sandbox.verified port) commandRuntimeVerified
+theorem terminalVerified : Terminal.FeatureSpec :=
+  Terminal.verified commandRuntimeVerified
 
 /-- Once a restart fences a registered invocation, no later transition can mint
     a new send permit for it, including an authority update or another restart. -/
@@ -169,8 +170,8 @@ theorem appVerified (d : Device) : AppSpec d :=
    App.dispatchAuthority,App.staleRejected,App.recoverJob,
    fun old path => noReplay old (App.kernelPath path),Feed.atCursor,Feed.handleReceipt⟩
 
-structure TerminalContract (d : Device) (sandbox : Sandbox.NativePort) : Prop where
-  tools : Terminal.FeatureSpec sandbox
+structure TerminalContract (d : Device) : Prop where
+  tools : Terminal.FeatureSpec
   noReissue : ∀ {s t c}, Event.registerCall c ∈ s →
     Steps (fun s t => ∃ e, (model d).step s e t) (.restart :: s) t →
     Terminal.recover true false = .unknown ∧ ¬ Enabled (model d) t (.issue c)
@@ -178,15 +179,19 @@ structure TerminalContract (d : Device) (sandbox : Sandbox.NativePort) : Prop wh
     .issue c ∈ s ∧ d.receipt c = some o
   guestHomeReady : ∀ {reexec workspace home uid gid apk tty},
     Terminal.GuestAssumptions true reexec workspace home uid gid apk tty →
-    Terminal.guestLaunch true = some .direct ∧ reexec ∧ workspace ∧ home ∧
+    Terminal.guestLaunch true = true ∧ reexec ∧ workspace ∧ home ∧
       uid = Terminal.guestRootId ∧ gid = Terminal.guestRootId ∧ apk
+  wasmGuestReady : ∀ {snap ws sh ex},
+    Terminal.WasmGuestAssumptions true snap ws sh ex →
+    Terminal.wasmGuestLaunch true = true ∧ snap ∧ ws ∧ sh ∧ ex
 
-theorem terminalContract (d : Device) (sandbox : Sandbox.NativePort) : TerminalContract d sandbox :=
-  ⟨terminalVerified sandbox, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
-   fun h => ⟨Terminal.guestLaunchDirect true, h.probeWitness rfl⟩⟩
+theorem terminalContract (d : Device) : TerminalContract d :=
+  ⟨terminalVerified, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
+   fun h => ⟨Terminal.guestLaunchReady true, h.probeWitness rfl⟩,
+   fun h => ⟨Terminal.wasmGuestLaunchReady true, h.bootWitness rfl⟩⟩
 
-theorem verified (d : Device) (platform : Native.PlatformAssumptions) (sandbox : Sandbox.NativePort) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ Sandbox.FeatureSpec sandbox ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d sandbox ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract ∧ AgentCompletion.Contract ∧ AgentWorkerLifecycle.Contract ∧ AgentSkills.Contract :=
-   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,Sandbox.verified sandbox,commandRuntimeVerified,terminalContract d sandbox,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified,AgentCompletion.verified,AgentWorkerLifecycle.verified,AgentSkills.verified⟩
+theorem verified (d : Device) (platform : Native.PlatformAssumptions) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ CrossDeviceFork.Contract d ∧ DeviceFederation.Contract ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract ∧ AgentCompletion.Contract ∧ AgentWorkerLifecycle.Contract ∧ AgentSkills.Contract :=
+   ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,CrossDeviceFork.verified d,DeviceFederation.verified,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,commandRuntimeVerified,terminalContract d,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified,AgentCompletion.verified,AgentWorkerLifecycle.verified,AgentSkills.verified⟩
 
 namespace Scenario
 

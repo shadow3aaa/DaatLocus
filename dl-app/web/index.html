@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="color-scheme" content="dark light">
+    <title>DaatLocus</title>
+    <style>
+        :root {
+            --dl-bg: #111318;
+            --dl-surface: #1d2026;
+            --dl-border: rgba(255, 255, 255, 0.09);
+            --dl-fg: #e2e2e9;
+            --dl-muted: #9aa0ac;
+            --dl-accent: #a8c7fa;
+            --dl-track: rgba(168, 199, 250, 0.16);
+            --dl-error-bg: rgba(147, 0, 10, 0.28);
+            --dl-error-border: rgba(255, 180, 171, 0.35);
+            --dl-error-fg: #ffb4ab;
+        }
+
+        @media (prefers-color-scheme: light) {
+            :root {
+                --dl-bg: #f8f9ff;
+                --dl-surface: #ffffff;
+                --dl-border: rgba(25, 28, 34, 0.10);
+                --dl-fg: #191c22;
+                --dl-muted: #555f71;
+                --dl-accent: #2b5ea7;
+                --dl-track: rgba(43, 94, 167, 0.14);
+                --dl-error-bg: #ffdad6;
+                --dl-error-border: rgba(186, 26, 26, 0.30);
+                --dl-error-fg: #93000a;
+            }
+        }
+
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
+
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: var(--dl-bg);
+            color: var(--dl-fg);
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            -webkit-font-smoothing: antialiased;
+            overscroll-behavior: none;
+        }
+
+        #dl_app_lib {
+            display: block;
+            width: 100dvw;
+            height: 100dvh;
+            outline: none;
+            touch-action: none;
+        }
+
+        #dl-boot-screen {
+            position: fixed;
+            inset: 0;
+            z-index: 1000;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 24px;
+            background: var(--dl-bg);
+            transition: opacity 180ms ease-out;
+        }
+
+        #dl-boot-screen.dl-boot-hidden {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .dl-boot-card {
+            width: min(420px, 100%);
+            padding: 28px 28px 24px;
+            border-radius: 20px;
+            background: var(--dl-surface);
+            border: 1px solid var(--dl-border);
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.22);
+        }
+
+        .dl-boot-header {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .dl-boot-mark {
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: var(--dl-track);
+            border: 1px solid var(--dl-border);
+            display: grid;
+            place-items: center;
+            color: var(--dl-accent);
+            font-weight: 700;
+            font-size: 14px;
+            letter-spacing: 0.04em;
+        }
+
+        .dl-boot-title {
+            margin: 0;
+            font-size: 18px;
+            font-weight: 600;
+            letter-spacing: -0.01em;
+        }
+
+        .dl-boot-progress {
+            position: relative;
+            width: 100%;
+            height: 4px;
+            border-radius: 999px;
+            overflow: hidden;
+            background: var(--dl-track);
+            margin-bottom: 14px;
+        }
+
+        .dl-boot-progress-bar {
+            position: absolute;
+            inset: 0 auto 0 0;
+            width: 42%;
+            border-radius: 999px;
+            background: var(--dl-accent);
+            animation: dl-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+        }
+
+        @keyframes dl-indeterminate {
+            0%   { transform: translateX(-110%); }
+            100% { transform: translateX(350%); }
+        }
+
+        .dl-boot-status {
+            margin: 0;
+            font-size: 13px;
+            line-height: 1.45;
+            color: var(--dl-muted);
+        }
+
+        .dl-boot-error {
+            display: none;
+            margin-top: 14px;
+            padding: 12px 14px;
+            border-radius: 12px;
+            background: var(--dl-error-bg);
+            border: 1px solid var(--dl-error-border);
+            color: var(--dl-error-fg);
+            font-size: 12.5px;
+            line-height: 1.5;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
+        .dl-boot-error.visible {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="dl_app_lib" tabindex="0" aria-label="DaatLocus Application Canvas"></canvas>
+
+    <div id="dl-boot-screen" role="status" aria-live="polite">
+        <div class="dl-boot-card">
+            <div class="dl-boot-header">
+                <div class="dl-boot-mark" aria-hidden="true">DL</div>
+                <h1 class="dl-boot-title">DaatLocus</h1>
+            </div>
+            <div class="dl-boot-progress" id="dl-boot-progress">
+                <div class="dl-boot-progress-bar"></div>
+            </div>
+            <p class="dl-boot-status" id="dl-boot-status">Initializing local workspace and WebAssembly runtime…</p>
+            <div class="dl-boot-error" id="dl-boot-error" role="alert"></div>
+        </div>
+    </div>
+
+    <script type="module">
+        const baseUrl = new URL("./", document.baseURI);
+        const resolveAsset = (rel) => new URL(rel, baseUrl).toString();
+
+        // Worker and Linux VM asset URLs consumed by `dl-backend::web_vfs` and
+        // `dl-backend::terminal::wasm_linux` across root or subpath deployments.
+        window.__DL_WEB_CONFIG__ = Object.freeze({
+            opfsRootDir: "daat-locus-v1",
+            opfsWorkerUrl: resolveAsset("opfs-sync-worker.js"),
+            vmWorkerUrl: resolveAsset("dl-vm-worker.js"),
+            linux: Object.freeze({
+                v86JsUrl: resolveAsset("linux/libv86.js"),
+                v86WasmUrl: resolveAsset("linux/v86.wasm"),
+                fzstdJsUrl: resolveAsset("linux/fzstd.js"),
+                biosUrl: resolveAsset("linux/seabios.bin"),
+                vgaBiosUrl: resolveAsset("linux/vgabios.bin"),
+                vmstateUrl: resolveAsset("linux/vmstate.bin.zst"),
+                bzimageUrl: resolveAsset("linux/bzImage"),
+                initrdUrl: resolveAsset("linux/initrd.img"),
+                rootfsJsonUrl: resolveAsset("linux/rootfs.json"),
+                rootfsFlatUrl: resolveAsset("linux/rootfs-flat/"),
+                dlBashUrl: resolveAsset("linux/dl-bash"),
+            }),
+        });
+
+        const bootScreen = document.getElementById("dl-boot-screen");
+        const bootStatus = document.getElementById("dl-boot-status");
+        const bootProgress = document.getElementById("dl-boot-progress");
+        const bootError = document.getElementById("dl-boot-error");
+
+        function setBootStatus(message) {
+            if (bootStatus) bootStatus.textContent = String(message);
+        }
+
+        function showBootError(title, detail) {
+            if (bootProgress) bootProgress.style.display = "none";
+            setBootStatus(title);
+            if (bootError) {
+                bootError.textContent = String(detail);
+                bootError.classList.add("visible");
+            }
+        }
+
+        function hideBootScreen() {
+            if (!bootScreen) return;
+            bootScreen.classList.add("dl-boot-hidden");
+            setTimeout(() => {
+                if (bootScreen.parentNode) {
+                    bootScreen.parentNode.removeChild(bootScreen);
+                }
+            }, 220);
+        }
+
+        // Host folder import helper (`showDirectoryPicker` on Chromium,
+        // `<input webkitdirectory>` fallback on Firefox/Safari) copying files
+        // into OPFS `daat-locus-v1/workspaces/<folder>` for the Linux VM.
+        async function importHostDirectoryToOpfs(targetWorkspaceName) {
+            if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") {
+                throw new Error("Origin Private File System (OPFS) is unavailable in this browser.");
+            }
+            const opfsRoot = await navigator.storage.getDirectory();
+            const appRoot = await opfsRoot.getDirectoryHandle("daat-locus-v1", { create: true });
+            const wsRoot = await appRoot.getDirectoryHandle("workspaces", { create: true });
+
+            if (typeof window.showDirectoryPicker === "function") {
+                const picked = await window.showDirectoryPicker({ mode: "read" });
+                const destName = targetWorkspaceName || `project-${picked.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+                const destDir = await wsRoot.getDirectoryHandle(destName, { create: true });
+
+                async function copyDir(srcHandle, dstHandle) {
+                    for await (const [name, entry] of srcHandle.entries()) {
+                        if (name === ".git") continue;
+                        if (entry.kind === "directory") {
+                            const sub = await dstHandle.getDirectoryHandle(name, { create: true });
+                            await copyDir(entry, sub);
+                        } else if (entry.kind === "file") {
+                            const file = await entry.getFile();
+                            const outFile = await dstHandle.getFileHandle(name, { create: true });
+                            const writable = await outFile.createWritable();
+                            await writable.write(await file.arrayBuffer());
+                            await writable.close();
+                        }
+                    }
+                }
+
+                await copyDir(picked, destDir);
+                return destName;
+            }
+
+            return await new Promise((resolve, reject) => {
+                const input = document.createElement("input");
+                input.type = "file";
+                input.webkitdirectory = true;
+                input.multiple = true;
+                input.style.display = "none";
+                document.body.appendChild(input);
+
+                input.addEventListener("change", async () => {
+                    try {
+                        const files = Array.from(input.files || []);
+                        document.body.removeChild(input);
+                        if (files.length === 0) {
+                            reject(new Error("No folder selected"));
+                            return;
+                        }
+                        const firstRel = files[0].webkitRelativePath || "imported";
+                        const topFolder = firstRel.split("/")[0] || "imported";
+                        const destName = targetWorkspaceName || `project-${topFolder.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+                        const destDir = await wsRoot.getDirectoryHandle(destName, { create: true });
+
+                        for (const file of files) {
+                            const parts = (file.webkitRelativePath || file.name).split("/").filter(Boolean);
+                            if (parts.length > 1) parts.shift();
+                            if (parts.includes(".git")) continue;
+                            const leaf = parts.pop();
+                            if (!leaf) continue;
+                            let cur = destDir;
+                            for (const seg of parts) {
+                                cur = await cur.getDirectoryHandle(seg, { create: true });
+                            }
+                            const outFile = await cur.getFileHandle(leaf, { create: true });
+                            const writable = await outFile.createWritable();
+                            await writable.write(await file.arrayBuffer());
+                            await writable.close();
+                        }
+                        resolve(destName);
+                    } catch (err) {
+                        reject(err);
+                    }
+                });
+                input.click();
+            });
+        }
+
+        window.__DL_BOOT__ = {
+            setStatus: setBootStatus,
+            markReady: hideBootScreen,
+            showError: showBootError,
+            importHostDirectoryToOpfs,
+        };
+
+        async function bootstrap() {
+            if (typeof WebAssembly !== "object") {
+                showBootError(
+                    "WebAssembly is unavailable",
+                    "This browser has disabled WebAssembly execution. Enable WebAssembly to run DaatLocus."
+                );
+                return;
+            }
+            try {
+                setBootStatus("Loading DaatLocus WebAssembly bundle…");
+                const wasmModule = await import(resolveAsset("pkg/dl_app_lib.js"));
+                setBootStatus("Hydrating local database and starting WebGPU / WebGL2 renderer…");
+                await wasmModule.default();
+                requestAnimationFrame(() => hideBootScreen());
+            } catch (err) {
+                // `winit` control-flow exceptions on exit are benign; ignore them.
+                const text = err && err.message ? err.message : String(err);
+                if (/Using exceptions for control flow/i.test(text)) {
+                    requestAnimationFrame(() => hideBootScreen());
+                    return;
+                }
+                console.error("[DaatLocus] Startup failed:", err);
+                showBootError("Failed to start DaatLocus", text);
+            }
+        }
+
+        bootstrap();
+    </script>
+</body>
+</html>

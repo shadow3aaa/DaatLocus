@@ -1,9 +1,9 @@
 //! Durable UTC timer cursors. The local pump admits occurrences, not model actions.
+use crate::time_port::{SystemTime, UNIX_EPOCH};
 use crate::{Actor, Event, SessionStatus, agent_routing, kernel::Kernel};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIN_INTERVAL_MS: u64 = 60_000;
 const MAX_ID: u64 = i64::MAX as u64;

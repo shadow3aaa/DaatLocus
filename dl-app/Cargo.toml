@@ -21,7 +21,6 @@ dl-backend = { path = "../backend" }
 tessera-markdown = { path = "../crates/tessera-markdown" }
 anyhow = "1"
 bytemuck = "1"
-directories = "6"
 tessera-ui.workspace = true
 tessera-components.workspace = true
 cosmic-text.workspace = true
@@ -33,24 +32,46 @@ sys-locale = "0.3"
 tessera-platform.workspace = true
 tessera-shard.workspace = true
 
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["sync"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = [
     "clock",
     "std",
 ] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+directories = "6"
 ureq = { version = "3", features = ["json", "win-system-proxy"] }
 open = "5"
-serde = { version = "1.0.229", features = ["derive"] }
 tempfile = "3"
+tessera-webview.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux", target_family = "wasm"))'.dependencies]
+rfd = "0.18"
 
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
-rfd = "0.18"
 keyring = { version = "3", features = [
     "windows-native",
     "apple-native",
     "sync-secret-service",
     "crypto-rust",
+] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
+console_error_panic_hook = "0.1"
+futures-util = "0.3"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+sys-locale = { version = "0.3", features = ["js"] }
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Crypto",
+    "CryptoKey",
+    "SubtleCrypto",
+    "Window",
 ] }
 
 [build-dependencies]

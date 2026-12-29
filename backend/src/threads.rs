@@ -1,10 +1,10 @@
 //! Indexed SQLite translation of DL.Thread. Principals at this boundary are
 //! supplied by the trusted local caller, not by serialized model output.
 use crate::kernel::{Actor, Kernel, Phase, Request, SessionStatus};
+use crate::time_port::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
 
 pub(crate) const CHANNEL_DOMAIN: &str = "actor_channel";
 

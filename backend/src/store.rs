@@ -1,16 +1,24 @@
 //! SingleApp.Step + Paging: one local writer, fact and reference share a transaction.
 use crate::agent_routing::{self, Assessment, AssessmentTicket, Batch, CorePlan, IdleTicket};
-use crate::config::{AppConfig, config_dir};
-use crate::fork::{self, ForkPoint, InheritedTurn};
+use crate::command_review::{
+    self, AutoReviewTicket, CommandReviewDecision, CommandReviewVerdict, GateOutcome,
+    PendingCommandReview, TaskReviewState, TerminalMode,
+};
+use crate::config::AppConfig;
+#[cfg(not(target_family = "wasm"))]
+use crate::config::config_dir;
+use crate::fork::{self, ForkPoint, InheritedTurn, TurnKey};
 use crate::frontend_settings::{self, FrontendSettings, FrontendSettingsUpdate};
 use crate::kernel::*;
 use crate::provider_auth::{OAuthBinding, ProviderKind, StoredCredential};
 use crate::user_profile::{self, UserProfile, UserProfileUpdate};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+#[cfg(not(target_family = "wasm"))]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// Copy supplied by the local host for a new workspace (DL.Runtime.Welcome.Text).
@@ -63,8 +71,8 @@ pub struct Store {
     config_dir: Option<PathBuf>,
     private_dir: Option<PathBuf>,
     pub terminal: Option<crate::terminal::Host>,
+    pub(crate) browser_available: bool,
     pub(crate) terminal_mode_changed: bool,
-    sandbox_reviews_dirty: bool,
     pub config: AppConfig,
     pub(crate) session_reasoning: BTreeMap<Actor, Option<crate::ReasoningBudget>>,
     memory_oauth: BTreeMap<String, OAuthBinding>,
@@ -92,6 +100,7 @@ pub struct Boundary<'a> {
     db: &'a Connection,
     k: &'a Kernel,
     terminal: Option<&'a crate::terminal::Host>,
+    browser_available: bool,
 }
 
 enum Delegation {
@@ -107,7 +116,10 @@ const CONVERSATION_CORE: &str = "coalesce(json_extract(body,'$.Accept[0]'),
 
 impl Resources for Boundary<'_> {
     fn available(&self, c: &Call) -> bool {
-        c.resource == 0 || (c.resource == crate::terminal::RESOURCE && self.terminal.is_some())
+        c.resource == 0
+            || (c.resource == crate::terminal::RESOURCE
+                && self.terminal.is_some_and(|host| host.ready()))
+            || (c.resource == crate::native_browser::RESOURCE && self.browser_available)
     }
     fn authorized(&self, rev: u64, c: &Call) -> bool {
         self.allows_call(rev, c).unwrap_or(false)
@@ -137,9 +149,13 @@ impl Resources for Boundary<'_> {
                 children.peek().is_some() && children.all(|(_, j)| !j.phase.live())
             }
             "device" => self.k.confirmed.keys().any(|c| &c.request == r),
-            crate::native_permission::WAIT_REASON => {
-                crate::team::live(self.k, r, source.actor)
-                    && crate::native_permission::reviewed(self.db, r, source.actor).unwrap_or(false)
+            "permission-review" => true,
+            crate::command_review::WAIT_REASON => {
+                !crate::team::live(self.k, r, source.actor)
+                    || !matches!(
+                        command_review::task_review_state(self.db, r, source.actor),
+                        Ok(TaskReviewState::Waiting)
+                    )
             }
             crate::team::WAIT_REASON => {
                 crate::team::waiting(self.k, r, source)
@@ -150,29 +166,13 @@ impl Resources for Boundary<'_> {
     }
 }
 impl Boundary<'_> {
-    fn terminal_launch(&self, core: Actor) -> Option<crate::terminal::Launch> {
-        self.terminal?
-            .launch(crate::permission::terminal_mode(self.db, core).ok()?)
-    }
-
-    fn active_worker(&self, core: Actor, worker: Actor) -> bool {
+    pub(crate) fn active_worker(&self, core: Actor, worker: Actor) -> bool {
         self.k.workers.get(&worker) == Some(&core)
             && self
                 .k
                 .session_records
                 .get(&core)
                 .is_some_and(|s| s.status == SessionStatus::Active)
-    }
-
-    /// AgentPermission.admissible: a live Worker and a path the host allows
-    /// as an extra sandbox scope.
-    fn host_permission(&self, core: Actor, worker: Actor, scope: &crate::PermissionScope) -> bool {
-        scope.valid()
-            && self.active_worker(core, worker)
-            && self.terminal.is_some_and(|host| {
-                self.terminal_launch(core) == Some(crate::terminal::Launch::Sandboxed)
-                    && host.admits(scope)
-            })
     }
 
     /// DL.Native.authorized: the host notes switch, no Worker grant.
@@ -198,10 +198,13 @@ impl Boundary<'_> {
                     {
                         crate::terminal::Host::active(self.k, call.request.core)
                     } else {
-                        self.terminal_launch(call.request.core).is_some()
-                            && host.allows(self.k, call.request.core)
+                        host.ready() && host.allows(self.k, call.request.core)
                     }
                 })),
+            // DL.AgentBrowser.workerAuthorized: active Worker in an active Session with host bridge.
+            crate::native_browser::RESOURCE => {
+                Ok(self.active_worker(call.request.core, job.actor) && self.browser_available)
+            }
             _ => Ok(false),
         }
     }
@@ -252,6 +255,8 @@ impl Boundary<'_> {
     fn read_receipt(&self, c: &Call) -> Result<Option<Outcome>> {
         let query = if c.resource == crate::terminal::RESOURCE {
             "SELECT receipt FROM terminal_receipts WHERE invocation=?1"
+        } else if c.resource == crate::native_browser::RESOURCE {
+            "SELECT receipt FROM browser_receipts WHERE invocation=?1"
         } else {
             "SELECT receipt FROM notes WHERE invocation=?1"
         };
@@ -263,6 +268,7 @@ impl Boundary<'_> {
     }
 }
 impl Store {
+    #[cfg(not(target_family = "wasm"))]
     pub fn open(path: &Path, welcome: WelcomeText) -> Result<Self> {
         let db = Connection::open(path)?;
         Self::configure_disk(&db)?;
@@ -272,6 +278,26 @@ impl Store {
             path.parent().map(Path::to_owned),
             welcome,
         )
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn open_web(welcome: WelcomeText) -> Result<Self> {
+        use crate::web_vfs::{
+            DEFAULT_DB_FILENAME, WebStorageMedium, current_medium, open_sqlite_connection,
+        };
+        match current_medium() {
+            WebStorageMedium::DiskOpfs { .. } => {
+                let db = open_sqlite_connection(DEFAULT_DB_FILENAME)?;
+                Self::configure_disk(&db)?;
+                Self::init(
+                    db,
+                    Some(PathBuf::from("/opfs")),
+                    Some(PathBuf::from("/opfs")),
+                    welcome,
+                )
+            }
+            WebStorageMedium::MemoryFallback { .. } => Self::memory(welcome),
+        }
     }
 
     fn configure_disk(db: &Connection) -> Result<()> {
@@ -326,10 +352,12 @@ impl Store {
         tx.execute_batch(crate::terminal::SCHEMA)?;
         crate::threads::init(&tx)?;
         tx.execute_batch(crate::native_channel::SCHEMA)?;
-        tx.execute_batch(crate::permission::SCHEMA)?;
-        crate::permission::ensure_auto_policy(&tx)?;
-        crate::native_permission::init(&tx)?;
-        tx.execute_batch(crate::permission::RETIRE_LEGACY_REVIEWS)?;
+        tx.execute_batch(crate::command_memory::SCHEMA)?;
+        tx.execute_batch(crate::command_review::SCHEMA)?;
+        crate::command_review::migrate_legacy_tables(&tx)?;
+        crate::command_review::recover_auto(&tx)?;
+        tx.execute_batch(crate::native_browser::SCHEMA)?;
+        crate::device_federation::init_schema(&tx)?;
         tx.execute_batch(crate::mcp::SCHEMA)?;
         tx.execute_batch(crate::trace::SCHEMA)?;
         tx.execute_batch(crate::assistant_history::SCHEMA)?;
@@ -374,8 +402,8 @@ impl Store {
             config_dir,
             private_dir,
             terminal: None,
+            browser_available: false,
             terminal_mode_changed: false,
-            sandbox_reviews_dirty: false,
             config,
             memory_oauth: BTreeMap::new(),
             frontend_settings,
@@ -392,226 +420,191 @@ impl Store {
             db: &self.db,
             k: &self.kernel,
             terminal: self.terminal.as_ref(),
+            browser_available: self.browser_available,
         }
     }
 
-    pub(crate) fn terminal_launch(&self, core: Actor) -> Option<crate::terminal::Launch> {
-        self.boundary().terminal_launch(core)
+    pub fn terminal_available(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|host| host.ready())
     }
 
-    pub(crate) fn can_request_permission(
-        &self,
-        generation: u64,
-        request: &Request,
-        turn: Turn,
-        scope: &crate::PermissionScope,
-        reason: &str,
-    ) -> bool {
-        self.foreground
-            && self.generation == generation
-            && self.kernel.online()
-            && !request.children.is_empty()
-            && self.kernel.owns(request, turn)
-            && self
-                .kernel
-                .jobs
-                .get(request)
-                .is_some_and(|job| job.phase.live())
-            && (1..=4096).contains(&reason.len())
-            && self
-                .boundary()
-                .host_permission(request.core, turn.actor, scope)
+    pub(crate) fn set_browser_available(&mut self, available: bool) {
+        self.browser_available = available;
     }
 
-    pub(crate) fn submit_native_permission(
-        &mut self,
-        g: u64,
-        r: &Request,
-        turn: Turn,
-        selection: &crate::native_permission::Selection,
-    ) -> Result<bool> {
-        let Some(scope) = selection.scope() else {
-            return Ok(false);
-        };
-        if !self.can_request_permission(g, r, turn, &scope, &selection.input.reason)
-            || !crate::team::live(&self.kernel, r, turn.actor)
-            || self.idle_task_source(r)?.is_some()
-            || crate::native_permission::conflicts(
-                &self.db,
-                r,
-                turn.actor,
-                &scope,
-                &selection.correlation,
-            )?
-        {
-            return Ok(false);
-        }
-        self.commit_batch_with(
-            g,
-            vec![
-                Event::WaitFor(
-                    r.clone(),
-                    crate::native_permission::WAIT_REASON.into(),
-                    turn,
-                ),
-                Event::EndTurn(turn),
-            ],
-            |tx| crate::native_permission::stage(tx, r, turn.actor, &scope, selection),
-        )?;
-        Ok(true)
+    pub fn terminal_mode(&self, core: Actor) -> Result<TerminalMode> {
+        command_review::session_mode(&self.db, core)
     }
 
-    pub(crate) fn permission_reviews(
-        &self,
-        core: Actor,
-        after: u64,
-        limit: u32,
-    ) -> Result<Vec<crate::PermissionApplication>> {
-        crate::permission::page(&self.db, core, after, limit)
-    }
-
-    pub(crate) fn review_permission(
-        &mut self,
-        core: Actor,
-        id: u64,
-        allow: bool,
-    ) -> Result<Option<bool>> {
-        if !self.foreground || !self.active_session(core) {
-            return Ok(None);
-        }
-        let sandboxed = self.terminal_launch(core) == Some(crate::terminal::Launch::Sandboxed);
-        crate::permission::review(
-            &mut self.db,
-            core,
-            id,
-            allow,
-            Self::review_ceiling(&self.kernel, self.terminal.as_ref().filter(|_| sandboxed)),
-        )
-    }
-
-    fn review_ceiling<'a>(
-        kernel: &'a Kernel,
-        terminal: Option<&'a crate::terminal::Host>,
-    ) -> impl Fn(&crate::PermissionApplication) -> bool + 'a {
-        move |app| {
-            kernel.workers.get(&app.worker) == Some(&app.session)
-                && kernel
-                    .session_records
-                    .get(&app.session)
-                    .is_some_and(|s| s.status == SessionStatus::Active)
-                && app.scope.valid()
-                && terminal.is_some_and(|host| host.admits(&app.scope))
-        }
-    }
-
-    /// AgentPermission.launchScopes for one Worker's next terminal launch.
-    pub(crate) fn launch_scopes(
-        &self,
-        core: Actor,
-        worker: Actor,
-    ) -> Result<Vec<crate::PermissionScope>> {
-        let boundary = self.boundary();
-        Ok(crate::permission::launch_scopes(&self.db, core, worker)?
-            .into_iter()
-            .filter(|scope| boundary.host_permission(core, worker, scope))
-            .collect())
-    }
-
-    pub(crate) fn terminal_mode(&self, core: Actor) -> Result<crate::TerminalMode> {
-        let saved = crate::permission::terminal_mode(&self.db, core)?;
-        Ok(self
-            .terminal
-            .as_ref()
-            .map_or(saved, |host| host.effective_mode(saved)))
-    }
-
-    pub(crate) fn set_terminal_mode(
-        &mut self,
-        core: Actor,
-        mode: crate::TerminalMode,
-    ) -> Result<bool> {
-        use crate::{SandboxStatus, TerminalMode::*};
+    pub fn set_terminal_mode(&mut self, core: Actor, mode: TerminalMode) -> Result<()> {
         ensure!(
             self.foreground && self.active_session(core),
             "Terminal mode can only be changed by the local owner of an active Session"
         );
-        let host = self
-            .terminal
-            .as_ref()
-            .context("Terminal runtime is unavailable")?;
-        ensure!(
-            mode == FullAccess || *host.sandbox() == SandboxStatus::Available,
-            "The native sandbox is not available"
-        );
-        let old = self.terminal_launch(core);
-        crate::permission::set_terminal_mode(&mut self.db, core, mode)?;
+        command_review::set_session_mode(&self.db, core, mode)?;
         self.terminal_mode_changed = true;
-        Ok(old != self.terminal_launch(core))
-    }
-
-    pub(crate) fn poll_sandbox(&mut self) -> Result<()> {
-        if let Some(host) = &mut self.terminal
-            && host.poll_probe()
-        {
-            self.sandbox_reviews_dirty = *host.sandbox() != crate::SandboxStatus::Available;
-            self.terminal_mode_changed = true;
-        }
-        if self.sandbox_reviews_dirty {
-            crate::permission::close_pending(&mut self.db, None)?;
-            self.sandbox_reviews_dirty = false;
-        }
         Ok(())
     }
 
-    pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {
-        if !self.idle_writer()
-            || !self
-                .terminal
-                .as_ref()
-                .is_some_and(|host| *host.sandbox() == crate::SandboxStatus::Available)
+    pub(crate) fn poll_terminal_probe(&mut self) {
+        if let Some(host) = &mut self.terminal
+            && host.poll_probe()
         {
+            self.terminal_mode_changed = true;
+        }
+    }
+
+    pub fn pending_command_reviews(&self, core: Actor) -> Result<Vec<PendingCommandReview>> {
+        command_review::pending_for_owner(&self.db, core)
+    }
+
+    pub fn review_command(
+        &mut self,
+        core: Actor,
+        id: u64,
+        decision: CommandReviewDecision,
+    ) -> Result<bool> {
+        let Some(binding) = self.kernel.session_records.get(&core).map(|s| s.binding) else {
+            return Ok(false);
+        };
+        let active = self.active_session(core);
+        let live_workers = &self.kernel.workers;
+        let session_records = &self.kernel.session_records;
+        let settled = command_review::settle_owner(
+            &self.db,
+            self.foreground,
+            self.kernel.online(),
+            active,
+            binding,
+            core,
+            id,
+            decision,
+            |session, worker| {
+                live_workers.get(&worker) == Some(&session)
+                    && session_records
+                        .get(&session)
+                        .is_some_and(|s| s.status == SessionStatus::Active)
+            },
+        )?;
+        if settled {
+            self.terminal_mode_changed = true;
+        }
+        Ok(settled)
+    }
+
+    pub(crate) fn stage_command_review(
+        &mut self,
+        g: u64,
+        r: &Request,
+        turn: Turn,
+        selection: &crate::native_terminal::Selection,
+    ) -> Result<GateOutcome> {
+        ensure!(
+            self.foreground
+                && self.generation == g
+                && self.kernel.online()
+                && !r.children.is_empty()
+                && self.kernel.owns(r, turn)
+                && crate::team::live(&self.kernel, r, turn.actor),
+            "Command review requires an active Worker turn"
+        );
+        if !selection.invocation.is_bash() {
+            return Ok(GateOutcome::ExecuteNow);
+        }
+        let Some(cmd) = selection
+            .invocation
+            .arguments
+            .get("cmd")
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(GateOutcome::ExecuteNow);
+        };
+        let binding = self
+            .kernel
+            .session_records
+            .get(&r.core)
+            .context("Session not found")?
+            .binding;
+        if !command_review::needs_review(&self.db, r.core, binding, cmd)? {
+            return Ok(GateOutcome::ExecuteNow);
+        }
+        let mut staged_id = 0;
+        self.commit_batch_with(
+            g,
+            vec![
+                Event::WaitFor(r.clone(), command_review::WAIT_REASON.into(), turn),
+                Event::EndTurn(turn),
+            ],
+            |tx| match command_review::stage_review(tx, binding, r, turn, selection)? {
+                GateOutcome::Staged(id) => {
+                    staged_id = id;
+                    Ok(())
+                }
+                GateOutcome::ExecuteNow => {
+                    anyhow::bail!("Command review gate changed concurrently")
+                }
+            },
+        )?;
+        Ok(GateOutcome::Staged(staged_id))
+    }
+
+    pub(crate) fn next_auto_review(&self) -> Result<Option<(Actor, u64)>> {
+        if !self.foreground || !self.kernel.online() || self.config.fast().is_none() {
             return Ok(None);
         }
-        crate::permission::next_auto(&self.db, |core| self.active_session(core))
+        command_review::next_pending_auto(&self.db, |core| self.active_session(core))
     }
 
     pub(crate) fn claim_auto_review(
         &mut self,
         core: Actor,
         id: u64,
-    ) -> Result<Option<crate::permission::AutoTicket>> {
-        if !self.idle_writer()
-            || !self.active_session(core)
-            || self.terminal_launch(core) != Some(crate::terminal::Launch::Sandboxed)
-        {
-            return Ok(None);
-        }
-        crate::permission::claim_auto(&mut self.db, core, id, self.generation)
-    }
-
-    pub(crate) fn can_offer_auto_review(&self, app: &crate::PermissionApplication) -> bool {
-        app.current_tool()
-            && self
-                .boundary()
-                .host_permission(app.session, app.worker, &app.scope)
+    ) -> Result<Option<AutoReviewTicket>> {
+        command_review::claim_auto(
+            &self.db,
+            self.foreground,
+            self.kernel.online(),
+            self.active_session(core),
+            self.config.fast().is_some(),
+            self.generation,
+            core,
+            id,
+        )
     }
 
     pub(crate) fn settle_auto_review(
         &mut self,
-        ticket: &crate::permission::AutoTicket,
-        advice: crate::permission::Advice,
-    ) -> Result<()> {
-        if !self.foreground || self.generation != ticket.generation {
-            return Ok(());
+        ticket: &AutoReviewTicket,
+        verdict: CommandReviewVerdict,
+    ) -> Result<bool> {
+        let active = self.active_session(ticket.session);
+        let binding = self
+            .kernel
+            .session_records
+            .get(&ticket.session)
+            .map_or(SessionBinding::Unbound, |s| s.binding);
+        let live_workers = &self.kernel.workers;
+        let session_records = &self.kernel.session_records;
+        let settled = command_review::settle_auto(
+            &self.db,
+            self.foreground,
+            self.kernel.online(),
+            active,
+            binding,
+            self.generation,
+            ticket,
+            verdict,
+            |session, worker| {
+                live_workers.get(&worker) == Some(&session)
+                    && session_records
+                        .get(&session)
+                        .is_some_and(|s| s.status == SessionStatus::Active)
+            },
+        )?;
+        if settled {
+            self.terminal_mode_changed = true;
         }
-        let online = self.kernel.online();
-        let sandboxed = self.terminal_launch(ticket.original.session)
-            == Some(crate::terminal::Launch::Sandboxed);
-        let host_allows =
-            Self::review_ceiling(&self.kernel, self.terminal.as_ref().filter(|_| sandboxed));
-        crate::permission::settle_auto(&mut self.db, ticket, advice, |app| {
-            online && host_allows(app)
-        })
+        Ok(settled)
     }
 
     pub(crate) fn threads(&mut self, core: Actor) -> crate::threads::Threads<'_> {
@@ -632,14 +625,27 @@ impl Store {
         &mut self.db
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn github_workspace(&self, core: Actor) -> Option<PathBuf> {
         self.terminal
             .as_ref()?
             .workspace(&self.db, &self.kernel, core)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn bash_port_dir(&self) -> Option<&Path> {
         self.private_dir.as_deref()
+    }
+
+    pub(crate) fn can_open_bash_port(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.bash_port_dir().is_some()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.terminal_available()
+        }
     }
 
     pub(crate) fn active_session(&self, core: Actor) -> bool {
@@ -727,7 +733,7 @@ impl Store {
                 "INSERT INTO retired_workers(worker,core) VALUES (?1,?2)",
                 params![worker as i64, core as i64],
             )?;
-            crate::permission::remove_worker(tx, core, worker)?;
+            command_review::remove_worker(tx, core, worker)?;
             crate::mcp::remove_worker(tx, core, worker)?;
 
             crate::threads::remove_worker(tx, core, worker)
@@ -1310,6 +1316,7 @@ impl Store {
                     db: &tx,
                     k: &self.kernel,
                     terminal: self.terminal.as_ref(),
+                    browser_available: self.browser_available,
                 };
                 match boundary.inspect_delegation(key.core, &request, worker, &goal) {
                     Delegation::Wait => return Ok(None),
@@ -1614,8 +1621,18 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn configure_wasm_terminal(
+        &mut self,
+        options: crate::terminal::wasm_linux::WasmTerminalOptions,
+    ) -> Result<crate::terminal::wasm_linux::Guest> {
+        let host = crate::terminal::Host::new_wasm(options)?;
+        let guest = host.wasm_guest().clone();
+        self.install_terminal(host);
+        Ok(guest)
+    }
+
     fn install_terminal(&mut self, host: crate::terminal::Host) {
-        self.sandbox_reviews_dirty = *host.sandbox() != crate::SandboxStatus::Available;
         self.terminal_mode_changed = true;
         self.terminal = Some(host);
     }
@@ -1708,23 +1725,45 @@ impl Store {
         );
         if let Some(dir) = &self.config_dir {
             config.validate()?;
-            let dir = dir.join("oauth");
-            std::fs::create_dir_all(&dir)?;
-            let mut file = tempfile::Builder::new()
-                .prefix("login-")
-                .suffix(".json")
-                .tempfile_in(dir)?;
-            serde_json::to_writer(file.as_file_mut(), &stored)?;
-            file.as_file().sync_all()?;
-            let (file, path) = file.keep().map_err(|error| error.error)?;
-            drop(file);
-            let result = config
-                .configure_auth_file(name, path.to_string_lossy().into_owned())
-                .and_then(|()| self.save_config(config));
-            if result.is_err() {
-                let _ = std::fs::remove_file(path);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let dir = dir.join("oauth");
+                std::fs::create_dir_all(&dir)?;
+                let mut file = tempfile::Builder::new()
+                    .prefix("login-")
+                    .suffix(".json")
+                    .tempfile_in(dir)?;
+                serde_json::to_writer(file.as_file_mut(), &stored)?;
+                file.as_file().sync_all()?;
+                let (file, path) = file.keep().map_err(|error| error.error)?;
+                drop(file);
+                let result = config
+                    .configure_auth_file(name, path.to_string_lossy().into_owned())
+                    .and_then(|()| self.save_config(config));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(path);
+                }
+                result
             }
-            result
+            #[cfg(target_family = "wasm")]
+            {
+                let nonce = crate::device_federation::random_bytes::<16>()?;
+                let mut hex = String::with_capacity(32);
+                for b in nonce {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                let path = dir.join("oauth").join(format!("login-{hex}.json"));
+                crate::provider_auth::write_credential(&path, &stored)?;
+                let key = crate::provider_auth::web_oauth_key(&path)?;
+                let result = config
+                    .configure_auth_file(name, path.to_string_lossy().into_owned())
+                    .and_then(|()| self.save_config(config));
+                if result.is_err() {
+                    let _ = crate::web_vfs::remove_config_file(&key);
+                }
+                result
+            }
         } else {
             // Replacing an explicitly selected file switches the source to
             // memory. Do not leave a reference which shadows the new account.
@@ -1890,7 +1929,7 @@ impl Store {
         if matches!(e, Event::Restart) {
             crate::agent_routing::recover(&tx)?;
             crate::threads::recover_worker_claims(&tx)?;
-            crate::permission::recover_auto(&tx)?;
+            command_review::recover_auto(&tx)?;
             crate::mcp::recover(&tx)?;
         }
         crate::agent_routing::stage_owner_ingress(&tx, &self.kernel, self.kernel.length, &e)?;
@@ -1955,10 +1994,166 @@ impl Store {
             self.kernel.allows(&event, &self.boundary()),
             "Fork not allowed in the current state"
         );
-        let inherited = self.inherited_through(source, point.key())?;
+        let bound = match point.key() {
+            TurnKey::Inherited(k) => k,
+            TurnKey::Local(_) => i64::MAX as u64,
+        };
+        let inherited = self.inherited_through(source, bound)?;
         let turns = fork::through(&self.kernel, source, inherited, point)
             .context("Fork message is no longer visible")?;
         self.append_with_history(event, Some((fresh, &turns)))?;
+        Ok(fresh)
+    }
+
+    pub fn turn_attachment(&self, core: Actor, point: ForkPoint, id: u64) -> Result<String> {
+        ensure!(
+            self.kernel.session_records.contains_key(&core),
+            "Session not found"
+        );
+        match point {
+            ForkPoint::Owner {
+                key: TurnKey::Inherited(k),
+                ..
+            }
+            | ForkPoint::Agent {
+                key: TurnKey::Inherited(k),
+                ..
+            } => {
+                let turns = self.inherited_through(core, k)?;
+                let body =
+                    fork::inherited_body(&turns, point).context("Inherited message not found")?;
+                ensure!(
+                    body.attachments.contains(&id),
+                    "Attachment does not belong to this message"
+                );
+                self.attachment(id)
+            }
+            ForkPoint::Owner {
+                key: TurnKey::Local(k),
+                ordinal,
+            } => {
+                let r = Request::root(core, k);
+                ensure!(!self.kernel.superseded(&r), "Message not found");
+                let job = self.kernel.jobs.get(&r).context("Task not found")?;
+                let body = if ordinal == 0 {
+                    &job.body
+                } else {
+                    job.inbox.get(ordinal - 1).context("Follow-up not found")?
+                };
+                ensure!(
+                    body.attachments.contains(&id),
+                    "Attachment does not belong to this message"
+                );
+                self.attachment(id)
+            }
+            ForkPoint::Agent {
+                key: TurnKey::Local(k),
+                ordinal,
+            } => {
+                let r = Request::root(core, k);
+                ensure!(!self.kernel.superseded(&r), "Message not found");
+                let job = self.kernel.jobs.get(&r).context("Task not found")?;
+                let body = job.answers.get(ordinal).context("Reply not found")?;
+                ensure!(
+                    body.attachments.contains(&id),
+                    "Attachment does not belong to this message"
+                );
+                self.attachment(id)
+            }
+        }
+    }
+
+    pub fn export_fork_transcript(
+        &self,
+        source: Actor,
+        point: ForkPoint,
+    ) -> Result<crate::device_federation::ExportedTranscript> {
+        let session = self
+            .kernel
+            .session_records
+            .get(&source)
+            .context("Session not found")?;
+        ensure!(
+            session.status == SessionStatus::Active,
+            "Cannot fork an archived session"
+        );
+        let bound = match point.key() {
+            TurnKey::Inherited(k) => k,
+            TurnKey::Local(_) => i64::MAX as u64,
+        };
+        let inherited = self.inherited_through(source, bound)?;
+        let sliced = fork::through(&self.kernel, source, inherited, point)
+            .context("Fork message is no longer visible")?;
+        let mut turns = Vec::with_capacity(sliced.len());
+        for turn in &sliced {
+            let exported = crate::device_federation::export_inherited_turn(
+                |id| self.attachment(id).ok(),
+                turn,
+            )
+            .context("Could not export message or attachment in fork transcript")?;
+            turns.push(exported);
+        }
+        let out = crate::device_federation::ExportedTranscript {
+            version: crate::device_federation::FORMAT_VERSION,
+            title: crate::device_federation::export_title(&session.title, source),
+            turns,
+        };
+        ensure!(
+            crate::device_federation::valid_exported_transcript(&out),
+            "Exported fork transcript is empty or invalid"
+        );
+        Ok(out)
+    }
+
+    pub fn import_fork_transcript(
+        &mut self,
+        g: u64,
+        transcript: crate::device_federation::ExportedTranscript,
+        target_binding: SessionBinding,
+        title: Option<String>,
+    ) -> Result<Actor> {
+        ensure!(
+            self.foreground && self.generation == g,
+            "Stale execution turn"
+        );
+        ensure!(
+            crate::device_federation::valid_exported_transcript(&transcript),
+            "Invalid exported fork transcript"
+        );
+        if let SessionBinding::Folder(project_id) = target_binding {
+            ensure!(
+                self.kernel.projects.contains_key(&project_id),
+                "Target project folder not found"
+            );
+        }
+        let fresh = self
+            .kernel
+            .highest
+            .checked_add(1)
+            .context("Session IDs exhausted")?;
+        let resolved_title = title
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| transcript.title.clone());
+        let events = vec![
+            Event::NewSession(fresh, target_binding),
+            Event::RenameSession(fresh, resolved_title),
+        ];
+        self.commit_batch_with(g, events, |tx| {
+            let turns = crate::device_federation::materialize_turns(
+                |content| {
+                    ensure!(!content.is_empty(), "Imported attachment cannot be empty");
+                    tx.execute("INSERT INTO attachments(content) VALUES (?1)", [content])?;
+                    Ok(tx.last_insert_rowid() as u64)
+                },
+                &transcript.turns,
+            )?;
+            let mut insert = tx.prepare("INSERT INTO inherited_turns VALUES(?,?,?)")?;
+            for turn in &turns {
+                insert.execute(params![fresh, turn.key, serde_json::to_string(turn)?])?;
+            }
+            Ok(())
+        })?;
         Ok(fresh)
     }
     /// seek by cursor, never OFFSET. Position 1 is the first unconsumed row at cursor 0.
@@ -2107,6 +2302,85 @@ impl Store {
             },
             call,
         })
+    }
+
+    pub(crate) fn issue_reviewed_terminal(
+        &mut self,
+        g: u64,
+        src: Turn,
+        review_id: u64,
+        call: Call,
+        selection: &crate::native_terminal::Selection,
+    ) -> Result<Option<IssuedTerminal>> {
+        ensure!(
+            call.resource == crate::terminal::RESOURCE,
+            "Not a terminal call"
+        );
+        ensure!(
+            serde_json::to_string(&selection.invocation)? == call.action,
+            "Terminal selection does not match the registered arguments"
+        );
+        let still_approved: bool = self.db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM command_reviews
+                 WHERE core = ?1 AND id = ?2 AND phase = 'approved'
+             )",
+            params![call.request.core, review_id],
+            |r| r.get(0),
+        )?;
+        if !still_approved {
+            return Ok(None);
+        }
+        self.commit_batch_with(
+            g,
+            vec![
+                Event::Propose(call.clone(), src),
+                Event::RegisterCall(call.clone()),
+                Event::Issue(call.clone()),
+            ],
+            |tx| {
+                ensure!(
+                    command_review::consume_approved(tx, call.request.core, review_id)?,
+                    "Approved command review is no longer available"
+                );
+                crate::native_terminal::bind(tx, &call, g, src, selection)
+            },
+        )?;
+        Ok(Some(IssuedTerminal {
+            owner: crate::terminal::Owner {
+                generation: g,
+                core: call.request.core,
+                actor: src.actor,
+            },
+            call,
+        }))
+    }
+
+    pub(crate) fn issue_browser(
+        &mut self,
+        g: u64,
+        src: Turn,
+        call: Call,
+        selection: &crate::native_browser::Selection,
+    ) -> Result<Call> {
+        ensure!(
+            call.resource == crate::native_browser::RESOURCE,
+            "Not a browser call"
+        );
+        ensure!(
+            serde_json::to_string(&selection.invocation)? == call.action,
+            "Browser selection does not match the registered arguments"
+        );
+        self.commit_batch_with(
+            g,
+            vec![
+                Event::Propose(call.clone(), src),
+                Event::RegisterCall(call.clone()),
+                Event::Issue(call.clone()),
+            ],
+            |tx| crate::native_browser::bind(tx, &call, g, src, selection),
+        )?;
+        Ok(call)
     }
 
     /// DL.Runtime.Adapter.CoreResult: a conversation answer and its completion
@@ -2312,6 +2586,7 @@ impl Store {
                         db: &tx,
                         k: &k,
                         terminal: self.terminal.as_ref(),
+                        browser_available: self.browser_available,
                     }
                 ),
                 "Batch operation not allowed in the current state"
@@ -2455,8 +2730,60 @@ impl Store {
         }, |_| Ok(()))?;
         Ok(true)
     }
+
+    pub(crate) fn record_browser(
+        &mut self,
+        g: u64,
+        turn: Turn,
+        c: &Call,
+        outcome: &Outcome,
+    ) -> Result<bool> {
+        if !self.foreground
+            || self.generation != g
+            || !self.kernel.online()
+            || !self.kernel.owns(&c.request, turn)
+            || !crate::team::live(&self.kernel, &c.request, turn.actor)
+            || c.resource != crate::native_browser::RESOURCE
+            || !self.kernel.issued.contains(c)
+            || !crate::native_browser::current(&self.db, c, g, turn)?
+        {
+            return Ok(false);
+        }
+        if let Some(old) = self.kernel.confirmed.get(c) {
+            return Ok(old == outcome);
+        }
+        ensure!(
+            self.boundary()
+                .read_receipt(c)?
+                .is_none_or(|old| &old == outcome),
+            "Conflicting browser receipt"
+        );
+        self.commit_staged_facts(
+            g,
+            crate::native_browser::receipt_facts(c, outcome),
+            true,
+            |tx, event| {
+                if matches!(event, Event::DeviceReply(..)) {
+                    crate::native_browser::record_receipt(tx, c, g, turn, outcome)?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        Ok(true)
+    }
+
     pub fn reconcile(&mut self) -> Result<()> {
         let g = self.generation;
+        for (call, recovery) in
+            crate::native_browser::reconcile_unconfirmed(&self.db, &self.kernel)?
+        {
+            if let crate::native_browser::Recovery::Settled(outcome) = recovery
+                && self.current_call_worker(&call)
+            {
+                self.deliver(g, &call, outcome)?;
+            }
+        }
         for c in self
             .kernel
             .issued

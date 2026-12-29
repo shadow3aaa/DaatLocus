@@ -4,19 +4,21 @@ use crate::{
     agent_tool::{self, GithubCommand, McpCorrelation},
     github::{self, Github},
     kernel::{Call, Turn},
-    mcp, runner,
+    mcp, runner, spawn_port,
     store::Store,
     web_fetch, web_search,
 };
 use anyhow::{Context, Result, ensure};
-use daat_locus_bash::tool_port::{self, Frame, Operation, PipeEnds, Reader, Reply};
+#[cfg(not(target_family = "wasm"))]
+use daat_locus_bash::tool_port::{self, Reader};
+use daat_locus_bash::tool_port::{Frame, Operation, PipeEnds, Reply};
 use rusqlite::params;
 use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::mpsc};
+#[cfg(not(target_family = "wasm"))]
 use std::{
-    collections::BTreeMap,
     fs::{File, OpenOptions},
-    path::{Path, PathBuf},
-    sync::mpsc,
+    path::Path,
 };
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS bash_tool_stages(
@@ -169,8 +171,9 @@ fn definitions(offers: &mut Catalog) -> BTreeMap<String, Definition> {
         let name = if part == tool.name {
             format!("mcp__{part}")
         } else {
-            let digest = ring::digest::digest(&ring::digest::SHA256, tool.name.as_bytes());
-            let suffix = digest.as_ref()[..8]
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(tool.name.as_bytes());
+            let suffix = digest[..8]
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
@@ -190,11 +193,40 @@ fn definitions(offers: &mut Catalog) -> BTreeMap<String, Definition> {
     all
 }
 
+fn catalog_names(definitions: &BTreeMap<String, Definition>, offers: &Catalog) -> Vec<String> {
+    let mut names: Vec<String> = definitions
+        .keys()
+        .filter(|s| s.starts_with("mcp__"))
+        .cloned()
+        .collect();
+    names.push("tools".into());
+    if offers.webfetch {
+        names.push(web_fetch::ALIAS.into());
+    }
+    if offers.websearch.is_some() {
+        names.push(web_search::ALIAS.into());
+    }
+    if offers.mcp_config {
+        names.push("mcp".into());
+    }
+    if definitions.keys().any(|s| s.starts_with("github ")) {
+        names.push("github".into());
+    }
+    names
+}
+
 pub(crate) struct Port {
+    #[cfg(not(target_family = "wasm"))]
     dir: tempfile::TempDir,
+    #[cfg(not(target_family = "wasm"))]
     input: Reader,
-    full_visit: bool,
+    #[cfg(not(target_family = "wasm"))]
     output: File,
+    #[cfg(target_family = "wasm")]
+    wasm_port: crate::terminal::wasm_linux::WasmToolPort,
+    full_visit: bool,
+    #[cfg(not(target_family = "wasm"))]
+    names: Vec<String>,
     request: Request,
     turn: Turn,
     generation: u64,
@@ -222,22 +254,41 @@ impl Port {
         correlation: &McpCorrelation,
         mut offers: Catalog,
     ) -> Result<Self> {
-        let dir = tempfile::Builder::new().prefix("bash-tools-").tempdir_in(
-            s.bash_port_dir()
-                .context("Private terminal storage is unavailable")?,
-        )?;
-        let req = dir.path().join(tool_port::REQUEST);
-        File::create_new(&req)?;
-        let input = Reader::new(File::open(req)?);
-        let output = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .open(dir.path().join(tool_port::RESPONSE))?;
+        let definitions = definitions(&mut offers);
+        let names = catalog_names(&definitions, &offers);
+        #[cfg(not(target_family = "wasm"))]
+        let (dir, input, output) = {
+            let dir = tempfile::Builder::new().prefix("bash-tools-").tempdir_in(
+                s.bash_port_dir()
+                    .context("Private terminal storage is unavailable")?,
+            )?;
+            let req = dir.path().join(tool_port::REQUEST);
+            File::create_new(&req)?;
+            let input = Reader::new(File::open(req)?);
+            let output = OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(dir.path().join(tool_port::RESPONSE))?;
+            (dir, input, output)
+        };
+        #[cfg(target_family = "wasm")]
+        let wasm_port = s
+            .terminal
+            .as_ref()
+            .context("WASM terminal runtime is unavailable")?
+            .open_tool_port(&names)?;
         Ok(Self {
+            #[cfg(not(target_family = "wasm"))]
             dir,
+            #[cfg(not(target_family = "wasm"))]
             input,
-            full_visit: false,
+            #[cfg(not(target_family = "wasm"))]
             output,
+            #[cfg(target_family = "wasm")]
+            wasm_port,
+            full_visit: false,
+            #[cfg(not(target_family = "wasm"))]
+            names,
             request: call.request.clone(),
             turn,
             generation: s.generation,
@@ -245,7 +296,7 @@ impl Port {
                 binding: correlation.binding.clone(),
                 call_id: correlation.call_id.clone(),
             },
-            definitions: definitions(&mut offers),
+            definitions,
             offers,
             slots: BTreeMap::new(),
             pipes: PipeEnds::default(),
@@ -253,33 +304,19 @@ impl Port {
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn path(&self) -> &Path {
         self.dir.path()
     }
-    pub(crate) fn input_path(&self) -> PathBuf {
-        self.path().join(tool_port::REQUEST)
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn wasm_port(&self) -> &crate::terminal::wasm_linux::WasmToolPort {
+        &self.wasm_port
     }
-    pub(crate) fn names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .definitions
-            .keys()
-            .filter(|s| s.starts_with("mcp__"))
-            .cloned()
-            .collect();
-        names.push("tools".into());
-        if self.offers.webfetch {
-            names.push(web_fetch::ALIAS.into());
-        }
-        if self.offers.websearch.is_some() {
-            names.push(web_search::ALIAS.into());
-        }
-        if self.offers.mcp_config {
-            names.push("mcp".into());
-        }
-        if self.definitions.keys().any(|s| s.starts_with("github ")) {
-            names.push("github".into());
-        }
-        names
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
     }
 
     pub(crate) fn exact(&self, s: &Store) -> bool {
@@ -331,15 +368,31 @@ impl Port {
         Ok(())
     }
 
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Ok(self.input.next()?)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.wasm_port.next_frame()
+        }
+    }
+
     fn reply(&mut self, id: u64, text: String, error: bool) -> Result<()> {
-        Ok(tool_port::append(
-            &mut self.output,
-            &Reply {
-                id,
-                status: i32::from(error),
-                text,
-            },
-        )?)
+        let reply = Reply {
+            id,
+            status: i32::from(error),
+            text,
+        };
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Ok(tool_port::append(&mut self.output, &reply)?)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.wasm_port.send_reply(&reply)
+        }
     }
 
     fn result(&mut self, s: &Store, id: u64, value: Value, error: bool) -> Result<()> {
@@ -367,7 +420,7 @@ impl Port {
                 id,
                 pipes,
                 operation,
-            }) = self.input.next()?
+            }) = self.next_frame()?
             else {
                 self.full_visit = false;
                 break;
@@ -530,11 +583,9 @@ impl Port {
             let arguments = request.json();
             self.begin(s, id, web_fetch::ALIAS, None, &arguments)?;
             let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("dl-webfetch".into())
-                .spawn(move || {
-                    let _ = tx.send(web_fetch::run(&request));
-                })?;
+            spawn_port::spawn_future("dl-webfetch", async move {
+                let _ = tx.send(web_fetch::run_async(request).await);
+            })?;
             self.pending.insert(id, Pending::Fetch(rx));
             return Ok(());
         }
@@ -562,11 +613,9 @@ impl Port {
                 &json!({"query": query, "provider": provider.id()}),
             )?;
             let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .name("dl-websearch".into())
-                .spawn(move || {
-                    let _ = tx.send(web_search::run(provider, key.as_deref(), &query));
-                })?;
+            spawn_port::spawn_future("dl-websearch", async move {
+                let _ = tx.send(web_search::run_async(provider, key, query).await);
+            })?;
             self.pending.insert(id, Pending::Search(rx));
             return Ok(());
         }

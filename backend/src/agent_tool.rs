@@ -115,7 +115,7 @@ pub(crate) fn array_first(
 #[derive(Default)]
 pub(crate) struct Offers {
     pub terminal: bool,
-    pub review: bool,
+    pub browser: bool,
     pub team: bool,
     pub note: bool,
     pub thread_read: Vec<crate::ThreadMessageId>,
@@ -128,7 +128,7 @@ pub(crate) struct Offers {
 impl Offers {
     pub fn any(&self) -> bool {
         self.terminal
-            || self.review
+            || self.browser
             || self.team
             || self.note
             || !self.thread_read.is_empty()
@@ -147,25 +147,9 @@ impl Offers {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PermissionInput {
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    pub reason: String,
-}
-
-use crate::native_permission::ALIAS as REVIEW_ALIAS;
-const REVIEW_FIELDS: &[Field] = &[
-    Field("path", true, Shape::Text(16384)),
-    Field("session_id", false, Shape::Text(41)),
-    Field("reason", true, Shape::Text(4096)),
-];
-
 pub(crate) enum NativeCall {
     Terminal(terminal::Invocation, String, String),
-    Permission(PermissionInput, String),
+    Browser(crate::native_browser::Invocation, String),
     Note(String, String),
     ThreadRead(crate::ThreadMessageId, String),
     Channel(crate::native_channel::Operation, String),
@@ -187,7 +171,7 @@ impl NativeCall {
     pub(crate) fn call_id(&self) -> &str {
         match self {
             Self::Terminal(_, _, id)
-            | Self::Permission(_, id)
+            | Self::Browser(_, id)
             | Self::Note(_, id)
             | Self::ThreadRead(_, id)
             | Self::Channel(_, id)
@@ -234,8 +218,12 @@ fn worker_definitions(offered: &Offers) -> Vec<(String, String, Value)> {
     } else {
         Vec::new()
     };
-    if offered.review {
-        definitions.push((REVIEW_ALIAS.into(), "Request write access to one exact absolute host path outside this session's workspace for your later terminal commands. Reads and execution do not need approval. Give a reason. Approval never runs anything.".into(), parameters(REVIEW_FIELDS)));
+    if offered.browser {
+        definitions.push((
+            crate::native_browser::ALIAS.into(),
+            crate::native_browser::DESCRIPTION.into(),
+            crate::native_browser::schema(),
+        ));
     }
     if offered.note {
         definitions.push((crate::native_note::ALIAS.into(), "Save one private local note for this request. Use only when the user requested a note.".into(), parameters(&[Field("text", true, Shape::Text(crate::native_note::MAX_TEXT))])));
@@ -509,12 +497,14 @@ fn parse_call(
             native_id(call_id)?,
         )));
     }
-    if alias == REVIEW_ALIAS {
-        ensure!(offered.review, "Permission request was not offered");
-        project_parameters(REVIEW_FIELDS, &mut args)?;
-        validate(REVIEW_FIELDS, &args)?;
-        return Ok(Some(NativeCall::Permission(
-            serde_json::from_value(args)?,
+    if alias == crate::native_browser::ALIAS {
+        ensure!(offered.browser, "Browser tool was not offered");
+        let call = crate::native_browser::parse(&mut args)?;
+        return Ok(Some(NativeCall::Browser(
+            crate::native_browser::Invocation {
+                call,
+                arguments: args,
+            },
             native_id(call_id)?,
         )));
     }
@@ -598,7 +588,7 @@ impl McpProviderBinding {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct McpCorrelation {
     pub binding: McpProviderBinding,
     pub call_id: String,

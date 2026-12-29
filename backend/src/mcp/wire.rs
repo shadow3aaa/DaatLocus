@@ -1,7 +1,10 @@
 //! One immutable epoch per pipe pair; protocol input is never inherited from the host.
 use super::{McpStdioOptions, http};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
+#[cfg(not(target_family = "wasm"))]
+use anyhow::{Context, ensure};
 use serde_json::{Value, json};
+#[cfg(not(target_family = "wasm"))]
 use std::{
     io::{BufRead, BufReader, Write},
     process::{Command, Stdio},
@@ -100,12 +103,14 @@ impl Transport {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 pub(super) struct Pipe {
     send: mpsc::Sender<Vec<u8>>,
     read: mpsc::Receiver<(u64, Value)>,
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Pipe {
     pub fn spawn(
         epoch: u64,
@@ -144,12 +149,14 @@ impl Pipe {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Pipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn supervise(
     epoch: u64,
     options: McpStdioOptions,
@@ -226,4 +233,30 @@ fn supervise(
     let _ = child.kill();
     let _ = child.wait();
     result
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) struct Pipe;
+
+#[cfg(target_family = "wasm")]
+impl Pipe {
+    pub fn spawn(
+        _epoch: u64,
+        _options: McpStdioOptions,
+        _env: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        anyhow::bail!("MCP stdio transport is unavailable in the browser; use Streamable HTTP")
+    }
+
+    pub fn send(&self, _value: Value) -> Result<()> {
+        anyhow::bail!("MCP pipe is closed")
+    }
+
+    pub fn poll(&self) -> Option<(u64, Value)> {
+        None
+    }
+
+    pub fn closed(&self) -> bool {
+        true
+    }
 }

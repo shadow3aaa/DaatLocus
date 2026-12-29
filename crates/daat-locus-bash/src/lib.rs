@@ -1,12 +1,24 @@
 //! Portable command bundle. The caller controls launches and isolation.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 use sha2::{Digest, Sha256};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs, io,
+    io,
     path::{Path, PathBuf},
-    sync::Arc,
 };
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
+use std::{fs, sync::Arc};
 
 pub mod tool_port;
 
@@ -16,6 +28,108 @@ mod host;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use host::dispatch_process;
 
+/// Portable applet names bundled into `dl-bash`.
+pub const CATALOG: &[&str] = &[
+    "dl-bash",
+    "bash",
+    "sh",
+    "rg",
+    "grep",
+    "find",
+    "xargs",
+    "arch",
+    "b2sum",
+    "base32",
+    "base64",
+    "basename",
+    "basenc",
+    "cat",
+    "cksum",
+    "comm",
+    "cp",
+    "csplit",
+    "cut",
+    "date",
+    "dd",
+    "df",
+    "dir",
+    "dircolors",
+    "dirname",
+    "du",
+    "echo",
+    "env",
+    "expand",
+    "expr",
+    "factor",
+    "false",
+    "fmt",
+    "fold",
+    "head",
+    "hostid",
+    "hostname",
+    "join",
+    "kill",
+    "link",
+    "ln",
+    "ls",
+    "md5sum",
+    "mkdir",
+    "mktemp",
+    "more",
+    "mv",
+    "nice",
+    "nl",
+    "nohup",
+    "nproc",
+    "numfmt",
+    "od",
+    "paste",
+    "pathchk",
+    "pr",
+    "printenv",
+    "printf",
+    "ptx",
+    "pwd",
+    "readlink",
+    "realpath",
+    "rm",
+    "rmdir",
+    "seq",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "shred",
+    "shuf",
+    "sleep",
+    "sort",
+    "split",
+    "sum",
+    "sync",
+    "tac",
+    "tail",
+    "tee",
+    "test",
+    "timeout",
+    "touch",
+    "tr",
+    "true",
+    "truncate",
+    "tsort",
+    "tty",
+    "uname",
+    "unexpand",
+    "uniq",
+    "unlink",
+    "uptime",
+    "vdir",
+    "wc",
+    "whoami",
+    "yes",
+    "[",
+];
+
 fn filename(name: &str) -> String {
     format!("{name}{}", env::consts::EXE_SUFFIX)
 }
@@ -23,6 +137,12 @@ fn filename(name: &str) -> String {
 const HOST_PATH_ARG: &str = "--dl-host-path";
 
 enum Backing {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     Installed {
         root: PathBuf,
         bundle: PathBuf,
@@ -30,12 +150,26 @@ enum Backing {
         #[cfg(any(unix, windows))]
         _pin: Option<fs::File>,
     },
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    ))]
     Scoped {
         // Drop `_pin` before removing `dir` so Windows can delete the directory.
         #[cfg(any(unix, windows))]
         _pin: Option<fs::File>,
         dir: tempfile::TempDir,
     },
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
+    #[allow(dead_code)]
+    Unsupported(PathBuf),
 }
 
 /// Owns either a persistent content-addressed command bundle or a launch-scoped
@@ -71,6 +205,12 @@ fn pin_unix_active(dir: &Path) -> Option<fs::File> {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn image_digest(image: &[u8]) -> String {
     let hash = Sha256::digest(image);
     hash[..16].iter().map(|b| format!("{b:02x}")).collect()
@@ -510,10 +650,42 @@ impl CommandPath {
         ))
     }
 
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        windows
+    )))]
+    pub fn scoped(&self, _: &[String]) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Portable shell is not supported on this target",
+        ))
+    }
+
     pub fn directory(&self) -> &Path {
         match &self.0 {
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             Backing::Installed { bundle, .. } => bundle,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            ))]
             Backing::Scoped { dir, .. } => dir.path(),
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "android",
+                windows
+            )))]
+            Backing::Unsupported(path) => path,
         }
     }
 
@@ -548,6 +720,12 @@ impl CommandPath {
     }
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    windows
+))]
 fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {

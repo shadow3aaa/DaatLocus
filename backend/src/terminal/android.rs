@@ -1,5 +1,5 @@
-//! uProot supplies the guest userspace, not a sandbox policy.
-use super::{CommandPath, sandbox};
+//! uProot supplies the bundled Android Linux guest userspace.
+use super::{CommandPath, process};
 use anyhow::{Context, Result, ensure};
 use std::{
     path::{Path, PathBuf},
@@ -36,7 +36,7 @@ impl Guest {
         bundle: &CommandPath,
         port: Option<&Path>,
         shell_args: Vec<String>,
-    ) -> Result<sandbox::Invocation> {
+    ) -> Result<process::Invocation> {
         let relative = directory
             .strip_prefix(workspace)
             .context("Use a working directory inside /workspace")?;
@@ -85,7 +85,7 @@ impl Guest {
         if port.is_some() {
             args.extend(["--dl-tool-port".into(), "/dl-port".into()]);
         }
-        Ok(sandbox::Invocation {
+        Ok(process::Invocation {
             executable: self.launcher.clone(),
             directory: directory.to_owned(),
             args,
@@ -114,7 +114,7 @@ impl Guest {
             None,
             CommandPath::command_args(command, true),
         )?;
-        let mut child = sandbox::Child::spawn_direct(invocation, sandbox::Transport::Pipes)
+        let mut child = process::Child::spawn(&invocation, process::Transport::Pipes)
             .context("Could not launch the uProot Android probe")?;
         let stderr = child.take_stderr().map(|mut stderr| {
             std::thread::spawn(move || {

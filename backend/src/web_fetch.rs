@@ -1,10 +1,10 @@
 //! Built-in `webfetch` command (DL.AgentWebFetch).
 use crate::agent_tool::StrictValue;
+use crate::http_port::{self, HttpRequest, HttpResponseHead, RedirectPolicy};
+use crate::time_port::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::Read as _;
-use std::time::Duration;
 
 pub(crate) const ALIAS: &str = "webfetch";
 /// DL.AgentWebFetch.maxUrlBytes
@@ -141,62 +141,35 @@ fn parse_json(raw: &str) -> Result<Request> {
     })
 }
 
-/// Run one admitted request on the fetch worker thread.
-pub(crate) fn run(request: &Request) -> std::result::Result<Value, String> {
-    if !admits(request) {
+/// Run one admitted request asynchronously via `http_port`.
+pub(crate) async fn run_async(request: Request) -> std::result::Result<Value, String> {
+    if !admits(&request) {
         return Err("Invalid web fetch request".into());
     }
-    fetch(request).map_err(|error| error.to_string())
+    fetch(&request).await.map_err(|error| error.to_string())
 }
 
-fn fetch(request: &Request) -> Result<Value> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(request.timeout)))
-        .max_redirects(MAX_REDIRECTS)
-        .http_status_as_error(false)
-        .user_agent(ureq::config::AutoHeaderValue::None)
-        .build()
-        .into();
-    let response = send(&agent, request, BROWSER_UA)?;
-    let mut response = if response.status() == 403 && challenged(&response) {
-        send(&agent, request, HONEST_UA)?
+async fn fetch(request: &Request) -> Result<Value> {
+    let (head, body) = send(request, BROWSER_UA).await?;
+    let (head, body) = if head.status == 403 && challenged(&head) {
+        send(request, HONEST_UA).await?
     } else {
-        response
+        (head, body)
     };
-    let status = response.status().as_u16();
+    let status = head.status;
     ensure!(
         (200..300).contains(&status),
         "Web fetch returned HTTP {status}"
     );
-    if let Some(length) = response
-        .headers()
-        .get("content-length")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-    {
+    if let Some(length) = head.content_length() {
         ensure!(
             length <= MAX_RESPONSE_BYTES as u64,
             "Web fetch response exceeds the {} MiB limit",
             MAX_RESPONSE_BYTES / (1024 * 1024)
         );
     }
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
+    let content_type = head.content_type().unwrap_or_default().to_owned();
     let mime = mime(&content_type);
-    let mut body = Vec::new();
-    response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES as u64)
-        .reader()
-        .read_to_end(&mut body)
-        .map_err(|error| {
-            anyhow::anyhow!("Web fetch response is unreadable or exceeds the 5 MiB limit: {error}")
-        })?;
     ensure!(
         textual_mime(&mime),
         "Unsupported web fetch content type: {}",
@@ -211,25 +184,25 @@ fn fetch(request: &Request) -> Result<Value> {
     }))
 }
 
-fn send(
-    agent: &ureq::Agent,
-    request: &Request,
-    user_agent: &str,
-) -> Result<ureq::http::Response<ureq::Body>> {
-    let mut call = agent.get(&request.url);
-    call = call
+async fn send(request: &Request, user_agent: &str) -> Result<(HttpResponseHead, Vec<u8>)> {
+    let req = HttpRequest::get(&request.url)
+        .redirects(RedirectPolicy::Follow(MAX_REDIRECTS))
+        .global_timeout(Duration::from_secs(request.timeout))
+        .max_body_bytes(MAX_RESPONSE_BYTES)
         .header("User-Agent", user_agent)
         .header("Accept", request.format.accept())
         .header("Accept-Language", "en-US,en;q=0.9");
-    call.call()
-        .map_err(|error| anyhow::anyhow!("Web fetch failed: {error}"))
+    http_port::send_bytes(req).await.map_err(|error| {
+        if error.kind == http_port::HttpErrorKind::BodyTooLarge {
+            anyhow::anyhow!("Web fetch response is unreadable or exceeds the 5 MiB limit: {error}")
+        } else {
+            anyhow::anyhow!("Web fetch failed: {error}")
+        }
+    })
 }
 
-fn challenged(response: &ureq::http::Response<ureq::Body>) -> bool {
-    response
-        .headers()
-        .get("cf-mitigated")
-        .and_then(|value| value.to_str().ok())
+fn challenged(head: &HttpResponseHead) -> bool {
+    head.header("cf-mitigated")
         .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
 }
 

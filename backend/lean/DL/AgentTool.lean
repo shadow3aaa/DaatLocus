@@ -414,9 +414,8 @@ def resolveCall (p : ProviderPort) (offered : List Definition) (wire : Value) : 
 
 def maxWord : Int := 18446744073709551615
 
-/-- The existing terminal port takes these two closed input objects. The same
-    shapes produce the provider schema and gate canonical execution. The
-    native sandbox still performs its own path and command checks. -/
+/-- The terminal port takes these two closed input objects. The same shapes
+    produce the provider schema and gate canonical execution. -/
 def terminalInput (tool : Terminal.Tool) : Schema :=
   match tool with
   | .exec => .object [("cmd", true, .text 16384), ("workdir", false, .text 16384),

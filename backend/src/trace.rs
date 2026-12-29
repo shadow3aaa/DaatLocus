@@ -49,9 +49,7 @@ pub(crate) struct Target {
 }
 
 pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+    crate::time_port::unix_millis()
 }
 
 /// DL.AgentTrace.record. `current` is the same fence as the producing turn:
@@ -417,11 +415,14 @@ fn receipts(s: &Store, r: &Request, worker: Actor) -> Result<Vec<crate::mcp::Wor
     );
     all.extend(crate::team::receipts(db, r, worker)?);
     all.extend(crate::native_read::receipts(db, &s.kernel, r, worker)?);
-    all.extend(
-        crate::native_permission::receipts(db, r, worker)?
-            .into_iter()
-            .map(|(_, receipt)| receipt),
-    );
+    all.extend(crate::command_review::rejected_receipts(db, r, worker)?);
+    all.extend(crate::native_browser::receipts(
+        db,
+        &s.kernel,
+        s.generation,
+        r,
+        worker,
+    )?);
     for call in crate::runner::terminal_calls(&s.kernel, r) {
         let outcome = s.kernel.confirmed.get(call);
         if outcome.is_none()

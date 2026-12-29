@@ -1,11 +1,12 @@
 use crate::{
     appearance::{Appearance, chat_style},
+    browser::{BrowserModel, open_user_tab},
     composer::composer,
     host::{conversation_updates, with_backend},
     res::I18N,
     settings::SettingsPageDestination,
 };
-use dl_backend::{Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode};
+use dl_backend::{Actor, Backend, Body, ForkPoint, FrontendSettings, MessageEditMode, TurnKey};
 use std::{collections::BTreeMap, sync::Arc};
 use tessera_components::{
     alignment::{Alignment, CrossAxisAlignment},
@@ -39,16 +40,19 @@ use tessera_foundation::{
 };
 use tessera_ui::modifier::FocusModifierExt as _;
 use tessera_ui::{
-    AxisConstraint, Callback, CallbackWith, Color, Dp, LayoutCoordinates, Modifier, Px, PxSize,
-    RenderSlot, State, accesskit::Role, launch_once, provide_context, remember, remember_with_key,
-    tessera, use_context,
+    AxisConstraint, Callback, CallbackWith, Color, Dp, LayoutCoordinates, Model, Modifier, Px,
+    PxSize, RenderSlot, State, accesskit::Role, launch_once, provide_context, remember,
+    remember_with_key, tessera, use_context,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ConversationSession(Actor);
 
 pub(crate) fn attachment_label(id: u64) -> String {
     I18N.format("message-attachment", [("id", id.to_string().into())])
 }
 
-type MessageKey = (u64, usize);
+type MessageKey = (TurnKey, usize);
 type Message = (MessageKey, Arc<Body>);
 type CommitEdit = CallbackWith<(MessageKey, String, MessageEditMode), anyhow::Result<()>>;
 const CONVERSATION_WIDTH: Dp = Dp(720.0);
@@ -76,7 +80,7 @@ pub(crate) fn conversation_content(child: RenderSlot) {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum RowKey {
     Owner(MessageKey),
-    Core(u64, usize),
+    Core(TurnKey, usize),
     Notice(u64, u32),
     Request(u64),
     Status(u64),
@@ -109,7 +113,7 @@ impl TaskState {
             Phase::Waiting(reason) => Self::Waiting(match reason.as_str() {
                 "team" => "activity-worker-waiting-workers",
                 "device" => "activity-worker-waiting-tool",
-                "permission-review" => "activity-worker-waiting-permission",
+                "command-review" | "permission-review" => "activity-worker-waiting-command-review",
                 _ => "activity-worker-waiting",
             }),
             Phase::Finished(Outcome::Failure(reason)) => Self::Failed(reason.clone()),
@@ -123,7 +127,7 @@ impl TaskState {
 enum MessageRow {
     Owner(Message, bool),
     Core {
-        request: u64,
+        request: TurnKey,
         ordinal: usize,
         source: Arc<str>,
         /// The turn's recorded steps, shown under the avatar of its first answer.
@@ -151,7 +155,7 @@ impl MessageRow {
 
 fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<MessageRow>>> {
     let mut rows = Vec::new();
-    let mut push_turn = |key,
+    let mut push_turn = |turn_key: TurnKey,
                          input,
                          followups: Vec<Body>,
                          answers: Vec<Body>,
@@ -162,20 +166,20 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             std::iter::once(input)
                 .chain(followups)
                 .enumerate()
-                .map(|(n, body)| MessageRow::Owner(((key, n), Arc::new(body)), editable)),
+                .map(|(n, body)| MessageRow::Owner(((turn_key, n), Arc::new(body)), editable)),
         );
         let mut steps = (!steps.is_empty()).then(|| Arc::new(steps));
         for (ordinal, body) in answers.into_iter().enumerate() {
             rows.push(MessageRow::Core {
-                request: key,
+                request: turn_key,
                 ordinal,
                 source: body.text.into(),
                 steps: steps.take(),
             });
         }
-        if let Some(state) = state {
+        if let (TurnKey::Local(local_key), Some(state)) = (turn_key, state) {
             rows.push(MessageRow::Status {
-                request: key,
+                request: local_key,
                 state,
                 steps: steps.take(),
             });
@@ -183,7 +187,7 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
     };
     for turn in backend.inherited_turns(core)? {
         push_turn(
-            turn.key,
+            TurnKey::Inherited(turn.key),
             turn.input,
             turn.followups,
             turn.answers,
@@ -208,8 +212,9 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             };
             let steps = crate::timeline::visible_steps(&backend.trace(&r).unwrap_or_default());
             let mut steps = (!steps.is_empty()).then(|| Arc::new(steps));
+            let turn_key = TurnKey::Local(r.key);
             for (ordinal, body) in std::iter::once(job.body).chain(job.inbox).enumerate() {
-                let key = (r.key, ordinal);
+                let key = (turn_key, ordinal);
                 local.insert(
                     RowKey::Owner(key),
                     MessageRow::Owner((key, Arc::new(body)), true),
@@ -218,9 +223,9 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
             let total = job.answers.len();
             for (ordinal, body) in job.answers.into_iter().enumerate() {
                 local.insert(
-                    RowKey::Core(r.key, ordinal),
+                    RowKey::Core(turn_key, ordinal),
                     MessageRow::Core {
-                        request: r.key,
+                        request: turn_key,
                         ordinal,
                         source: body.text.into(),
                         steps: (state.is_none() && ordinal + 1 == total)
@@ -257,8 +262,8 @@ fn conversation_rows(backend: &Backend, core: Actor) -> anyhow::Result<Arc<Vec<M
         .collect::<BTreeMap<_, _>>();
     for (i, entry) in order.into_iter().enumerate() {
         let (request, key) = match entry {
-            ConversationMessage::Owner(r, n) => (r, RowKey::Owner((r, n))),
-            ConversationMessage::Reply(r, n) => (r, RowKey::Core(r, n)),
+            ConversationMessage::Owner(r, n) => (r, RowKey::Owner((TurnKey::Local(r), n))),
+            ConversationMessage::Reply(r, n) => (r, RowKey::Core(TurnKey::Local(r), n)),
         };
         rows.extend(local.remove(&key));
         if last.get(&request) == Some(&i) {
@@ -398,7 +403,7 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
                         let streamed = previews.get();
                         added.extend(new.iter().map(MessageRow::key).filter(|k| {
                             !seen.contains(k)
-                                && !matches!(k, RowKey::Core(request, _) if streamed.contains_key(request))
+                                && !matches!(k, RowKey::Core(TurnKey::Local(request), _) if streamed.contains_key(request))
                         }));
                         fresh.set(Arc::new(added));
                     }
@@ -468,12 +473,13 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         }),
     };
     let accepted = CallbackWith::new(move |(key, body): (u64, Body)| {
+        let row_key = (TurnKey::Local(key), 0);
         history.with_mut(|result| {
             if let Ok(rows) = result {
-                if !rows.iter().any(|row| row.key() == RowKey::Owner((key, 0))) {
-                    Arc::make_mut(rows).push(MessageRow::Owner(((key, 0), Arc::new(body)), true));
+                if !rows.iter().any(|row| row.key() == RowKey::Owner(row_key)) {
+                    Arc::make_mut(rows).push(MessageRow::Owner((row_key, Arc::new(body)), true));
                     fresh.with_mut(|f| {
-                        Arc::make_mut(f).insert(RowKey::Owner((key, 0)));
+                        Arc::make_mut(f).insert(RowKey::Owner(row_key));
                     });
                 }
             }
@@ -484,14 +490,17 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         follow.with_mut(|f| f.active = true);
         follow_generation.with_mut(|generation| *generation = generation.wrapping_add(1));
     });
-    let commit: CommitEdit = CallbackWith::new(move |((key, ordinal), text, mode)| {
+    let commit: CommitEdit = CallbackWith::new(move |((turn_key, ordinal), text, mode)| {
+        let TurnKey::Local(key) = turn_key else {
+            anyhow::bail!("Inherited messages cannot be edited");
+        };
         let (root, rows) = with_backend(|backend| {
             let root = backend.edit_message(core, key, ordinal, text, mode)?;
             Ok((root, conversation_rows(backend, core)?))
         })?;
         let replacement = if mode == MessageEditMode::EditAndRedo {
             rows.iter()
-                .position(|row| row.key() == RowKey::Owner((root.key, ordinal)))
+                .position(|row| row.key() == RowKey::Owner((TurnKey::Local(root.key), ordinal)))
         } else {
             None
         };
@@ -501,283 +510,294 @@ pub fn conversation(core: Actor, on_fork: Option<CallbackWith<ForkPoint>>) {
         }
         Ok(())
     });
-    boxed()
-        .modifier(Modifier::new().fill_max_size())
-        .children(move || {
-            // New rows or activity can move the end marker outside the composed
-            // range, so following jumps to it directly. Streamed text growth
-            // stays inside the composed range and is followed by the measured
-            // bottom sentinel; jumping here as well would fight that correction.
-            let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
-            let model_ready =
-                with_backend(|backend| Ok(backend.config().main().is_some())).unwrap_or(true);
-            let extra =
-                activity.with(|a| a.notices.len() + a.requests.len()) + usize::from(!model_ready);
-            let signature = (rows, extra);
-            if shown.get() != signature {
-                shown.set(signature);
-                if follow.with(|f| f.active) {
-                    follow_generation
-                        .with_mut(|generation| *generation = generation.wrapping_add(1));
+    provide_context(ConversationSession(core), move || {
+        boxed()
+            .modifier(Modifier::new().fill_max_size())
+            .children(move || {
+                // New rows or activity can move the end marker outside the composed
+                // range, so following jumps to it directly. Streamed text growth
+                // stays inside the composed range and is followed by the measured
+                // bottom sentinel; jumping here as well would fight that correction.
+                let rows = history.with(|h| h.as_ref().map_or(1, |r| r.len()));
+                let model_ready =
+                    with_backend(|backend| Ok(backend.config().main().is_some())).unwrap_or(true);
+                let extra = activity.with(|a| a.notices.len() + a.requests.len())
+                    + usize::from(!model_ready);
+                let signature = (rows, extra);
+                if shown.get() != signature {
+                    shown.set(signature);
+                    if follow.with(|f| f.active) {
+                        follow_generation
+                            .with_mut(|generation| *generation = generation.wrapping_add(1));
+                    }
                 }
-            }
-            // The reveal runs after one layout pass so the lazy list has
-            // configured its new item count and accepts the end index.
-            let generation = follow_generation.get();
-            let end = rows + extra;
-            tessera_ui::launch(generation, async move {
-                if generation == 0 {
-                    return;
-                }
-                tessera_ui::with_frame_time(|_| ()).await;
-                if follow.with(|f| f.active) {
-                    let offset =
-                        (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
-                    scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
-                    // scroll_to_item keeps a pending index anchor until that
-                    // item is measured. Appending rows shifts the End item's
-                    // index, so clear the anchor at the resolved position; the
-                    // sentinel keeps following later layout changes.
-                    let target = viewport_scroll.with(|s| s.child_position());
-                    let offset = Px((-target.y).max(0.0).round() as i32);
-                    scroll.with_mut(|s| s.scroll_to(Dp::ZERO, Dp::from(offset)));
-                    let position = viewport_scroll.with(|s| s.child_position().y);
-                    follow.with_mut(|f| f.position = position);
-                }
-            });
-            let list = lazy_column()
-                .modifier(Modifier::new().fill_max_size().on_layout_coordinates(
-                    move |c: LayoutCoordinates| {
-                        let bounds = c.window_bounds();
-                        viewport.set_if_changed(bounds.y + bounds.height);
-                        viewport_height.set_if_changed(bounds.height);
-                    },
-                ))
-                .item_spacing(Dp(12.0))
-                // Unmeasured rows need a real extent so appending a row does
-                // not clamp the viewport before that row is measured.
-                .estimated_item_size(Dp(96.0))
-                .controller(scroll)
-                .viewport_controller(viewport_scroll);
-            match history.get() {
-                Ok(rows) => {
-                    let keys = rows.clone();
-                    list.items_with_key(
-                        rows.len(),
-                        move |i| keys[i].key(),
-                        move |i| {
-                            let row = rows[i].clone();
-                            let animate = fresh.with(|f| f.contains(&row.key()));
-                            appear(animate, move || {
-                                let row = row.clone();
-                                conversation_content(move || match &row {
-                                    MessageRow::Owner(message, editable) => {
-                                        let (key, ordinal) = message.0;
-                                        let message = user_message(message.clone(), editor, commit)
-                                            .editable(*editable)
-                                            .core(core);
-                                        if let Some(ask) = on_fork {
-                                            message.on_fork(move || {
-                                                ask.call(ForkPoint::Owner { key, ordinal })
-                                            });
-                                        }
-                                    }
-                                    MessageRow::Core {
-                                        request,
-                                        ordinal,
-                                        source,
-                                        steps,
-                                    } => {
-                                        let message = core_message(source.clone());
-                                        if let Some(steps) = steps.clone() {
-                                            message.header(move || {
-                                                crate::timeline::timeline_card(
-                                                    steps.clone(),
-                                                    detail,
-                                                );
-                                            });
-                                        }
-                                        if let Some(ask) = on_fork {
-                                            let point = ForkPoint::Agent {
-                                                key: *request,
-                                                ordinal: *ordinal,
-                                            };
-                                            message.on_fork(move || ask.call(point));
-                                        }
-                                    }
-                                    MessageRow::Status {
-                                        request,
-                                        state,
-                                        steps,
-                                    } => {
-                                        let preview = previews.with(|p| p.get(request).cloned());
-                                        let generating = preview.is_some();
-                                        let (answer, thinking) = preview.unwrap_or_default();
-                                        if generating
-                                            || steps.is_some()
-                                            || !matches!(
-                                                state,
-                                                TaskState::Working | TaskState::Mailbox
-                                            )
-                                        {
-                                            pending_answer(
-                                                answer,
-                                                thinking,
-                                                state.clone(),
-                                                detail,
-                                                generating,
-                                            )
-                                            .steps_optional(steps.clone());
-                                        }
-                                    }
-                                });
-                            });
+                // The reveal runs after one layout pass so the lazy list has
+                // configured its new item count and accepts the end index.
+                let generation = follow_generation.get();
+                let end = rows + extra;
+                tessera_ui::launch(generation, async move {
+                    if generation == 0 {
+                        return;
+                    }
+                    tessera_ui::with_frame_time(|_| ()).await;
+                    if follow.with(|f| f.active) {
+                        let offset =
+                            (Px(viewport_height.get() as i32) - footer_height.get()).max(Px::ZERO);
+                        scroll.with_mut(|s| s.scroll_to_item(end, Dp::from(offset)));
+                        // scroll_to_item keeps a pending index anchor until that
+                        // item is measured. Appending rows shifts the End item's
+                        // index, so clear the anchor at the resolved position; the
+                        // sentinel keeps following later layout changes.
+                        let target = viewport_scroll.with(|s| s.child_position());
+                        let offset = Px((-target.y).max(0.0).round() as i32);
+                        scroll.with_mut(|s| s.scroll_to(Dp::ZERO, Dp::from(offset)));
+                        let position = viewport_scroll.with(|s| s.child_position().y);
+                        follow.with_mut(|f| f.position = position);
+                    }
+                });
+                let list = lazy_column()
+                    .modifier(Modifier::new().fill_max_size().on_layout_coordinates(
+                        move |c: LayoutCoordinates| {
+                            let bounds = c.window_bounds();
+                            viewport.set_if_changed(bounds.y + bounds.height);
+                            viewport_height.set_if_changed(bounds.height);
                         },
-                    );
-                }
-                Err(reason) => {
-                    list.item_with_key("error", move || {
-                        let reason = reason.clone();
-                        conversation_content(move || {
-                            text(
-                                I18N.format(
+                    ))
+                    .item_spacing(Dp(12.0))
+                    // Unmeasured rows need a real extent so appending a row does
+                    // not clamp the viewport before that row is measured.
+                    .estimated_item_size(Dp(96.0))
+                    .controller(scroll)
+                    .viewport_controller(viewport_scroll);
+                match history.get() {
+                    Ok(rows) => {
+                        let keys = rows.clone();
+                        list.items_with_key(
+                            rows.len(),
+                            move |i| keys[i].key(),
+                            move |i| {
+                                let row = rows[i].clone();
+                                let animate = fresh.with(|f| f.contains(&row.key()));
+                                appear(animate, move || {
+                                    let row = row.clone();
+                                    conversation_content(move || match &row {
+                                        MessageRow::Owner(message, editable) => {
+                                            let (key, ordinal) = message.0;
+                                            let message =
+                                                user_message(message.clone(), editor, commit)
+                                                    .editable(*editable)
+                                                    .core(core);
+                                            if let Some(ask) = on_fork {
+                                                message.on_fork(move || {
+                                                    ask.call(ForkPoint::Owner { key, ordinal })
+                                                });
+                                            }
+                                        }
+                                        MessageRow::Core {
+                                            request,
+                                            ordinal,
+                                            source,
+                                            steps,
+                                        } => {
+                                            let message = core_message(source.clone());
+                                            if let Some(steps) = steps.clone() {
+                                                message.header(move || {
+                                                    crate::timeline::timeline_card(
+                                                        steps.clone(),
+                                                        detail,
+                                                    );
+                                                });
+                                            }
+                                            if let Some(ask) = on_fork {
+                                                let point = ForkPoint::Agent {
+                                                    key: *request,
+                                                    ordinal: *ordinal,
+                                                };
+                                                message.on_fork(move || ask.call(point));
+                                            }
+                                        }
+                                        MessageRow::Status {
+                                            request,
+                                            state,
+                                            steps,
+                                        } => {
+                                            let preview =
+                                                previews.with(|p| p.get(request).cloned());
+                                            let generating = preview.is_some();
+                                            let (answer, thinking) = preview.unwrap_or_default();
+                                            if generating
+                                                || steps.is_some()
+                                                || !matches!(
+                                                    state,
+                                                    TaskState::Working | TaskState::Mailbox
+                                                )
+                                            {
+                                                pending_answer(
+                                                    answer,
+                                                    thinking,
+                                                    state.clone(),
+                                                    detail,
+                                                    generating,
+                                                )
+                                                .steps_optional(steps.clone());
+                                            }
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                    }
+                    Err(reason) => {
+                        list.item_with_key("error", move || {
+                            let reason = reason.clone();
+                            conversation_content(move || {
+                                text(I18N.format(
                                     "message-load-error",
                                     [("reason", reason.clone().into())],
-                                ),
+                                ));
+                            });
+                        });
+                    }
+                }
+                let current = activity.get();
+                let notices = Arc::new(current.notices);
+                let keys = notices.clone();
+                list.items_with_key(
+                    notices.len(),
+                    move |i| RowKey::Notice(keys[i].key.batch, keys[i].key.index),
+                    move |i| {
+                        let notice = notices[i].clone();
+                        let kind = notice.kind;
+                        let text = notice.text.clone();
+                        conversation_content(move || {
+                            crate::agent_activity::notice_row(kind, text.clone());
+                        });
+                    },
+                );
+                let requests = Arc::new(current.requests);
+                let keys = requests.clone();
+                list.items_with_key(
+                    requests.len(),
+                    move |i| RowKey::Request(keys[i].id),
+                    move |i| {
+                        let pending = requests[i].clone();
+                        conversation_content(move || {
+                            crate::agent_activity::request_row(
+                                core,
+                                pending.clone(),
+                                activity_changed,
                             );
+                        });
+                    },
+                );
+                if !model_ready {
+                    let open_settings = open_settings.clone();
+                    list.item_with_key(RowKey::ModelRequired, move || {
+                        conversation_content(move || {
+                            crate::agent_activity::model_required_card(open_settings.clone());
                         });
                     });
                 }
-            }
-            let current = activity.get();
-            let notices = Arc::new(current.notices);
-            let keys = notices.clone();
-            list.items_with_key(
-                notices.len(),
-                move |i| RowKey::Notice(keys[i].key.batch, keys[i].key.index),
-                move |i| {
-                    let notice = notices[i].clone();
-                    let kind = notice.kind;
-                    let text = notice.text.clone();
-                    conversation_content(move || {
-                        crate::agent_activity::notice_row(kind, text.clone());
-                    });
-                },
-            );
-            let requests = Arc::new(current.requests);
-            let keys = requests.clone();
-            list.items_with_key(
-                requests.len(),
-                move |i| RowKey::Request(keys[i].id),
-                move |i| {
-                    let application = requests[i].clone();
-                    conversation_content(move || {
-                        crate::agent_activity::request_row(
-                            core,
-                            application.clone(),
-                            activity_changed,
-                        );
-                    });
-                },
-            );
-            if !model_ready {
-                let open_settings = open_settings.clone();
-                list.item_with_key(RowKey::ModelRequired, move || {
-                    conversation_content(move || {
-                        crate::agent_activity::model_required_card(open_settings.clone());
-                    });
+                list.item_with_key(RowKey::End, move || {
+                    bottom_sentinel(scroll, viewport_scroll, viewport, footer_height, follow);
                 });
-            }
-            list.item_with_key(RowKey::End, move || {
-                bottom_sentinel(scroll, viewport_scroll, viewport, footer_height, follow);
-            });
-            // The footer floats over the list. The reference list overlays the
-            // status bar without changing the footer's measured height.
-            let status_bar = RenderSlot::new(move || {
-                conversation_content(move || {
-                    row()
-                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .children(move || {
-                            crate::workers_panel::workers_status(core, workers);
-                            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-                            crate::diagnostics::export_button(core, diagnostics_requested, false);
-                        });
-                });
-            });
-            let composer_slot = RenderSlot::new(move || {
-                let composer_modifier = Modifier::new().fill_max_width();
-                let composer_modifier =
-                    composer_modifier.on_layout_size_changed(move |size: PxSize| {
-                        composer_height.set_if_changed(size.height);
-                    });
-                boxed().modifier(composer_modifier).children(move || {
+                // The footer floats over the list. The reference list overlays the
+                // status bar without changing the footer's measured height.
+                let status_bar = RenderSlot::new(move || {
                     conversation_content(move || {
-                        composer(
-                            core,
-                            accepted,
-                            reference_query,
-                            reference_selected,
-                            reference_highlighted,
-                            available_skills,
-                            diagnostics_requested,
-                        )
-                    });
-                });
-            });
-            column()
-                .modifier(
-                    Modifier::new()
-                        .fill_max_width()
-                        .align(Alignment::BottomCenter)
-                        .on_layout_size_changed(move |size: PxSize| {
-                            footer_height.set_if_changed(size.height);
-                        }),
-                )
-                .children(move || {
-                    let status_bar = status_bar.clone();
-                    let composer_slot = composer_slot.clone();
-                    column().children(move || {
-                        let status_bar = status_bar.clone();
-                        boxed()
-                            .modifier(Modifier::new().fill_max_width().height(Dp(48.0)))
+                        row()
+                            .cross_axis_alignment(CrossAxisAlignment::Center)
                             .children(move || {
-                                status_bar.render();
-                                let available = Px(viewport_height.get() as i32)
-                                    - composer_height.get()
-                                    - Px::from(Dp(56.0));
-                                if available > Px::ZERO
-                                    && let Some(query) = reference_query.get()
-                                    && crate::composer_suggestions::has_suggestions(
-                                        &query,
-                                        &available_skills.get(),
-                                    )
-                                {
-                                    boxed()
-                                        .modifier(
-                                            Modifier::new()
-                                                .fill_max_width()
-                                                .align(Alignment::BottomCenter),
-                                        )
-                                        .children(move || {
-                                            let query = query.clone();
-                                            conversation_content(move || {
-                                                crate::composer_suggestions::suggestions(
-                                                    query.clone(),
-                                                    available_skills.get(),
-                                                    reference_selected,
-                                                    reference_highlighted,
-                                                    available,
-                                                );
-                                            });
-                                        });
-                                }
+                                crate::workers_panel::workers_status(core, workers);
+                                #[cfg(any(
+                                    windows,
+                                    target_os = "linux",
+                                    target_os = "macos",
+                                    target_family = "wasm"
+                                ))]
+                                crate::diagnostics::export_button(
+                                    core,
+                                    diagnostics_requested,
+                                    false,
+                                );
                             });
-                        composer_slot.render();
                     });
                 });
-            crate::workers_panel::workers_sheet(core, workers, detail);
-            crate::timeline::tool_sheet(core, detail);
-        });
+                let composer_slot = RenderSlot::new(move || {
+                    let composer_modifier = Modifier::new().fill_max_width();
+                    let composer_modifier =
+                        composer_modifier.on_layout_size_changed(move |size: PxSize| {
+                            composer_height.set_if_changed(size.height);
+                        });
+                    boxed().modifier(composer_modifier).children(move || {
+                        conversation_content(move || {
+                            composer(
+                                core,
+                                accepted,
+                                reference_query,
+                                reference_selected,
+                                reference_highlighted,
+                                available_skills,
+                                diagnostics_requested,
+                            )
+                        });
+                    });
+                });
+                column()
+                    .modifier(
+                        Modifier::new()
+                            .fill_max_width()
+                            .align(Alignment::BottomCenter)
+                            .on_layout_size_changed(move |size: PxSize| {
+                                footer_height.set_if_changed(size.height);
+                            }),
+                    )
+                    .children(move || {
+                        let status_bar = status_bar.clone();
+                        let composer_slot = composer_slot.clone();
+                        column().children(move || {
+                            let status_bar = status_bar.clone();
+                            boxed()
+                                .modifier(Modifier::new().fill_max_width().height(Dp(48.0)))
+                                .children(move || {
+                                    status_bar.render();
+                                    let available = Px(viewport_height.get() as i32)
+                                        - composer_height.get()
+                                        - Px::from(Dp(56.0));
+                                    if available > Px::ZERO
+                                        && let Some(query) = reference_query.get()
+                                        && crate::composer_suggestions::has_suggestions(
+                                            &query,
+                                            &available_skills.get(),
+                                        )
+                                    {
+                                        boxed()
+                                            .modifier(
+                                                Modifier::new()
+                                                    .fill_max_width()
+                                                    .align(Alignment::BottomCenter),
+                                            )
+                                            .children(move || {
+                                                let query = query.clone();
+                                                conversation_content(move || {
+                                                    crate::composer_suggestions::suggestions(
+                                                        query.clone(),
+                                                        available_skills.get(),
+                                                        reference_selected,
+                                                        reference_highlighted,
+                                                        available,
+                                                    );
+                                                });
+                                            });
+                                    }
+                                });
+                            composer_slot.render();
+                        });
+                    });
+                crate::workers_panel::workers_sheet(core, workers, detail);
+                crate::timeline::tool_sheet(core, detail);
+            });
+    });
 }
 
 #[tessera]
@@ -850,11 +870,38 @@ pub(crate) fn core_message(
 }
 
 #[tessera]
-pub(crate) fn message_markdown(source: Arc<str>) {
+pub(crate) fn message_markdown(source: Arc<str>, session: Option<Actor>) {
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
+    let active_core = session.or_else(|| use_context::<ConversationSession>().map(|c| c.get().0));
+    if let Some(core) = active_core {
+        browser_linked_markdown(core, source, prefs.wrap_code_blocks);
+    } else {
+        tessera_markdown::markdown(source)
+            .wrap_code_blocks(prefs.wrap_code_blocks)
+            .code_block_copy(tessera_markdown::CodeBlockCopy {
+                label: I18N.text("message-copy-code"),
+                on_copy: CallbackWith::new(|code: Arc<str>| {
+                    tessera_platform::clipboard::set_text(&code)
+                }),
+            });
+    }
+}
+
+#[tessera]
+fn browser_linked_markdown(
+    browser_model: Model<BrowserModel>,
+    core: Actor,
+    source: Arc<str>,
+    wrap_code_blocks: bool,
+) {
     tessera_markdown::markdown(source)
-        .wrap_code_blocks(prefs.wrap_code_blocks)
+        .wrap_code_blocks(wrap_code_blocks)
+        .on_link(move |url: String| {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let _ = open_user_tab(browser_model, core, &url);
+            }
+        })
         .code_block_copy(tessera_markdown::CodeBlockCopy {
             label: I18N.text("message-copy-code"),
             on_copy: CallbackWith::new(|code: Arc<str>| {
@@ -899,14 +946,15 @@ fn message_action(
     not(any(target_family = "wasm", target_os = "android"))
 ))]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use tessera_ui::time::Instant;
 
     use tessera_components::{ComponentsPackage, md3::theme::material_theme};
     use tessera_ui::{EntryPoint, accesskit::Role, headless::HeadlessConfig};
 
     use super::{
-        Body, CallbackWith, Dp, InlineEditor, TextInputController, column, core_message, remember,
-        user_message,
+        Body, CallbackWith, Dp, InlineEditor, TextInputController, TurnKey, column, core_message,
+        remember, user_message,
     };
 
     #[tessera_ui::entry]
@@ -919,7 +967,10 @@ mod tests {
                 };
                 column().children(move || {
                     user_message(
-                        ((0, 0), Body::from("User message".to_owned()).into()),
+                        (
+                            (TurnKey::Local(0), 0),
+                            Body::from("User message".to_owned()).into(),
+                        ),
                         editor,
                         CallbackWith::new(|_| Ok(())),
                     );
@@ -1180,7 +1231,10 @@ mod tests {
                         };
                         provide_context(prefs, || {
                             user_message(
-                                ((0, 0), Body::from("Owner message".to_owned()).into()),
+                                (
+                                    (TurnKey::Local(0), 0),
+                                    Body::from("Owner message".to_owned()).into(),
+                                ),
                                 editor,
                                 CallbackWith::new(|_| Ok(())),
                             );
@@ -1259,6 +1313,18 @@ mod tests {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum AttachmentSource {
+    Local {
+        request: dl_backend::Request,
+        follow: Option<usize>,
+    },
+    Inherited {
+        core: Actor,
+        point: ForkPoint,
+    },
+}
+
 #[tessera]
 fn user_message(
     message: Message,
@@ -1269,11 +1335,21 @@ fn user_message(
     core: Option<Actor>,
 ) {
     let editable = editable.unwrap_or(true);
-    // Attachments are read through this session's own task; inherited turns
-    // belong to another session's task.
-    let source = core.filter(|_| editable).map(|core| {
-        let ((key, n), _) = &message;
-        (dl_backend::Request::root(core, *key), n.checked_sub(1))
+    let source = core.map(|core| {
+        let ((turn_key, n), _) = &message;
+        match *turn_key {
+            TurnKey::Local(local_key) => AttachmentSource::Local {
+                request: dl_backend::Request::root(core, local_key),
+                follow: n.checked_sub(1),
+            },
+            TurnKey::Inherited(_) => AttachmentSource::Inherited {
+                core,
+                point: ForkPoint::Owner {
+                    key: *turn_key,
+                    ordinal: *n,
+                },
+            },
+        }
     });
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let prefs = use_context::<Appearance>()
@@ -1490,7 +1566,7 @@ fn edit_actions(message: Message, editor: InlineEditor, commit: CommitEdit) {
 }
 
 #[tessera]
-fn message_metadata(body: Arc<Body>, source: Option<(dl_backend::Request, Option<usize>)>) {
+fn message_metadata(body: Arc<Body>, source: Option<AttachmentSource>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     for &id in &body.attachments {
         let source = source.clone();
@@ -1505,7 +1581,7 @@ fn message_metadata(body: Arc<Body>, source: Option<(dl_backend::Request, Option
 
 /// A text attachment: a chip that expands its content inline.
 #[tessera]
-fn attachment_view(id: u64, source: Option<(dl_backend::Request, Option<usize>)>) {
+fn attachment_view(id: u64, source: Option<AttachmentSource>) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
     let content = remember(|| None::<Result<String, String>>);
     let open = content.with(Option::is_some);
@@ -1516,13 +1592,20 @@ fn attachment_view(id: u64, source: Option<(dl_backend::Request, Option<usize>)>
         .leading_icon(outlined::ATTACH_FILE_SVG)
         .accessibility_label(label);
     match source {
-        Some((request, follow)) => {
+        Some(source) => {
             chip.on_click(move || {
                 if open {
                     content.set(None);
                 } else {
-                    let loaded = with_backend(|b| b.attachment(&request, follow, id))
-                        .map_err(|e| e.to_string());
+                    let loaded = with_backend(|b| match &source {
+                        AttachmentSource::Local { request, follow } => {
+                            b.attachment(request, *follow, id)
+                        }
+                        AttachmentSource::Inherited { core, point } => {
+                            b.turn_attachment(*core, *point, id)
+                        }
+                    })
+                    .map_err(|e| e.to_string());
                     content.set(Some(loaded));
                 }
             });

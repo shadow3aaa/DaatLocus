@@ -1,40 +1,36 @@
-//! Conversation notices and sandbox write-permission requests.
+//! Conversation notices and pending terminal command-review requests.
 use crate::{host::with_backend, res::I18N};
-use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Weight, Wrap};
 use dl_backend::{
-    Actor, Backend, PermissionApplication, PermissionResource,
+    Actor, Backend, CommandReviewDecision, PendingCommandReview,
     agent_routing::{ConversationNotice, Notice},
 };
 use std::sync::Arc;
 use tessera_components::{
-    alignment::CrossAxisAlignment,
-    boxed::boxed,
+    alignment::{CrossAxisAlignment, MainAxisAlignment},
     column::column,
+    flow_row::flow_row,
     md3::{
         button::{ButtonVariant, button},
         icon::icon,
         material_icons::outlined,
         surface::surface,
-        text::{text, write_font_system},
-        theme::{MaterialTheme, TextStyle},
-        tooltip::{TooltipVariant, tooltip_box},
+        text::text,
+        theme::MaterialTheme,
     },
     row::row,
     spacer::spacer,
 };
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
-    Callback, CallbackWith, Dp, Modifier, PxSize, RenderSlot, accesskit::Role,
-    modifier::FocusModifierExt as _, remember, tessera, use_context,
+    Callback, CallbackWith, Dp, Modifier, RenderSlot, accesskit::Role, tessera, use_context,
 };
-use unicode_segmentation::UnicodeSegmentation as _;
 
 const NOTICE_LIMIT: u32 = 32;
 
 #[derive(Clone, Default)]
 pub(crate) struct Activity {
     pub notices: Vec<Arc<ConversationNotice>>,
-    pub requests: Vec<PermissionApplication>,
+    pub requests: Vec<PendingCommandReview>,
 }
 
 pub(crate) fn activity(backend: &Backend, core: Actor) -> Activity {
@@ -53,19 +49,7 @@ pub(crate) fn activity(backend: &Backend, core: Actor) -> Activity {
     }
     let keep = notices.len().saturating_sub(NOTICE_LIMIT as usize);
     notices.drain(..keep);
-    let mut requests = Vec::new();
-    let mut after = 0;
-    for _ in 0..16 {
-        let Ok(page) = backend.worker_permission_reviews(core, after, 32) else {
-            break;
-        };
-        let full = page.len() == 32;
-        after = page.last().map_or(after, |a| a.id);
-        requests.extend(page.into_iter().filter(|a| a.approved.is_none()));
-        if !full {
-            break;
-        }
-    }
+    let requests = backend.pending_command_reviews(core).unwrap_or_default();
     Activity { notices, requests }
 }
 
@@ -148,113 +132,104 @@ pub(crate) fn model_required_card(open_settings: Callback) {
 }
 
 #[tessera]
-pub(crate) fn request_row(core: Actor, application: PermissionApplication, changed: Callback) {
-    let PermissionResource::Path(path) = application.scope.resource;
-    let id = application.id;
-    let review = CallbackWith::new(move |approve: bool| {
-        if with_backend(|b| b.review_worker_permission(core, id, approve)).is_ok() {
+pub(crate) fn request_row(core: Actor, pending: PendingCommandReview, changed: Callback) {
+    let id = pending.id;
+    let review = CallbackWith::new(move |decision: CommandReviewDecision| {
+        if with_backend(|b| b.review_command(core, id, decision)).is_ok() {
             changed.call();
         }
     });
-    permission_review_card(path, review);
+    command_review_card(pending.cmd, pending.reason, review).workdir_optional(pending.workdir);
 }
 
 #[tessera]
-pub(crate) fn permission_review_card(path: String, review: CallbackWith<bool>) {
-    activity_card(outlined::SHIELD_SVG, move || {
-        permission_summary(path.clone())
-    })
-    .modifier(Modifier::new().semantics(SemanticsArgs {
-        role: Some(Role::Alert),
-        ..Default::default()
-    }))
-    .actions(move || {
-        row()
-            .cross_axis_alignment(CrossAxisAlignment::Center)
-            .children(move || {
-                button()
-                    .variant(ButtonVariant::Text)
-                    .accessibility_label(I18N.text("sandbox-deny"))
-                    .on_click(move || review.call(false))
-                    .child(|| text(I18N.text("sandbox-deny")));
-                button()
-                    .variant(ButtonVariant::Tonal)
-                    .accessibility_label(I18N.text("sandbox-approve"))
-                    .on_click(move || review.call(true))
-                    .child(|| text(I18N.text("sandbox-approve")));
-            });
-    });
-}
-
-#[tessera]
-fn permission_summary(path: String) {
+pub(crate) fn command_review_card(
+    cmd: String,
+    reason: String,
+    review: CallbackWith<CommandReviewDecision>,
+    workdir: Option<String>,
+) {
     let theme = use_context::<MaterialTheme>().unwrap().get();
-    let style = theme.typography.label_large;
-    let width = remember(|| None);
-    let prefix = I18N.text("activity-request");
-    let full = format!("{prefix} {path}");
-    let visible = width
-        .get()
-        .and_then(|width| compact_request(&prefix, &path, style, width));
-    boxed()
-        .modifier(
-            Modifier::new()
-                .fill_max_width()
-                .on_layout_size_changed(move |size: PxSize| {
-                    width.set(Some(size.width.to_f32()));
-                }),
-        )
-        .children(move || {
-            if let Some(label) = visible.clone() {
-                let full = full.clone();
-                tooltip_box(path.clone())
-                    .variant(TooltipVariant::Rich)
-                    .child(move || {
-                        permission_label(label.clone(), full.clone())
-                            .modifier(Modifier::new().focusable());
-                    });
-            } else {
-                permission_label(full.clone(), full.clone());
-            }
+    let scheme = theme.color_scheme;
+    let workdir = workdir.filter(|w| !w.trim().is_empty());
+    surface()
+        .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
+            role: Some(Role::Alert),
+            ..Default::default()
+        }))
+        .shape(theme.shapes.large)
+        .style(scheme.surface_container_low.into())
+        .block_input(false)
+        .child(move || {
+            let cmd = cmd.clone();
+            let reason = reason.clone();
+            let workdir = workdir.clone();
+            column()
+                .modifier(Modifier::new().fill_max_width().padding_all(Dp(16.0)))
+                .children(move || {
+                    row()
+                        .modifier(Modifier::new().fill_max_width())
+                        .cross_axis_alignment(CrossAxisAlignment::Center)
+                        .children(move || {
+                            icon()
+                                .painter(outlined::TERMINAL_SVG)
+                                .size(Dp(20.0))
+                                .tint(scheme.primary);
+                            spacer().modifier(Modifier::new().width(Dp(10.0)));
+                            text(I18N.text("activity-command-request"))
+                                .style(theme.typography.label_large)
+                                .color(scheme.on_surface);
+                        });
+                    spacer().modifier(Modifier::new().height(Dp(10.0)));
+                    let cmd_display = cmd.clone();
+                    surface()
+                        .modifier(Modifier::new().fill_max_width())
+                        .shape(theme.shapes.medium)
+                        .style(scheme.surface_container_highest.into())
+                        .block_input(false)
+                        .child(move || {
+                            text(cmd_display.clone())
+                                .modifier(Modifier::new().padding_symmetric(Dp(12.0), Dp(8.0)))
+                                .style(theme.typography.body_medium)
+                                .color(scheme.on_surface);
+                        });
+                    if let Some(wd) = workdir.as_ref() {
+                        spacer().modifier(Modifier::new().height(Dp(6.0)));
+                        text(I18N.format("command-review-workdir", [("path", wd.clone().into())]))
+                            .style(theme.typography.body_small)
+                            .color(scheme.on_surface_variant);
+                    }
+                    if !reason.trim().is_empty() {
+                        spacer().modifier(Modifier::new().height(Dp(6.0)));
+                        text(reason.clone())
+                            .style(theme.typography.body_small)
+                            .color(scheme.on_surface_variant);
+                    }
+                    spacer().modifier(Modifier::new().height(Dp(12.0)));
+                    flow_row()
+                        .modifier(Modifier::new().fill_max_width())
+                        .main_axis_alignment(MainAxisAlignment::End)
+                        .item_spacing(Dp(8.0))
+                        .line_spacing(Dp(8.0))
+                        .children(move || {
+                            button()
+                                .variant(ButtonVariant::Text)
+                                .accessibility_label(I18N.text("command-review-deny"))
+                                .on_click(move || review.call(CommandReviewDecision::Deny))
+                                .child(|| text(I18N.text("command-review-deny")));
+                            button()
+                                .variant(ButtonVariant::Outlined)
+                                .accessibility_label(I18N.text("command-review-once"))
+                                .on_click(move || review.call(CommandReviewDecision::ApproveOnce))
+                                .child(|| text(I18N.text("command-review-once")));
+                            button()
+                                .variant(ButtonVariant::Tonal)
+                                .accessibility_label(I18N.text("command-review-remember"))
+                                .on_click(move || {
+                                    review.call(CommandReviewDecision::ApproveRemember)
+                                })
+                                .child(|| text(I18N.text("command-review-remember")));
+                        });
+                });
         });
-}
-
-#[tessera]
-fn permission_label(label: String, full: String, modifier: Option<Modifier>) {
-    let theme = use_context::<MaterialTheme>().unwrap().get();
-    text(label)
-        .modifier_optional(modifier)
-        .style(theme.typography.label_large)
-        .color(theme.color_scheme.on_surface)
-        .accessibility_label(full)
-        .single_line(true);
-}
-
-fn compact_request(prefix: &str, path: &str, style: TextStyle, width: f32) -> Option<String> {
-    // M3 text only ellipsizes at the end. Measure with the same font settings,
-    // and remove whole graphemes only from the start of the path.
-    let size = style.font_size.to_pixels_f32();
-    let attrs = Attrs::new()
-        .family(style.font_family.map_or(Family::SansSerif, Family::Name))
-        .weight(Weight(style.font_weight))
-        .letter_spacing(style.letter_spacing.to_pixels_f32() / size);
-    let mut fonts = write_font_system();
-    let mut buffer = Buffer::new_empty(Metrics::new(size, size));
-    buffer.set_wrap(Wrap::None);
-    let mut fits = |text: &str| {
-        buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        buffer.shape_until_scroll(&mut fonts, false);
-        buffer.layout_runs().all(|run| run.line_w.ceil() <= width)
-    };
-    if fits(&format!("{prefix} {path}")) {
-        return None;
-    }
-    let starts: Vec<_> = path
-        .grapheme_indices(true)
-        .map(|(start, _)| start)
-        .collect();
-    let first_fit =
-        starts.partition_point(|&start| !fits(&format!("{prefix} …{}", &path[start..])));
-    let cut = starts.get(first_fit).copied().unwrap_or(path.len());
-    Some(format!("{prefix} …{}", &path[cut..]))
 }
