@@ -182,7 +182,36 @@
 
     <script type="module">
         const baseUrl = new URL("./", document.baseURI);
-        const resolveAsset = (rel) => new URL(rel, baseUrl).toString();
+        const ASSET_VERSIONS = /*__DL_ASSET_VERSIONS__*/ {};
+        const resolveAsset = (rel) => {
+            const url = new URL(rel, baseUrl);
+            if (!rel.endsWith("/") && Object.prototype.hasOwnProperty.call(ASSET_VERSIONS, rel)) {
+                url.searchParams.set("v", ASSET_VERSIONS[rel]);
+            }
+            return url.toString();
+        };
+
+        // DaatLocus bundles full `NotoSansSC.ttf` and `NotoColorEmoji.ttf` directly inside
+        // the WASM binary (`dl-app/src/fonts.rs`). Short-circuit `tessera-components`'s
+        // default jsDelivr `@fontsource-variable` stylesheet probes with an empty CSS
+        // response so startup works 100% offline with zero redundant network requests.
+        if (typeof window.fetch === "function") {
+            const origFetch = window.fetch;
+            window.fetch = function (input) {
+                const url = typeof input === "string"
+                    ? input
+                    : (input && typeof input.url === "string" ? input.url : "");
+                if (url.startsWith("https://cdn.jsdelivr.net/npm/@fontsource-variable/")) {
+                    return Promise.resolve(
+                        new Response("", {
+                            status: 200,
+                            headers: { "content-type": "text/css; charset=utf-8" },
+                        })
+                    );
+                }
+                return origFetch.apply(this, arguments);
+            };
+        }
 
         // Worker and Linux VM asset URLs consumed by `dl-backend::web_vfs` and
         // `dl-backend::terminal::wasm_linux` across root or subpath deployments.
@@ -234,6 +263,14 @@
             }, 220);
         }
 
+        function hideBootScreenAfterFrames(remaining) {
+            if (remaining <= 0) {
+                hideBootScreen();
+                return;
+            }
+            requestAnimationFrame(() => hideBootScreenAfterFrames(remaining - 1));
+        }
+
         window.__DL_BOOT__ = {
             setStatus: setBootStatus,
             markReady: hideBootScreen,
@@ -250,15 +287,38 @@
             }
             try {
                 setBootStatus("Loading DaatLocus WebAssembly bundle…");
-                const wasmModule = await import(resolveAsset("pkg/dl_app_lib.js"));
+                const jsUrl = resolveAsset("pkg/dl_app_lib.js");
+                const wasmUrl = resolveAsset("pkg/dl_app_lib_bg.wasm");
+                let wasmModule = await import(jsUrl);
                 setBootStatus("Hydrating local database and starting WebGPU / WebGL2 renderer…");
-                await wasmModule.default();
-                requestAnimationFrame(() => hideBootScreen());
+                try {
+                    await wasmModule.default({ module_or_path: wasmUrl });
+                } catch (linkErr) {
+                    const msg = linkErr && linkErr.message ? linkErr.message : String(linkErr);
+                    if (
+                        linkErr instanceof WebAssembly.LinkError ||
+                        /function import requires a callable|Import #/i.test(msg)
+                    ) {
+                        setBootStatus("Refreshing updated WebAssembly runtime from origin…");
+                        const bust = `${Date.now()}`;
+                        const freshJs = new URL("pkg/dl_app_lib.js", baseUrl);
+                        freshJs.searchParams.set("v", bust);
+                        const freshWasm = new URL("pkg/dl_app_lib_bg.wasm", baseUrl);
+                        freshWasm.searchParams.set("v", bust);
+                        wasmModule = await import(freshJs.toString());
+                        await wasmModule.default({
+                            module_or_path: fetch(freshWasm.toString(), { cache: "reload" }),
+                        });
+                    } else {
+                        throw linkErr;
+                    }
+                }
+                hideBootScreenAfterFrames(5);
             } catch (err) {
                 // `winit` control-flow exceptions on exit are benign; ignore them.
                 const text = err && err.message ? err.message : String(err);
                 if (/Using exceptions for control flow/i.test(text)) {
-                    requestAnimationFrame(() => hideBootScreen());
+                    hideBootScreenAfterFrames(5);
                     return;
                 }
                 console.error("[DaatLocus] Startup failed:", err);

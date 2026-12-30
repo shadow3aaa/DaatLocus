@@ -808,6 +808,44 @@ def verify_pages_bundle(require_wasm: bool, require_snapshot: bool) -> None:
     )
 
 
+ASSET_VERSION_PLACEHOLDER = "/*__DL_ASSET_VERSIONS__*/ {}"
+VERSIONED_SITE_ASSETS = (
+    "opfs-sync-worker.js",
+    "dl-vm-worker.js",
+    "pkg/dl_app_lib.js",
+    "pkg/dl_app_lib_bg.wasm",
+    "linux/libv86.js",
+    "linux/v86.wasm",
+    "linux/fzstd.js",
+    "linux/seabios.bin",
+    "linux/vgabios.bin",
+    "linux/vmstate.bin.zst",
+    "linux/bzImage",
+    "linux/initrd.img",
+    "linux/rootfs.json",
+    "linux/dl-bash",
+)
+
+
+def stamp_asset_versions() -> None:
+    template = (HERE / "index.html").read_text(encoding="utf-8")
+    if ASSET_VERSION_PLACEHOLDER not in template:
+        raise RuntimeError(
+            f"Missing {ASSET_VERSION_PLACEHOLDER!r} placeholder in {HERE / 'index.html'}"
+        )
+    versions: dict[str, str] = {}
+    for rel in VERSIONED_SITE_ASSETS:
+        candidate = SITE / rel
+        if candidate.is_file():
+            versions[rel] = sha256(candidate.read_bytes()).hexdigest()[:12]
+    stamped = template.replace(
+        ASSET_VERSION_PLACEHOLDER,
+        json.dumps(versions, sort_keys=True),
+        1,
+    )
+    (SITE / "index.html").write_text(stamped, encoding="utf-8")
+
+
 def sync_to_tessera_gen() -> None:
     GEN_WEB.mkdir(parents=True, exist_ok=True)
     for item in SITE.iterdir():
@@ -864,6 +902,7 @@ def main() -> None:
         build_wasm_bundle()
 
     if not args.only_guest_bins:
+        stamp_asset_versions()
         verify_pages_bundle(require_wasm=args.build_wasm, require_snapshot=not args.skip_snapshot)
 
     if args.sync_gen or GEN_WEB.is_dir():
