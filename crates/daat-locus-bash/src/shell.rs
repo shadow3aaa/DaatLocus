@@ -54,9 +54,13 @@ pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
     } else {
         args
     };
+    #[cfg(target_pointer_width = "32")]
+    const STACK_SIZE: usize = 16 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "32"))]
+    const STACK_SIZE: usize = 128 * 1024 * 1024;
     let result = std::thread::Builder::new()
         .name("dl-rubash".into())
-        .stack_size(128 * 1024 * 1024)
+        .stack_size(STACK_SIZE)
         .spawn(move || evaluate(args, posix, tool_port, host_path, pty_child));
     match result {
         Ok(thread) => thread.join().unwrap_or(1),

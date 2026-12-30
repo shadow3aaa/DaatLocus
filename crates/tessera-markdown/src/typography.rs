@@ -4,13 +4,13 @@ use std::{
     sync::Arc,
 };
 
-use cosmic_text::{
-    Attrs, Buffer, Direction, Family, Metrics, Shaping, Style, SwashCache, Weight, Wrap,
+use parley::{
+    Alignment, AlignmentOptions, BaseDirection, FontFamily, FontStyle, FontWeight, GenericFamily,
+    LineHeight, OverflowWrap, PositionedLayoutItem, StyleProperty, WhiteSpaceCollapse,
 };
-use tessera_components::md3::{
-    text::{text, write_font_system},
-    theme::TextStyle,
-};
+use skrifa::instance::NormalizedCoord;
+use smallvec::SmallVec;
+use tessera_components::md3::{text::text, theme::TextStyle};
 use tessera_foundation::modifier::{ModifierExt as _, SemanticsArgs};
 use tessera_ui::{
     Color, ComputedData, Dp, DrawModifierContent, DrawModifierContext, DrawModifierNode,
@@ -22,11 +22,17 @@ use tessera_ui::{
 use unicode_script::{Script as UnicodeScript, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-use crate::gpu::{RichText, glyph_color};
+use crate::{
+    gpu::{
+        MarkdownFontEngine, RichText, ShapedBuffer, TextBrush, current_font_revision, glyph_color,
+        shaping_engine,
+    },
+    rasterizer::{self, SubpixelBin},
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Format {
-    pub color: Option<cosmic_text::Color>,
+    pub color: Option<[u8; 4]>,
     pub bold: bool,
     pub italic: bool,
     pub code: bool,
@@ -122,11 +128,13 @@ pub(crate) fn paragraph(
         (Some(script), Some(extra)) => Some(format!("{script}. {extra}")),
         (script, extra) => script.or(extra),
     };
+    let font_revision = current_font_revision();
     let cache = remember(|| Rc::new(RefCell::new(None))).get();
     let policy = Paragraph {
         runs,
         style,
         color,
+        font_revision,
         cache,
         baseline,
     };
@@ -179,11 +187,55 @@ fn script_description(runs: &Runs) -> Option<String> {
     Some(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpanFamily<'a> {
+    SansSerif,
+    Monospace,
+    Named(&'a str),
+}
+
+impl<'a> SpanFamily<'a> {
+    fn to_parley(self) -> FontFamily<'a> {
+        match self {
+            Self::SansSerif => FontFamily::Single(GenericFamily::SansSerif.into()),
+            Self::Monospace => FontFamily::Single(GenericFamily::Monospace.into()),
+            Self::Named(name) => FontFamily::named(name),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BaseAttrs<'a> {
+    pub family: SpanFamily<'a>,
+    pub weight: u16,
+    pub letter_spacing_px: f32,
+}
+
+impl Default for BaseAttrs<'_> {
+    fn default() -> Self {
+        Self {
+            family: SpanFamily::SansSerif,
+            weight: 400,
+            letter_spacing_px: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SpanAttrs<'a> {
+    family: SpanFamily<'a>,
+    weight: u16,
+    italic: bool,
+    strike: bool,
+    color: Option<[u8; 4]>,
+}
+
 #[derive(Clone)]
 struct Paragraph {
     runs: Runs,
     style: TextStyle,
     color: Color,
+    font_revision: u64,
     cache: Rc<RefCell<Option<Shaped>>>,
     baseline: Option<Baseline>,
 }
@@ -191,17 +243,19 @@ struct Paragraph {
 struct Shaped {
     width: Option<Px>,
     scale: f32,
+    font_revision: u64,
     runs: Runs,
     style: TextStyle,
     color: Color,
     size: ComputedData,
     baseline: f32,
-    draws: Vec<(Arc<Buffer>, PxPosition)>,
+    draws: Vec<(Arc<ShapedBuffer>, PxPosition)>,
 }
 
 impl PartialEq for Paragraph {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.cache, &other.cache)
+            && self.font_revision == other.font_revision
             && self.runs == other.runs
             && self.style == other.style
             && self.color == other.color
@@ -217,29 +271,28 @@ impl Paragraph {
             .line_height
             .unwrap_or(Dp(self.style.font_size.0 * 1.4))
             .to_pixels_f32();
-        let attrs = Attrs::new()
-            .family(
-                self.style
-                    .font_family
-                    .map_or(Family::SansSerif, Family::Name),
-            )
-            .weight(Weight(self.style.font_weight))
-            .letter_spacing(self.style.letter_spacing.to_pixels_f32() / size);
-        let mut fonts = write_font_system();
+        let attrs = BaseAttrs {
+            family: self
+                .style
+                .font_family
+                .map_or(SpanFamily::SansSerif, SpanFamily::Named),
+            weight: self.style.font_weight,
+            letter_spacing_px: self.style.letter_spacing.to_pixels_f32(),
+        };
+        let mut engine = shaping_engine();
         let limit = width.map(Px::to_f32);
         let (mut w, mut h, mut baseline, mut draws) =
-            self.shape_runs(&mut fonts, &attrs, size, height, limit);
+            self.shape_runs(&mut engine, &attrs, size, height, limit);
         if self.runs.iter().any(|(_, f)| f.italic) {
-            let mut glyphs = SwashCache::new();
-            let mut right = right_ink(&draws, &mut fonts, &mut glyphs);
+            let mut right = right_ink(&draws);
             if let Some(limit) = limit.filter(|&limit| right > limit && w.ceil() <= limit) {
                 // Wrap a little earlier when the last glyph's ink would cross the
                 // actual viewport edge. The next candidate glyph may also overhang.
                 let reserve = (right - limit).max(size * 0.25).ceil();
                 if reserve < limit {
                     (w, h, baseline, draws) =
-                        self.shape_runs(&mut fonts, &attrs, size, height, Some(limit - reserve));
-                    right = right_ink(&draws, &mut fonts, &mut glyphs);
+                        self.shape_runs(&mut engine, &attrs, size, height, Some(limit - reserve));
+                    right = right_ink(&draws);
                 }
             }
             w = w.max(right);
@@ -247,6 +300,7 @@ impl Paragraph {
         Shaped {
             width,
             scale,
+            font_revision: self.font_revision,
             runs: self.runs.clone(),
             style: self.style,
             color: self.color,
@@ -261,52 +315,78 @@ impl Paragraph {
 
     fn shape_runs(
         &self,
-        fonts: &mut cosmic_text::FontSystem,
-        attrs: &Attrs<'_>,
+        engine: &mut MarkdownFontEngine,
+        attrs: &BaseAttrs<'_>,
         size: f32,
         height: f32,
         width: Option<f32>,
     ) -> (f32, f32, f32, script::Draws) {
         if self.runs.iter().any(|(_, f)| f.script.depth != 0) {
-            return script::shape(&self.runs, fonts, attrs, size, height, width);
+            return script::shape(&self.runs, engine, attrs, size, height, width);
         }
         let buffer = shape_buffer(
-            fonts,
+            engine,
             attrs,
-            Metrics::new(size, height),
+            size,
+            height,
             width,
-            Direction::Auto,
+            BaseDirection::Auto,
             self.runs
                 .iter()
                 .map(|(text, format)| (text.as_str(), *format)),
         );
         let (mut w, mut h) = (0.0_f32, 0.0_f32);
-        for line in buffer.layout_runs() {
-            w = w.max(line.line_w);
-            h = h.max(line.line_top + line.line_height);
+        for line in buffer.layout.lines() {
+            let metrics = line.metrics();
+            w = w.max((metrics.advance - metrics.hanging_advance).max(0.0));
+            h = h.max(metrics.block_max_coord);
         }
-        let baseline = buffer.layout_runs().next().map_or(0.0, |line| line.line_y);
+        let baseline = buffer
+            .layout
+            .lines()
+            .next()
+            .map_or(0.0, |line| line.metrics().baseline);
         (w, h, baseline, vec![(Arc::new(buffer), PxPosition::ZERO)])
     }
 }
 
-fn right_ink(
-    draws: &script::Draws,
-    fonts: &mut cosmic_text::FontSystem,
-    glyphs: &mut SwashCache,
-) -> f32 {
-    let mut right = 0;
+fn right_ink(draws: &script::Draws) -> f32 {
+    let mut right = 0_i32;
     for (buffer, offset) in draws {
-        for line in buffer.layout_runs() {
-            for glyph in line.glyphs {
-                let physical = glyph.physical((offset.x, offset.y), 1.0);
-                if let Some(image) = glyphs.get_image(fonts, physical.cache_key)
-                    && image.placement.width > 0
-                {
-                    // Glyphon clips at the layout width, not each glyph's advance.
-                    // Allow a pixel for subpixel placement at the window origin.
-                    right = right
-                        .max(physical.x + image.placement.left + image.placement.width as i32 + 1);
+        for line in buffer.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let font_size = (run.font_size() * 64.0).round() * (1.0 / 64.0);
+                if !font_size.is_finite() || font_size <= 0.0 {
+                    continue;
+                }
+                let font_data = run.font();
+                let coords: SmallVec<[NormalizedCoord; 4]> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| NormalizedCoord::from_bits(c.to_bits()))
+                    .collect();
+                let synth = run.synthesis();
+                let skew_deg = synth.skew().unwrap_or(0.0);
+                let embolden = synth.embolden();
+                for glyph in glyph_run.positioned_glyphs() {
+                    let (gx, x_bin) = SubpixelBin::new(offset.x + glyph.x);
+                    if let Some(image) = rasterizer::rasterize_glyph(
+                        font_data,
+                        glyph.id,
+                        font_size,
+                        &coords,
+                        (x_bin.as_float(), 0.0),
+                        skew_deg,
+                        embolden,
+                        [0, 0, 0, 255],
+                    ) && image.width > 0
+                    {
+                        right = right.max(gx + i32::from(image.left) + i32::from(image.width) + 1);
+                    }
                 }
             }
         }
@@ -314,56 +394,125 @@ fn right_ink(
     right as f32
 }
 
-fn shape_buffer<'a>(
-    fonts: &mut cosmic_text::FontSystem,
-    attrs: &Attrs<'_>,
-    metrics: Metrics,
+pub(crate) fn shape_buffer<'a>(
+    engine: &mut MarkdownFontEngine,
+    attrs: &BaseAttrs<'_>,
+    size: f32,
+    height: f32,
     width: Option<f32>,
-    direction: Direction,
+    direction: BaseDirection,
     runs: impl Iterator<Item = (&'a str, Format)>,
-) -> Buffer {
-    let mut buffer = Buffer::new(fonts, metrics);
-    buffer.set_size(width, None);
-    buffer.set_direction(direction);
-    buffer.set_wrap(Wrap::WordOrGlyph);
-    buffer.set_rich_text(
-        runs.flat_map(|(text, format)| {
-            let mut attrs = attrs.clone();
-            if format.bold {
-                attrs = attrs.weight(Weight(700));
+) -> ShapedBuffer {
+    let mut full_text = String::new();
+    let mut styled_ranges = Vec::new();
+    let base_span = SpanAttrs {
+        family: attrs.family,
+        weight: attrs.weight,
+        italic: false,
+        strike: false,
+        color: None,
+    };
+
+    for (text, format) in runs {
+        let mut span = base_span;
+        if format.bold {
+            span.weight = 700;
+        }
+        if format.italic {
+            span.italic = true;
+        }
+        if format.strike {
+            span.strike = true;
+        }
+        if let Some(color) = format.color {
+            span.color = Some(color);
+        }
+        for (part, part_attrs) in font_spans(text, span, format.code) {
+            if part.is_empty() {
+                continue;
             }
-            if format.italic {
-                attrs = attrs.style(Style::Italic);
-            }
-            if format.strike {
-                attrs = attrs.strikethrough();
-            }
-            if let Some(color) = format.color {
-                attrs = attrs.color(color);
-            }
-            font_spans(text, attrs, format.code)
-        }),
-        attrs,
-        Shaping::Advanced,
-        None,
-    );
-    buffer.shape_until_scroll(fonts, false);
-    buffer
+            let start = full_text.len();
+            full_text.push_str(part);
+            styled_ranges.push((start..full_text.len(), part_attrs));
+        }
+    }
+
+    let default_locale = engine.default_locale;
+    let letter_spacing = if size > 0.0 && size.is_finite() {
+        attrs.letter_spacing_px
+    } else {
+        0.0
+    };
+    let mut builder = engine
+        .layout_cx
+        .ranged_builder(&mut engine.font_cx, &full_text, 1.0, false);
+    builder.set_base_direction(direction);
+    builder.push_default(StyleProperty::FontFamily(attrs.family.to_parley()));
+    builder.push_default(StyleProperty::FontSize(size));
+    builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(height)));
+    builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+        attrs.weight,
+    ))));
+    if letter_spacing != 0.0 {
+        builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
+    }
+    builder.push_default(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
+    builder.push_default(StyleProperty::WhiteSpaceCollapse(
+        WhiteSpaceCollapse::Preserve,
+    ));
+    builder.push_default(StyleProperty::Locale(default_locale));
+
+    for (range, span) in styled_ranges {
+        if span.family != attrs.family {
+            builder.push(
+                StyleProperty::FontFamily(span.family.to_parley()),
+                range.clone(),
+            );
+        }
+        if span.weight != attrs.weight {
+            builder.push(
+                StyleProperty::FontWeight(FontWeight::new(f32::from(span.weight))),
+                range.clone(),
+            );
+        }
+        if span.italic {
+            builder.push(StyleProperty::FontStyle(FontStyle::Italic), range.clone());
+        }
+        if span.strike {
+            builder.push(StyleProperty::Strikethrough(true), range.clone());
+        }
+        if let Some(rgba) = span.color {
+            builder.push(StyleProperty::Brush(TextBrush::colored(rgba)), range);
+        }
+    }
+
+    let mut layout = builder.build(&full_text);
+    if width.is_some() {
+        layout.set_alignment(Alignment::Start, AlignmentOptions::default());
+    }
+    layout.break_all_lines(width);
+
+    ShapedBuffer {
+        layout,
+        text: full_text.into(),
+    }
 }
 
 fn font_spans<'a, 'font>(
     text: &'a str,
-    body: Attrs<'font>,
+    body: SpanAttrs<'font>,
     code: bool,
-) -> impl Iterator<Item = (&'a str, Attrs<'font>)> {
-    let mono = body.clone().family(Family::Monospace);
-    let whole =
-        (!code || text.is_ascii()).then(|| (text, if code { mono.clone() } else { body.clone() }));
+) -> impl Iterator<Item = (&'a str, SpanAttrs<'font>)> {
+    let mono = SpanAttrs {
+        family: SpanFamily::Monospace,
+        ..body
+    };
+    let whole = (!code || text.is_ascii()).then_some((text, if code { mono } else { body }));
     let mut clusters = whole
         .is_none()
         .then(|| text.grapheme_indices(true).peekable());
     whole.into_iter().chain(std::iter::from_fn(move || {
-        // Cosmic Text tries other monospace faces before script fallback.
+        // Monospace stacks try Latin monospace faces before script fallback.
         // Use the theme family explicitly for CJK, without changing ASCII
         // advances or breaking grapheme clusters (e.g. variation sequences).
         let clusters = clusters.as_mut()?;
@@ -374,10 +523,7 @@ fn font_spans<'a, 'font>(
             .is_some()
         {}
         let end = clusters.peek().map_or(text.len(), |&(offset, _)| offset);
-        Some((
-            &text[start..end],
-            if cjk { body.clone() } else { mono.clone() },
-        ))
+        Some((&text[start..end], if cjk { body } else { mono }))
     }))
 }
 
@@ -406,6 +552,7 @@ impl LayoutPolicy for Paragraph {
         let shaped = cache.get_or_insert_with(|| self.shape(width, scale));
         if shaped.width != width
             || shaped.scale != scale
+            || shaped.font_revision != self.font_revision
             || shaped.runs != self.runs
             || shaped.style != self.style
             || shaped.color != self.color
@@ -433,7 +580,7 @@ impl DrawModifierNode for Paragraph {
                     offset: *offset,
                     size,
                     color: glyph_color(self.color),
-                    has_span_colors: self.runs.iter().any(|(_, f)| f.color.is_some()),
+                    span_opacity: 1.0,
                 });
             }
         }
@@ -447,21 +594,27 @@ mod tests {
 
     #[test]
     fn code_uses_the_theme_family_for_cjk_clusters_only() {
-        let body = Family::Name("Theme CJK");
-        let attrs = Attrs::new().family(body).weight(Weight(700));
+        let body = SpanFamily::Named("Theme CJK");
+        let attrs = SpanAttrs {
+            family: body,
+            weight: 700,
+            italic: false,
+            strike: false,
+            color: None,
+        };
         let text = "  [\"东\u{e0100}门，石桥\", e\u{301}]";
-        let spans: Vec<_> = font_spans(text, attrs.clone(), true)
+        let spans: Vec<_> = font_spans(text, attrs, true)
             .map(|(text, attrs)| {
-                assert_eq!(attrs.weight, Weight(700));
+                assert_eq!(attrs.weight, 700);
                 (text, attrs.family)
             })
             .collect();
         assert_eq!(
             spans,
             [
-                ("  [\"", Family::Monospace),
+                ("  [\"", SpanFamily::Monospace),
                 ("东\u{e0100}门，石桥", body),
-                ("\", e\u{301}]", Family::Monospace)
+                ("\", e\u{301}]", SpanFamily::Monospace)
             ]
         );
         assert_eq!(

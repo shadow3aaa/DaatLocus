@@ -3,16 +3,6 @@
 version = 4
 
 [[package]]
-name = "ab_glyph"
-version = "0.2.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
-dependencies = [
- "ab_glyph_rasterizer",
- "owned_ttf_parser",
-]
-
-[[package]]
 name = "ab_glyph_rasterizer"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -21,7 +11,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 [[package]]
 name = "accesskit"
 version = "0.25.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "uuid",
 ]
@@ -29,7 +19,7 @@ dependencies = [
 [[package]]
 name = "accesskit_atspi_common"
 version = "0.21.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -42,7 +32,7 @@ dependencies = [
 [[package]]
 name = "accesskit_consumer"
 version = "0.39.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "hashbrown 0.17.2",
@@ -51,7 +41,7 @@ dependencies = [
 [[package]]
 name = "accesskit_macos"
 version = "0.27.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -64,7 +54,7 @@ dependencies = [
 [[package]]
 name = "accesskit_unix"
 version = "0.24.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_atspi_common",
@@ -81,7 +71,7 @@ dependencies = [
 [[package]]
 name = "accesskit_windows"
 version = "0.35.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -89,15 +79,6 @@ dependencies = [
  "static_assertions",
  "windows 0.62.2",
  "windows-core 0.62.2",
-]
-
-[[package]]
-name = "addr2line"
-version = "0.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
-dependencies = [
- "gimli",
 ]
 
 [[package]]
@@ -263,7 +244,7 @@ version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
 dependencies = [
- "object 0.39.1",
+ "object",
 ]
 
 [[package]]
@@ -599,21 +580,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backtrace"
-version = "0.3.77"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
-dependencies = [
- "addr2line",
- "cfg-if",
- "libc",
- "miniz_oxide 0.9.1",
- "object 0.40.0",
- "rustc-demangle",
- "windows-link 0.2.1",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -704,15 +670,6 @@ name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
-
-[[package]]
-name = "bitmaps"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "031043d04099746d8db04daf1fa424b2bc8bd69d92b25962dcde24da39ab64a2"
-dependencies = [
- "typenum",
-]
 
 [[package]]
 name = "bitvec"
@@ -877,12 +834,6 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
-
-[[package]]
-name = "by_address"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
 
 [[package]]
 name = "byte-unit"
@@ -1223,12 +1174,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "color_quant"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1537,15 +1482,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
-]
-
-[[package]]
-name = "csscolorparser"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fda6aace1fbef3aa217b27f4c8d7d071ef2a70a5ca51050b1f17d40299d3f16"
-dependencies = [
- "phf 0.11.3",
 ]
 
 [[package]]
@@ -1866,15 +1802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dirs"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
 name = "dirs-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1939,7 +1866,6 @@ dependencies = [
  "tempfile",
  "tessera-build",
  "tessera-components",
- "tessera-cosmic-text",
  "tessera-foundation",
  "tessera-i18n",
  "tessera-markdown",
@@ -1948,7 +1874,6 @@ dependencies = [
  "tessera-ui",
  "tessera-webview",
  "tokio",
- "unicode-script",
  "unicode-segmentation",
  "ureq",
  "wasm-bindgen",
@@ -2037,12 +1962,6 @@ name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
-
-[[package]]
-name = "downcast-rs"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117240f60069e65410b3ae1bb213295bd828f707b5bec6596a1afc8793ce0cbc"
 
 [[package]]
 name = "dpi"
@@ -2177,18 +2096,6 @@ name = "endian-type"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
-
-[[package]]
-name = "enrede"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42685d561e9e3f84c7cf5c9ec917e6112052b82b741ffe5f9dd373bfc19504cd"
-dependencies = [
- "arrayvec",
- "bytemuck",
- "phf 0.11.3",
- "serde",
-]
 
 [[package]]
 name = "enumflags2"
@@ -2445,12 +2352,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fixedbitset"
-version = "0.5.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
-
-[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2520,46 +2421,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "fluent-template-macros"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f17b7ed5b7108d57ca049e1fa7583d4fadbb71ef0e47a72dc847c1e704f37fb"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "unic-langid",
- "walkdir",
-]
-
-[[package]]
-name = "fluent-templates"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fc3bfc211d9a9210bd7ccba798da57148e5b02c62b98b6cef09d7228f2f232"
-dependencies = [
- "fluent-bundle",
- "fluent-langneg",
- "fluent-syntax",
- "fluent-template-macros",
- "intl-memoizer",
- "log",
- "thiserror 2.0.21",
- "unic-langid",
- "walkdir",
-]
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
-
-[[package]]
-name = "foldhash"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "foldhash"
@@ -2577,25 +2442,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "fontconfig-parser"
-version = "0.5.9"
+name = "fontique"
+version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
+checksum = "ed8fc5fa81f4bf159a67873d2536575bc7b6e4cc21453aa232573372b19aac6b"
 dependencies = [
- "roxmltree 0.21.3",
-]
-
-[[package]]
-name = "fontdb"
-version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
-dependencies = [
- "fontconfig-parser",
- "log",
+ "hashbrown 0.17.2",
+ "linebender_resource_handle",
  "memmap2",
- "slotmap",
- "tinyvec",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-text",
+ "objc2-foundation 0.3.2",
+ "parlance",
+ "read-fonts 0.47.0",
+ "roxmltree 0.21.3",
+ "smallvec",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "yeslogic-fontconfig-sys",
 ]
 
 [[package]]
@@ -2890,22 +2755,6 @@ dependencies = [
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
-
-[[package]]
-name = "gif"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
-dependencies = [
- "color_quant",
- "weezl",
-]
-
-[[package]]
-name = "gimli"
-version = "0.34.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "gio"
@@ -3282,7 +3131,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f1218dedd5348c1b166ec3b8b3cbca49d2f527bd43b3fa072ea5123c523ed3f"
 dependencies = [
  "bytemuck",
- "foldhash 0.2.0",
+ "foldhash",
  "hashbrown 0.17.2",
  "log",
  "peniko",
@@ -3522,14 +3371,15 @@ dependencies = [
 
 [[package]]
 name = "harfrust"
-version = "0.12.0"
+version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c03d949a14aa089bbb282f7dd76a498a7f684428e4257202efc119ec010376f9"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts 0.41.0",
+ "read-fonts 0.47.0",
  "smallvec",
+ "yoke",
 ]
 
 [[package]]
@@ -3540,22 +3390,13 @@ checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
 name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
-dependencies = [
- "foldhash 0.1.5",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -3566,7 +3407,7 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash 0.2.0",
+ "foldhash",
 ]
 
 [[package]]
@@ -4065,6 +3906,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_segmenter"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61b195dc605f81aa181bec9b3bd14e26cc71b903e4644f6af578ca9772c7a710"
+dependencies = [
+ "core_maths",
+ "icu_collections",
+ "icu_locale_fallback",
+ "icu_provider",
+ "icu_segmenter_data",
+ "potential_utf",
+ "smallvec",
+ "utf8_iter",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_segmenter_data"
+version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
+
+[[package]]
 name = "icu_time"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4145,20 +4010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "im"
-version = "15.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0acd33ff0285af998aaf9b57342af478078f53492322fafc47450e09397e0e9"
-dependencies = [
- "bitmaps",
- "rand_core 0.6.4",
- "rand_xoshiro",
- "sized-chunks",
- "typenum",
- "version_check",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4172,16 +4023,6 @@ dependencies = [
  "tiff",
  "zune-core",
  "zune-jpeg",
-]
-
-[[package]]
-name = "image-webp"
-version = "0.2.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
-dependencies = [
- "byteorder-lite",
- "quick-error",
 ]
 
 [[package]]
@@ -4821,19 +4662,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
-]
-
-[[package]]
-name = "material-color-utilities"
-version = "1.0.0-dev.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c6d37c84ffa07b82afd9af40970a1f8298cdcf545bf2d05cd2bbfa798cd1e87"
-dependencies = [
- "by_address",
- "csscolorparser",
- "num-traits",
- "ordered-float",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5766,15 +5594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "object"
-version = "0.40.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5895,15 +5714,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
-name = "owned_ttf_parser"
-version = "0.25.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
-dependencies = [
- "ttf-parser",
-]
-
-[[package]]
 name = "pango"
 version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5973,12 +5783,64 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
- "backtrace",
  "libc",
- "petgraph",
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "parlance"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
+
+[[package]]
+name = "parley"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61c998861be0826caf644770d2c2471af7c8167d39094dc863fa02e46de7ae73"
+dependencies = [
+ "fontique",
+ "hashbrown 0.17.2",
+ "linebender_resource_handle",
+ "parlance",
+ "parley_engine",
+ "smallvec",
+]
+
+[[package]]
+name = "parley_data"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adaec4150e143a9e107cb1d27b79874a05b7ffb451e0dbe26d90a1b5784de6fb"
+dependencies = [
+ "icu_collections",
+ "icu_properties",
+]
+
+[[package]]
+name = "parley_emoji"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bbf00ee69c3c72a0ed82cd1a0f178db7953bbc9fb0e111a9f77e8cc9471f7a1"
+
+[[package]]
+name = "parley_engine"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69dd62a75f25b47df7b5eebb57206a701b92b253b99500169b7aa9c7480d06b9"
+dependencies = [
+ "harfrust",
+ "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
+ "icu_provider",
+ "icu_segmenter",
+ "linebender_resource_handle",
+ "parlance",
+ "parley_data",
+ "parley_emoji",
 ]
 
 [[package]]
@@ -6085,24 +5947,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "petgraph"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
-dependencies = [
- "fixedbitset",
- "hashbrown 0.15.5",
- "indexmap",
- "serde",
-]
-
-[[package]]
 name = "phf"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fd6780a80ae0c52cc120a26a1a42c1ae51b247a253e4e06113d23d2c2edd078"
 dependencies = [
- "phf_macros 0.11.3",
  "phf_shared 0.11.3",
 ]
 
@@ -6165,19 +6014,6 @@ checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
 dependencies = [
  "fastrand",
  "phf_shared 0.14.0",
-]
-
-[[package]]
-name = "phf_macros"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f84ac04429c13a7ff43785d75ad27569f2951ce0ffd30a3321230db2fc727216"
-dependencies = [
- "phf_generator 0.11.3",
- "phf_shared 0.11.3",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6425,16 +6261,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "proc-macro-crate"
 version = "1.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6485,12 +6311,6 @@ dependencies = [
  "quote",
  "version_check",
 ]
-
-[[package]]
-name = "proc-macro-hack"
-version = "0.5.20+deprecated"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc375e1527247fe1a97d8b7156678dfe7c1af2fc075c9a4db3690ecd2a148068"
 
 [[package]]
 name = "proc-macro2"
@@ -6753,25 +6573,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
-name = "rand_xoshiro"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
-dependencies = [
- "rand_core 0.6.4",
-]
-
-[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
-
-[[package]]
-name = "rangemap"
-version = "1.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "raw-window-handle"
@@ -6829,7 +6634,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bdaa4fffe9ff3ca2c353fa9729792805b9b3e324695ff5a081f860612e81b330"
 dependencies = [
  "bytemuck",
- "foldhash 0.2.0",
+ "foldhash",
  "font-types",
  "once_cell",
  "smallvec",
@@ -6843,7 +6648,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
 dependencies = [
  "bytemuck",
- "foldhash 0.2.0",
+ "foldhash",
  "font-types",
  "once_cell",
  "smallvec",
@@ -6949,15 +6754,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1572844b6727a1bf842190e9947641a68ac44bed83f50afb4bd1407a2564bee8"
 dependencies = [
  "bytemuck",
- "gif",
- "image-webp",
  "log",
  "pico-args",
  "rgb",
  "svgtypes",
- "tiny-skia 0.12.0",
+ "tiny-skia",
  "usvg",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -7102,12 +6904,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustc-demangle"
-version = "0.1.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
-
-[[package]]
 name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7234,19 +7030,6 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
-
-[[package]]
-name = "sctk-adwaita"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6277f0217056f77f1d8f49f2950ac6c278c0d607c45f5ee99328d792ede24ec"
-dependencies = [
- "ab_glyph",
- "log",
- "memmap2",
- "smithay-client-toolkit",
- "tiny-skia 0.11.4",
-]
 
 [[package]]
 name = "secret-service"
@@ -7552,16 +7335,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
-name = "sized-chunks"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16d69225bde7a69b235da73377861095455d298f2b970996eec25ddbb42b3d1e"
-dependencies = [
- "bitmaps",
- "typenum",
-]
-
-[[package]]
 name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7678,12 +7451,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "smol_str"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
-
-[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7790,17 +7557,6 @@ checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
 dependencies = [
  "kurbo",
  "siphasher",
-]
-
-[[package]]
-name = "swash"
-version = "0.2.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6f621388fa1ef631c2d6e6349da3c850ef3a06df6b8c883b4ae7073046cde8e"
-dependencies = [
- "skrifa 0.50.0",
- "yazi",
- "zeno",
 ]
 
 [[package]]
@@ -7981,17 +7737,6 @@ checksum = "15d5b043923db1ef819c5a001f2966f3f48f0980449271d60ef8a10401820651"
 dependencies = [
  "flate2",
  "libc",
-]
-
-[[package]]
-name = "tectonic_bridge_fontconfig"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f69e064249e8caf3de130fd2551dcb4c963c0eaef7b731235a05f72ec27ae039"
-dependencies = [
- "libc",
- "tectonic_bridge_png",
- "tectonic_dep_support",
 ]
 
 [[package]]
@@ -8229,22 +7974,18 @@ dependencies = [
 
 [[package]]
 name = "tectonic_xetex_layout"
-version = "0.3.4"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd93757ddf6028ad5f7d946c2d24a4cd5180998d414b30849fffc14722cfb4b1"
+checksum = "563b87eefbdf3e2dfe560dfc0a71b8e788fbd74f774cffa9fcdbcdec2d477069"
 dependencies = [
  "cc",
- "enrede",
- "libc",
  "tectonic_bridge_core",
- "tectonic_bridge_fontconfig",
  "tectonic_bridge_freetype2",
  "tectonic_bridge_graphite2",
  "tectonic_bridge_harfbuzz",
  "tectonic_bridge_icu",
  "tectonic_cfg_support",
- "tectonic_io_base",
- "tectonic_mac_core",
+ "tectonic_dep_support",
 ]
 
 [[package]]
@@ -8304,7 +8045,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-android"
 version = "0.9.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -8315,7 +8056,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-ios"
 version = "0.2.3"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -8328,7 +8069,7 @@ dependencies = [
 [[package]]
 name = "tessera-accesskit-winit"
 version = "0.34.3"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -8343,7 +8084,7 @@ dependencies = [
 [[package]]
 name = "tessera-android-activity"
 version = "0.6.2"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "android-properties",
  "bitflags 2.13.2",
@@ -8362,52 +8103,52 @@ dependencies = [
 [[package]]
 name = "tessera-build"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "anyhow",
  "embed-resource",
- "fluent-templates",
- "globset",
- "hex",
+ "fluent-bundle",
  "image",
- "prettyplease",
- "proc-macro2",
- "quote",
  "resvg",
  "serde",
- "sha2 0.11.3",
  "syn 3.0.10",
  "toml 1.2.3+spec-1.1.0",
+ "unic-langid",
 ]
 
 [[package]]
 name = "tessera-components"
 version = "4.1.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "bytemuck",
  "encase",
  "etagere",
+ "fontique",
  "glam",
+ "icu_segmenter",
  "image",
  "js-sys",
+ "libc",
  "lru 0.19.2",
  "lyon_geom",
  "lyon_path",
  "lyon_tessellation",
- "material-color-utilities",
- "parking_lot 0.13.0",
+ "parking_lot 0.12.5",
+ "parley",
+ "png",
+ "roxmltree 0.21.3",
+ "rustc-hash 2.1.5",
+ "skrifa 0.50.0",
  "smallvec",
+ "sys-locale",
  "tessera-build",
  "tessera-foundation",
- "tessera-glyphon",
  "tessera-i18n",
  "tessera-platform",
  "tessera-ui",
  "thiserror 2.0.21",
- "tracing",
- "unicode-linebreak",
- "unicode-segmentation",
+ "tiny-skia",
  "usvg",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -8416,62 +8157,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "tessera-cosmic-text"
-version = "0.19.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
-dependencies = [
- "bitflags 2.13.2",
- "fontdb",
- "harfrust",
- "linebender_resource_handle",
- "log",
- "rangemap",
- "rustc-hash 2.1.5",
- "self_cell",
- "skrifa 0.44.0",
- "smol_str 0.3.7",
- "swash",
- "sys-locale",
- "unicode-bidi",
- "unicode-linebreak",
- "unicode-script",
- "unicode-segmentation",
-]
-
-[[package]]
 name = "tessera-foundation"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "tessera-ui",
-]
-
-[[package]]
-name = "tessera-glyphon"
-version = "0.12.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
-dependencies = [
- "etagere",
- "lru 0.19.2",
- "rustc-hash 2.1.5",
- "tessera-cosmic-text",
- "wgpu",
 ]
 
 [[package]]
 name = "tessera-i18n"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "fluent-bundle",
- "fluent-templates",
  "tessera-ui",
+ "unic-langid",
 ]
 
 [[package]]
 name = "tessera-macros"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
@@ -8483,21 +8189,31 @@ dependencies = [
 name = "tessera-markdown"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "etagere",
+ "fontique",
  "hayro",
+ "lru 0.19.2",
  "mathra",
+ "parking_lot 0.12.5",
+ "parley",
  "percent-encoding",
+ "png",
  "pulldown-cmark",
  "roxmltree 0.21.3",
+ "rustc-hash 2.1.5",
  "serde_json",
+ "skrifa 0.50.0",
+ "smallvec",
  "syntect",
+ "sys-locale",
  "tectonic",
  "tectonic_bundles",
  "tempfile",
  "tessera-components",
- "tessera-cosmic-text",
  "tessera-foundation",
- "tessera-glyphon",
  "tessera-ui",
+ "tiny-skia",
  "two-face",
  "unicode-bidi",
  "unicode-linebreak",
@@ -8509,7 +8225,7 @@ dependencies = [
 [[package]]
 name = "tessera-platform"
 version = "0.1.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -8518,7 +8234,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-ui-kit 0.3.2",
- "parking_lot 0.13.0",
+ "parking_lot 0.12.5",
  "tessera-ui",
  "tracing",
  "wasm-bindgen-futures",
@@ -8528,9 +8244,8 @@ dependencies = [
 [[package]]
 name = "tessera-shard"
 version = "1.0.1"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
- "parking_lot 0.13.0",
  "tessera-macros",
  "tessera-ui",
 ]
@@ -8538,20 +8253,18 @@ dependencies = [
 [[package]]
 name = "tessera-ui"
 version = "4.0.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "accesskit",
+ "block2 0.6.2",
  "bumpalo",
  "bytemuck",
  "console_error_panic_hook",
- "dirs",
- "downcast-rs 2.0.2",
  "dyn-clone",
  "futures-channel",
  "futures-util",
  "glow",
  "hashbrown 0.17.2",
- "im",
  "indextree",
  "jni 0.21.1",
  "js-sys",
@@ -8566,7 +8279,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit 0.3.2",
- "parking_lot 0.13.0",
+ "parking_lot 0.12.5",
  "pollster",
  "rustc-hash 2.1.5",
  "serde",
@@ -8580,7 +8293,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wayland-client",
@@ -8626,7 +8338,7 @@ dependencies = [
 [[package]]
 name = "tessera-winit"
 version = "0.31.0"
-source = "git+https://github.com/tessera-ui/tessera?rev=220063cdb7bbedde3206b502daf7a8e2d66095d6#220063cdb7bbedde3206b502daf7a8e2d66095d6"
+source = "git+https://github.com/tessera-ui/tessera?rev=6291b27e9cab5097865ce6a60492f3061697f335#6291b27e9cab5097865ce6a60492f3061697f335"
 dependencies = [
  "ahash",
  "atomic-waker",
@@ -8654,9 +8366,8 @@ dependencies = [
  "raw-window-handle",
  "redox_syscall 0.4.1",
  "rustix 0.38.44",
- "sctk-adwaita",
  "smithay-client-toolkit",
- "smol_str 0.2.2",
+ "smol_str",
  "tessera-android-activity",
  "tracing",
  "unicode-segmentation",
@@ -8780,20 +8491,6 @@ dependencies = [
 
 [[package]]
 name = "tiny-skia"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83d13394d44dae3207b52a326c0c85a8bf87f1541f23b0d143811088497b09ab"
-dependencies = [
- "arrayref",
- "arrayvec",
- "bytemuck",
- "cfg-if",
- "log",
- "tiny-skia-path 0.11.4",
-]
-
-[[package]]
-name = "tiny-skia"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47ffee5eaaf5527f630fb0e356b90ebdec84d5d18d937c5e440350f88c5a91ea"
@@ -8804,18 +8501,7 @@ dependencies = [
  "cfg-if",
  "log",
  "png",
- "tiny-skia-path 0.12.0",
-]
-
-[[package]]
-name = "tiny-skia-path"
-version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93"
-dependencies = [
- "arrayref",
- "bytemuck",
- "strict-num",
+ "tiny-skia-path",
 ]
 
 [[package]]
@@ -9147,7 +8833,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ba52c9b05311f4f6e62d5d9d46f094bd6e84cb8df7b3ef952748d752a7d05"
 dependencies = [
  "unic-langid-impl",
- "unic-langid-macros",
 ]
 
 [[package]]
@@ -9157,30 +8842,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dce1bf08044d4b7a94028c93786f8566047edc11110595914de93362559bc658"
 dependencies = [
  "tinystr",
-]
-
-[[package]]
-name = "unic-langid-macros"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5957eb82e346d7add14182a3315a7e298f04e1ba4baac36f7f0dbfedba5fc25"
-dependencies = [
- "proc-macro-hack",
- "tinystr",
- "unic-langid-impl",
- "unic-langid-macros-impl",
-]
-
-[[package]]
-name = "unic-langid-macros-impl"
-version = "0.9.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1249a628de3ad34b821ecb1001355bca3940bcb2f88558f1a8bd82e977f75b5"
-dependencies = [
- "proc-macro-hack",
- "quote",
- "syn 2.0.119",
- "unic-langid-impl",
 ]
 
 [[package]]
@@ -9329,7 +8990,7 @@ dependencies = [
  "siphasher",
  "strict-num",
  "svgtypes",
- "tiny-skia-path 0.12.0",
+ "tiny-skia-path",
 ]
 
 [[package]]
@@ -10284,7 +9945,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "fluent",
- "foldhash 0.2.0",
+ "foldhash",
  "itertools",
  "libc",
  "memchr",
@@ -10681,7 +10342,6 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -10963,7 +10623,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
- "downcast-rs 1.2.1",
+ "downcast-rs",
  "rustix 1.1.7",
  "scoped-tls",
  "smallvec",
@@ -12059,10 +11719,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
-name = "yazi"
-version = "0.2.2"
+name = "yeslogic-fontconfig-sys"
+version = "6.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac366ea532fa8ee6a992cec9dea525b1dc284e69702f36c2ab5fbebadc81ec86"
+checksum = "b2232035104db97d8ded0e24a20d6ba61a0f904e5830d437f411d9a499336224"
+dependencies = [
+ "dlib",
+ "once_cell",
+ "pkg-config",
+]
 
 [[package]]
 name = "yoke"
@@ -12254,12 +11919,6 @@ checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zerocopy"

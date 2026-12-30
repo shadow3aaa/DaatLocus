@@ -2001,13 +2001,14 @@ pub fn browser_pane(
 ) {
     ensure_bridge_worker(model);
     let theme = use_context::<MaterialTheme>().unwrap().get();
-    let close_cb = on_close.unwrap_or_else(|| {
-        Callback::new(move || {
+    let close_cb = match on_close {
+        Some(cb) => cb,
+        None => Callback::new(move || {
             if let Some(c) = core {
                 set_browser_open(model, c, false);
             }
-        })
-    });
+        }),
+    };
     let tabs = core.map(|c| session_tabs(model, c)).unwrap_or_default();
     let active = core.and_then(|c| active_session_tab(model, c));
     let tab_sheet = remember(|| BottomSheetController::new(false));

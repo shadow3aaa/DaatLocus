@@ -225,25 +225,20 @@ function write9pBinaryFile(fs, fullPath, uint8, mode) {
     const parentPath = "/" + parts.join("/");
     const parentId = parts.length === 0 ? 0 : ensure9pDir(fs, parentPath);
     const existing = fs.SearchPath(fullPath);
+    const copy = new Uint8Array(uint8.byteLength);
+    copy.set(uint8);
     let inodeId;
     if (existing && existing.id !== -1) {
         inodeId = existing.id;
-        const copy = new Uint8Array(uint8.byteLength);
-        copy.set(uint8);
-        fs.inodedata[inodeId] = copy;
-        const inode = fs.inodes[inodeId];
-        if (inode) {
-            inode.size = copy.byteLength;
-            if (typeof mode === "number") {
-                inode.mode = S_IFREG | (mode & 0o7777);
-            }
-        }
     } else {
-        const copy = new Uint8Array(uint8.byteLength);
-        copy.set(uint8);
-        inodeId = fs.CreateBinaryFile(leaf, parentId, copy);
-        const inode = fs.inodes[inodeId];
-        if (inode && typeof mode === "number") {
+        inodeId = fs.CreateFile(leaf, parentId);
+    }
+    fs.inodedata[inodeId] = copy;
+    const inode = fs.inodes[inodeId];
+    if (inode) {
+        inode.size = copy.byteLength;
+        inode.status = 0;
+        if (typeof mode === "number") {
             inode.mode = S_IFREG | (mode & 0o7777);
         }
     }

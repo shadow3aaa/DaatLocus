@@ -873,7 +873,10 @@ pub(crate) fn core_message(
 pub(crate) fn message_markdown(source: Arc<str>, session: Option<Actor>) {
     let prefs = use_context::<Appearance>()
         .map_or_else(FrontendSettings::default, |a| a.get().settings.get());
-    let active_core = session.or_else(|| use_context::<ConversationSession>().map(|c| c.get().0));
+    let active_core = match session {
+        Some(core) => Some(core),
+        None => use_context::<ConversationSession>().map(|c| c.get().0),
+    };
     if let Some(core) = active_core {
         browser_linked_markdown(core, source, prefs.wrap_code_blocks);
     } else {

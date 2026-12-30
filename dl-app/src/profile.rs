@@ -133,7 +133,6 @@ pub(crate) fn profile_avatar(size: Dp, announce_owner: Option<bool>) {
         modifier = modifier.semantics(SemanticsArgs {
             role: Some(Role::Image),
             label: Some(name_or_default(profile.display_name)),
-            merge_descendants: true,
             ..Default::default()
         });
     }

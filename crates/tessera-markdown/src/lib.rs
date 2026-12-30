@@ -9,6 +9,7 @@ mod highlight;
 #[cfg(feature = "latex-document")]
 pub mod latex;
 mod links;
+mod rasterizer;
 mod typography;
 
 use std::{ops::Range, sync::Arc};
@@ -40,7 +41,7 @@ use tessera_ui::{
 };
 
 use document::{Formula, Node, parse, plain};
-pub use gpu::MarkdownModule;
+pub use gpu::{MarkdownModule, register_font_bytes};
 pub use links::LinkBase;
 use typography::{Baseline, Format, Script, paragraph};
 
@@ -315,7 +316,6 @@ fn block(nodes: Arc<[Node]>, on_link: Option<CallbackWith<String>>) {
             layout(QuoteRail)
                 .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
                     role: Some(Role::Blockquote),
-                    merge_descendants: true,
                     ..Default::default()
                 }))
                 .child(move || {
@@ -387,7 +387,6 @@ fn list(
     column()
         .modifier(Modifier::new().semantics(SemanticsArgs {
             role: Some(Role::List),
-            merge_descendants: true,
             ..Default::default()
         }))
         .children(move || {
@@ -401,7 +400,6 @@ fn list(
                     row()
                         .modifier(Modifier::new().semantics(SemanticsArgs {
                             role: Some(Role::ListItem),
-                            merge_descendants: true,
                             ..Default::default()
                         }))
                         .cross_axis_alignment(CrossAxisAlignment::Start)
@@ -445,7 +443,6 @@ fn table(rows: Arc<[Node]>, on_link: Option<CallbackWith<String>>) {
     column()
         .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
             role: Some(Role::Table),
-            merge_descendants: true,
             ..Default::default()
         }))
         .children(move || {
@@ -456,7 +453,6 @@ fn table(rows: Arc<[Node]>, on_link: Option<CallbackWith<String>>) {
                     row()
                         .modifier(Modifier::new().fill_max_width().semantics(SemanticsArgs {
                             role: Some(Role::Row),
-                            merge_descendants: true,
                             ..Default::default()
                         }))
                         .children(move || {
@@ -819,7 +815,6 @@ fn inlines(
                 heading_level,
                 label: heading_level.map(|_| plain(&nodes)),
                 // Keep inline actions in the published accessibility tree.
-                merge_descendants: true,
                 ..Default::default()
             }))
             .children(move || {

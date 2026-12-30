@@ -22,6 +22,7 @@
 
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -846,6 +847,107 @@ static void ensure_dir(const char *path, mode_t mode) {
     (void)mkdir(path, mode);
 }
 
+static void stage_dl_bin_tmpfs(void) {
+    int src_fd = open("/dl-bin/dl-bash", O_RDONLY | O_CLOEXEC);
+    if (src_fd < 0) {
+        return;
+    }
+    DIR *dir = opendir("/dl-bin");
+    if (!dir) {
+        close(src_fd);
+        return;
+    }
+
+    char *applets[256];
+    size_t applet_count = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0
+            || strcmp(de->d_name, "..") == 0
+            || strcmp(de->d_name, "dl-bash") == 0) {
+            continue;
+        }
+        if (applet_count < sizeof(applets) / sizeof(applets[0])) {
+            char *copy = strdup(de->d_name);
+            if (copy) {
+                applets[applet_count++] = copy;
+            }
+        }
+    }
+    closedir(dir);
+
+    const size_t chunk_len = 262144u;
+    uint8_t *buf = (uint8_t *)malloc(chunk_len);
+    if (!buf) {
+        for (size_t i = 0; i < applet_count; i++) free(applets[i]);
+        close(src_fd);
+        return;
+    }
+
+    /*
+     * Stage `/dl-bin` into guest RAM (`tmpfs`) before snapshot capture so
+     * `execve("/dl-bin/bash")` and all 96 pipeline applets execute directly
+     * from guest page cache instead of faulting 35 MiB over `cache=none` 9p.
+     */
+    if (mount("tmpfs", "/dl-bin", "tmpfs", MS_NOSUID | MS_NODEV, "size=64m,mode=0755") == 0) {
+        int dst_fd = open("/dl-bin/dl-bash", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+        int ok = (dst_fd >= 0);
+        while (ok) {
+            ssize_t r = read(src_fd, buf, chunk_len);
+            if (r == 0) {
+                break;
+            }
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            size_t off = 0;
+            while (off < (size_t)r) {
+                ssize_t w = write(dst_fd, buf + off, (size_t)r - off);
+                if (w > 0) {
+                    off += (size_t)w;
+                } else if (w < 0 && errno == EINTR) {
+                    continue;
+                } else {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (dst_fd >= 0) {
+            if (ok && fchmod(dst_fd, 0755) != 0) {
+                ok = 0;
+            }
+            if (close(dst_fd) != 0) {
+                ok = 0;
+            }
+        }
+        if (ok) {
+            char link_path[320];
+            for (size_t i = 0; i < applet_count; i++) {
+                int n = snprintf(link_path, sizeof(link_path), "/dl-bin/%s", applets[i]);
+                if (n > 0 && (size_t)n < sizeof(link_path)) {
+                    (void)symlink("/dl-bin/dl-bash", link_path);
+                }
+            }
+            (void)mount(
+                NULL,
+                "/dl-bin",
+                NULL,
+                MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
+                NULL
+            );
+        } else {
+            (void)umount2("/dl-bin", MNT_DETACH);
+        }
+    }
+
+    free(buf);
+    for (size_t i = 0; i < applet_count; i++) free(applets[i]);
+    close(src_fd);
+}
+
 static void bootstrap_guest_init(void) {
     umask(0022);
     ensure_dir("/proc", 0555);
@@ -861,7 +963,7 @@ static void bootstrap_guest_init(void) {
     (void)mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
     (void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
 
-    /* Permit dl-bash's 128 MiB virtual thread stack reservation without ENOMEM */
+    /* Permit dl-bash thread stack reservation without ENOMEM */
     int oc = open("/proc/sys/vm/overcommit_memory", O_WRONLY | O_CLOEXEC);
     if (oc >= 0) {
         ssize_t ign = write(oc, "1\n", 2);
@@ -897,6 +999,8 @@ static void bootstrap_guest_init(void) {
             (void)mount("/mnt/host9p/dl-port", "/dl-port", NULL, MS_BIND, NULL);
         }
     }
+
+    stage_dl_bin_tmpfs();
 }
 
 static int open_raw_serial(const char *device) {

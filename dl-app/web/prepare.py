@@ -25,6 +25,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import shutil
 import stat
@@ -620,28 +621,100 @@ const emulator = new V86({
 
 const rx = [];
 const consoleLog = [];
-let captured = false;
+let phase = "wait_ready";
+
+function encodeWarmupSpawn() {
+    const argv = ["/dl-bin/bash", "--dl-command-bundle", "true && /dl-bin/cat /dev/null"];
+    const env = ["PATH=/dl-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TMPDIR=/tmp"];
+    const cwd = Buffer.from("/tmp", "utf8");
+    const parts = [];
+    const head = Buffer.alloc(7);
+    head[0] = 0; // non-tty
+    head.writeUInt16LE(80, 1);
+    head.writeUInt16LE(24, 3);
+    head.writeUInt16LE(cwd.length, 5);
+    parts.push(head, cwd);
+    const argc = Buffer.alloc(2);
+    argc.writeUInt16LE(argv.length, 0);
+    parts.push(argc);
+    for (const arg of argv) {
+        const b = Buffer.from(arg, "utf8");
+        const len = Buffer.alloc(4);
+        len.writeUInt32LE(b.length, 0);
+        parts.push(len, b);
+    }
+    const envc = Buffer.alloc(2);
+    envc.writeUInt16LE(env.length, 0);
+    parts.push(envc);
+    for (const item of env) {
+        const b = Buffer.from(item, "utf8");
+        const len = Buffer.alloc(4);
+        len.writeUInt32LE(b.length, 0);
+        parts.push(len, b);
+    }
+    const payload = Buffer.concat(parts);
+    const hdr = Buffer.alloc(11);
+    hdr[0] = 0xd1;
+    hdr[1] = 0x4c;
+    hdr[2] = 0x01; // TAG_SPAWN
+    hdr.writeUInt32LE(1, 3); // handle_id = 1
+    hdr.writeUInt32LE(payload.length, 7);
+    return Buffer.concat([hdr, payload]);
+}
+
+function sendSerial(buf) {
+    if (typeof emulator.serial_send_bytes === "function") {
+        emulator.serial_send_bytes(0, new Uint8Array(buf));
+    } else {
+        for (let i = 0; i < buf.length; i++) {
+            emulator.bus.send("serial0-input", buf[i]);
+        }
+    }
+}
 
 emulator.add_listener("serial1-output-byte", (byte) => {
     consoleLog.push(byte & 0xff);
 });
 
 const timeout = setTimeout(() => {
-    console.error("Timed out waiting for dl-guestd TAG_READY on /dev/ttyS0");
+    console.error(`Timed out in snapshot phase '${phase}' waiting on /dev/ttyS0`);
     if (consoleLog.length > 0) {
         console.error("--- kernel ttyS1 console ---");
         console.error(Buffer.from(consoleLog).toString("utf8"));
     }
     process.exit(1);
-}, 60000);
+}, 120000);
 
+let busy = false;
 emulator.add_listener("serial0-output-byte", async (byte) => {
-    if (captured) return;
+    if (phase === "done") return;
     rx.push(byte & 0xff);
-    if (rx.length >= 23) {
-        for (let i = 0; i <= rx.length - 23; i++) {
-            if (rx[i] === 0xd1 && rx[i + 1] === 0x4c && rx[i + 2] === 0x80) {
-                captured = true;
+    if (busy) return;
+    busy = true;
+    try {
+        while (rx.length >= 11) {
+            if (rx[0] !== 0xd1 || rx[1] !== 0x4c) {
+                rx.shift();
+                continue;
+            }
+            const tag = rx[2];
+            const handleId = (rx[3] | (rx[4] << 8) | (rx[5] << 16) | (rx[6] << 24)) >>> 0;
+            const len = (rx[7] | (rx[8] << 8) | (rx[9] << 16) | (rx[10] << 24)) >>> 0;
+            if (rx.length < 11 + len) break;
+            const payload = Buffer.from(rx.slice(11, 11 + len));
+            rx.splice(0, 11 + len);
+
+            if (phase === "wait_ready" && tag === 0x80) {
+                phase = "wait_warmup_exit";
+                sendSerial(encodeWarmupSpawn());
+            } else if (phase === "wait_warmup_exit" && tag === 0x84 && handleId === 1) {
+                const signaled = payload[0];
+                const exitCode = payload.readInt32LE(1);
+                if (signaled !== 0 || exitCode !== 0) {
+                    console.error(`Warmup dl-bash exited abnormally: signaled=${signaled} code=${exitCode}`);
+                    process.exit(1);
+                }
+                phase = "done";
                 clearTimeout(timeout);
                 const state = await emulator.save_state();
                 fs.writeFileSync(outFile, Buffer.from(state));
@@ -649,6 +722,8 @@ emulator.add_listener("serial0-output-byte", async (byte) => {
                 process.exit(0);
             }
         }
+    } finally {
+        busy = false;
     }
 });
 """.lstrip(),
@@ -668,6 +743,30 @@ emulator.add_listener("serial0-output-byte", async (byte) => {
     else:
         with raw_state.open("rb") as src_f, gzip.open(dest_zst, "wb", compresslevel=9) as gz_f:
             shutil.copyfileobj(src_f, gz_f)
+
+
+def wasm_opt_supports_externref(wasm_opt: str) -> bool:
+    ver = subprocess.run(
+        [wasm_opt, "--version"],
+        cwd=WORKSPACE,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if ver.returncode != 0:
+        return False
+    out = f"{ver.stdout} {ver.stderr}"
+    match = re.search(r"version\s+(\d+)", out, re.IGNORECASE)
+    if not match:
+        return False
+    major = int(match.group(1))
+    if major < 119:
+        print(
+            f"Skipping wasm-opt version {major} (< 119): older Binaryen rewrites "
+            "wasm-bindgen externref tables into funcref"
+        )
+        return False
+    return True
 
 
 def build_wasm_bundle() -> None:
@@ -719,7 +818,7 @@ def build_wasm_bundle() -> None:
 
     wasm_opt = os.environ.get("WASM_OPT") or shutil.which("wasm-opt")
     bg_wasm = pkg_dir / "dl_app_lib_bg.wasm"
-    if wasm_opt and bg_wasm.is_file():
+    if wasm_opt and bg_wasm.is_file() and wasm_opt_supports_externref(wasm_opt):
         opt_tmp = pkg_dir / "dl_app_lib_bg.opt.wasm"
         before = bg_wasm.stat().st_size
         res = subprocess.run(

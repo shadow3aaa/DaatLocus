@@ -1,22 +1,49 @@
-//! Shape script spans with Cosmic Text, then align their buffers on a shared
+//! Shape script spans with Parley, then align their buffers on a shared
 //! baseline. Line breaks belong to the text, not the formatting spans.
 
 use std::{ops::Range, sync::Arc};
 
-use cosmic_text::{Attrs, Buffer, Direction, FontSystem, LineIter, Metrics};
+use parley::BaseDirection;
 use tessera_ui::PxPosition;
 use unicode_bidi::{Level, ParagraphBidiInfo};
 use unicode_linebreak::{BreakOpportunity, linebreaks};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{Format, Runs, Script, shape_buffer};
+use crate::gpu::{MarkdownFontEngine, ShapedBuffer};
 
-pub(super) type Draws = Vec<(Arc<Buffer>, PxPosition)>;
+use super::{BaseAttrs, Format, Runs, Script, shape_buffer};
+
+pub(super) type Draws = Vec<(Arc<ShapedBuffer>, PxPosition)>;
+
+fn physical_lines(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start >= bytes.len() {
+            return None;
+        }
+        let mut idx = start;
+        while idx < bytes.len() && bytes[idx] != b'\n' && bytes[idx] != b'\r' {
+            idx += 1;
+        }
+        let range = start..idx;
+        if idx < bytes.len() {
+            if bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                start = idx + 2;
+            } else {
+                start = idx + 1;
+            }
+        } else {
+            start = idx;
+        }
+        Some(range)
+    })
+}
 
 pub(super) fn shape(
     runs: &Runs,
-    fonts: &mut FontSystem,
-    attrs: &Attrs<'_>,
+    engine: &mut MarkdownFontEngine,
+    attrs: &BaseAttrs<'_>,
     size: f32,
     height: f32,
     width: Option<f32>,
@@ -31,7 +58,7 @@ pub(super) fn shape(
         })
         .collect();
     let mut shaper = Shaper {
-        fonts,
+        engine,
         attrs,
         spans: &spans,
         text: &text,
@@ -48,7 +75,7 @@ pub(super) fn shape(
         line_height: height,
         ..Canvas::default()
     };
-    for (paragraph, _) in LineIter::new(&text) {
+    for paragraph in physical_lines(&text) {
         // UAX #14 also treats Unicode separators inside a physical source line
         // as mandatory breaks. Keep them out of the one-line shaping buffers.
         let start = paragraph.start;
@@ -75,8 +102,8 @@ pub(super) fn shape(
 }
 
 struct Shaper<'a, 'font> {
-    fonts: &'a mut FontSystem,
-    attrs: &'a Attrs<'font>,
+    engine: &'a mut MarkdownFontEngine,
+    attrs: &'a BaseAttrs<'font>,
     spans: &'a [(Range<usize>, Format)],
     text: &'a str,
     size: f32,
@@ -84,7 +111,7 @@ struct Shaper<'a, 'font> {
 }
 
 struct Part {
-    buffer: Buffer,
+    buffer: ShapedBuffer,
     width: f32,
     baseline: f32,
     // Extents relative to the unshifted line baseline.
@@ -102,27 +129,29 @@ impl Shaper<'_, '_> {
     ) -> Part {
         let scale = script.scale();
         let buffer = shape_buffer(
-            self.fonts,
+            self.engine,
             self.attrs,
-            Metrics::new(self.size * scale, self.height * scale),
+            self.size * scale,
+            self.height * scale,
             None,
             if direction.is_rtl() {
-                Direction::RightToLeft
+                BaseDirection::Rtl
             } else {
-                Direction::LeftToRight
+                BaseDirection::Ltr
             },
             spans,
         );
-        let run = buffer.layout_runs().next();
-        let (width, baseline) = run.map_or((0.0, 0.0), |run| (run.line_w, run.line_y));
-        let metrics = buffer
-            .lines
-            .first()
-            .and_then(|line| line.layout_opt())
-            .and_then(|lines| lines.first());
+        let first_line = buffer.layout.lines().next();
+        let (width, baseline) = first_line.map_or((0.0, 0.0), |line| {
+            let m = line.metrics();
+            (m.advance, m.baseline)
+        });
         let rise = script.rise(self.size);
-        let (ascent, descent) = metrics.map_or((0.0, 0.0), |line| {
-            (line.max_ascent + rise, line.max_descent - rise)
+        let (ascent, descent) = first_line.map_or((0.0, 0.0), |line| {
+            let m = line.metrics();
+            let max_ascent = (m.baseline - m.content_block_min_coord).max(0.0);
+            let max_descent = (m.content_block_max_coord - m.baseline).max(0.0);
+            (max_ascent + rise, max_descent - rise)
         });
         Part {
             buffer,
@@ -335,14 +364,14 @@ mod tests {
         .into();
         let (_, _, _, draws) = shape(
             &runs,
-            &mut FontSystem::new(),
-            &Attrs::new(),
+            &mut MarkdownFontEngine::new(),
+            &BaseAttrs::default(),
             16.0,
             24.0,
             Some(1.0),
         );
         assert_eq!(draws.len(), 2);
-        assert_eq!(draws[0].0.lines[0].text(), "A\u{0301}");
+        assert_eq!(draws[0].0.text(), "A\u{0301}");
         assert!(draws[1].1.y > draws[0].1.y);
     }
 
@@ -362,8 +391,8 @@ mod tests {
         .into();
         let (_, _, _, draws) = shape(
             &runs,
-            &mut FontSystem::new(),
-            &Attrs::new(),
+            &mut MarkdownFontEngine::new(),
+            &BaseAttrs::default(),
             16.0,
             24.0,
             None,
@@ -371,7 +400,7 @@ mod tests {
         assert_eq!(
             draws
                 .iter()
-                .map(|(buffer, _)| buffer.lines[0].text())
+                .map(|(buffer, _)| buffer.text())
                 .collect::<Vec<_>>(),
             ["דה", "ג", "אב"]
         );
@@ -383,8 +412,8 @@ mod tests {
         let runs: Runs = [(source.into(), Format::default())].into();
         let (_, _, _, draws) = shape(
             &runs,
-            &mut FontSystem::new(),
-            &Attrs::new(),
+            &mut MarkdownFontEngine::new(),
+            &BaseAttrs::default(),
             16.0,
             24.0,
             Some(420.0),
@@ -392,7 +421,7 @@ mod tests {
         assert!(!draws.is_empty());
         let rendered: String = draws
             .iter()
-            .flat_map(|(buffer, _)| buffer.lines.iter().map(|line| line.text().to_owned()))
+            .map(|(buffer, _)| buffer.text().to_owned())
             .collect();
         for token in ["אבג", "ABC", "123", "مرحبا", "45", "סוף"] {
             assert!(
@@ -413,8 +442,8 @@ mod tests {
         let runs: Runs = [(source.into(), Format::default())].into();
         let (_, height, _, draws) = shape(
             &runs,
-            &mut FontSystem::new(),
-            &Attrs::new(),
+            &mut MarkdownFontEngine::new(),
+            &BaseAttrs::default(),
             16.0,
             24.0,
             Some(92.0),
@@ -426,7 +455,7 @@ mod tests {
         );
         let rendered: String = draws
             .iter()
-            .flat_map(|(buffer, _)| buffer.lines.iter().map(|line| line.text().to_owned()))
+            .map(|(buffer, _)| buffer.text().to_owned())
             .collect();
         for token in [
             "אבג",

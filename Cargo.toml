@@ -3,20 +3,30 @@ resolver = "3"
 members = ["backend", "dl-app", "crates/daat-locus-bash", "crates/tessera-markdown"]
 
 [workspace.dependencies]
-cosmic-text = { package = "tessera-cosmic-text", git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-glyphon = { package = "tessera-glyphon", git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-build = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
+bytemuck = "1.25"
+etagere = "0.3"
+fontique = { version = "0.14", default-features = false }
+lru = "0.19"
+parking_lot = { version = "0.12.3", features = ["arc_lock"] }
+parley = { version = "0.14", default-features = false }
+png = "0.18"
+rustc-hash = "2.1.3"
+skrifa = "0.50"
+smallvec = "1.16.2"
+sys-locale = "0.3"
+tessera-build = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-components = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-i18n = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-platform = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-shard = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
 tessera-webview = { git = "https://github.com/tessera-ui/tessera-webview", rev = "5adc1f6f1bc1c38eca7df6abbee44d049c87caff" }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [patch.crates-io]
-tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
-tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "220063cdb7bbedde3206b502daf7a8e2d66095d6" }
+tessera-foundation = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
+tessera-ui = { git = "https://github.com/tessera-ui/tessera", rev = "6291b27e9cab5097865ce6a60492f3061697f335" }
 
 [profile.dev]
 debug = 0

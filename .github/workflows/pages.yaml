@@ -38,19 +38,23 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binaryen zstd
+          sudo apt-get install -y --no-install-recommends zstd
+          BIN_DIR="$RUNNER_TEMP/wb-bin"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          BINARYEN_URL="https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz"
+          if curl -fsSL "$BINARYEN_URL" | tar -xz -C "$RUNNER_TEMP"; then
+            cp "$RUNNER_TEMP/binaryen-version_123/bin/wasm-opt" "$BIN_DIR/wasm-opt"
+            chmod +x "$BIN_DIR/wasm-opt"
+          fi
           WB_VER=$(python3 -c '
           import pathlib, tomllib
           lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
           print(next(p["version"] for p in lock["package"] if p["name"] == "wasm-bindgen"))
           ')
           echo "Resolved wasm-bindgen version: $WB_VER"
-          BIN_DIR="$RUNNER_TEMP/wb-bin"
-          mkdir -p "$BIN_DIR"
           URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz"
-          if curl -fsSL "$URL" | tar -xz -C "$BIN_DIR" --strip-components=1; then
-            echo "$BIN_DIR" >> "$GITHUB_PATH"
-          else
+          if ! (curl -fsSL "$URL" | tar -xz -C "$BIN_DIR" --strip-components=1); then
             cargo install wasm-bindgen-cli --version "$WB_VER" --locked
           fi
       - name: Build DaatLocus Web bundle and warm v86 Linux snapshot

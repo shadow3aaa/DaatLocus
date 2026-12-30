@@ -131,7 +131,7 @@ fn colored_runs(source: &str, spans: &[Span], dark: bool) -> Runs {
     runs.into()
 }
 
-fn token_color(token: Token, dark: bool) -> cosmic_text::Color {
+fn token_color(token: Token, dark: bool) -> [u8; 4] {
     // Glyph colors are sRGB bytes; the card keeps its Material surface color.
     let [r, g, b] = match (token, dark) {
         (Token::Comment, false) => [86, 98, 109],
@@ -147,7 +147,7 @@ fn token_color(token: Token, dark: bool) -> cosmic_text::Color {
         (Token::Function, true) => [150, 194, 255],
         (Token::Type, true) => [133, 219, 227],
     };
-    cosmic_text::Color::rgb(r, g, b)
+    [r, g, b, 255]
 }
 
 #[tessera]
