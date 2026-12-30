@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use uuid::Builder;
@@ -661,6 +661,7 @@ type ReplyWaiter<T> = Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>;
 struct SharedVmState {
     options: WasmTerminalOptions,
     boot_epoch: u64,
+    ready_flag: Arc<AtomicBool>,
     state: WasmGuestState,
     probe: ProbePhase,
     state_dirty: bool,
@@ -675,6 +676,7 @@ struct SharedVmState {
     tool_ports: BTreeMap<(u64, String), mpsc::Sender<String>>,
     home_list_waiters: BTreeMap<u64, ReplyWaiter<Vec<String>>>,
     home_mkdir_waiters: BTreeMap<u64, ReplyWaiter<()>>,
+    deferred_wakers: Vec<std::task::Waker>,
     outbound: VecDeque<OutboundWorkerMsg>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -807,6 +809,7 @@ impl Drop for WasmToolPort {
 #[derive(Clone)]
 pub struct Guest {
     runtime_id: u64,
+    ready_flag: Arc<AtomicBool>,
     shared: Arc<Mutex<SharedVmState>>,
 }
 
@@ -817,10 +820,12 @@ impl Guest {
         let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let boot_epoch = 1_u64;
         let deadline = Instant::now() + VM_BOOT_TIMEOUT;
+        let ready_flag = Arc::new(AtomicBool::new(false));
 
         let mut shared_state = SharedVmState {
             options: options.clone(),
             boot_epoch,
+            ready_flag: Arc::clone(&ready_flag),
             state: WasmGuestState::Booting,
             probe: ProbePhase::AwaitingVmLoad { deadline },
             state_dirty: false,
@@ -835,6 +840,7 @@ impl Guest {
             tool_ports: BTreeMap::new(),
             home_list_waiters: BTreeMap::new(),
             home_mkdir_waiters: BTreeMap::new(),
+            deferred_wakers: Vec::new(),
             outbound: VecDeque::new(),
             wake: None,
         };
@@ -847,7 +853,11 @@ impl Guest {
         spawn_js_worker(runtime_id, &options.worker_script_url, Arc::clone(&shared))?;
         flush_outbound(runtime_id, &shared);
 
-        Ok(Self { runtime_id, shared })
+        Ok(Self {
+            runtime_id,
+            ready_flag,
+            shared,
+        })
     }
 
     /// List subdirectories under `/root/<rel_path>` inside the `v86` Linux VM (or OPFS `linux-home/`).
@@ -914,10 +924,10 @@ impl Guest {
 
     /// `DL.Terminal.wasmGuestLaunch`: returns `true` iff the Worker VM booted and
     /// passed all four `WasmGuestAssumptions` startup probe checks.
+    /// Lock-free (`AtomicBool`) so predicates invoked during `Backend::pump()` or
+    /// `Guest::fence()` never contend on or recursively acquire `SharedVmState`.
     pub fn ready(&self) -> bool {
-        let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        let booted = matches!(&guard.state, WasmGuestState::Ready(w) if w.verified());
-        wasm_guest_launch(booted)
+        wasm_guest_launch(self.ready_flag.load(Ordering::Acquire))
     }
 
     pub fn probe_pending(&self) -> bool {
@@ -940,6 +950,7 @@ impl Guest {
     /// Poll startup probe timeout & drain dirty transition bit (`Host::poll_probe`).
     pub fn poll_probe(&self) -> bool {
         let mut terminate = false;
+        let mut wakers = Vec::new();
         let changed = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let timed_out = match &guard.probe {
@@ -957,12 +968,16 @@ impl Guest {
                     &mut guard,
                     "WASM Linux VM startup probe timed out before reaching a verified shell",
                 );
+                wakers = std::mem::take(&mut guard.deferred_wakers);
                 terminate = true;
             }
             std::mem::replace(&mut guard.state_dirty, false)
         };
         if terminate {
             flush_outbound(self.runtime_id, &self.shared);
+        }
+        for waker in wakers {
+            waker.wake();
         }
         changed
     }
@@ -1340,10 +1355,40 @@ impl Guest {
 
     /// Fence handles failing `keep`, sending `TAG_KILL` (`kill(-pgid, SIGKILL)`)
     /// to the guest process group and closing any attached `/dl-port/<token>`.
+    /// Evaluates `keep` strictly outside `self.shared` so caller predicates (such
+    /// as `Store::terminal_available` or `Host::workspace`) can never recursively
+    /// acquire `SharedVmState` on single-threaded `wasm32-unknown-unknown`.
     pub fn fence(&self, keep: impl Fn(Owner, &Request, &str) -> bool) {
+        let candidates: Vec<(String, HandleFence, Request, String)> = {
+            let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .handles
+                .iter()
+                .filter(|(_, entry)| !entry.revoked)
+                .map(|(id, entry)| {
+                    (
+                        id.clone(),
+                        entry.fence,
+                        entry.launched_by.clone(),
+                        entry.workspace_key.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut revoked_targets = Vec::new();
+        for (id, fence, launched_by, workspace_key) in candidates {
+            let owner = Owner {
+                generation: fence.generation,
+                core: fence.core,
+                actor: fence.actor,
+            };
+            if !keep(owner, &launched_by, &workspace_key) {
+                revoked_targets.push((id, fence));
+            }
+        }
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            fence_locked(&mut guard, keep);
+            revoke_and_prune_locked(&mut guard, &revoked_targets);
         }
         flush_outbound(self.runtime_id, &self.shared);
     }
@@ -1527,6 +1572,51 @@ fn deadline_from_ms(ms: Option<u64>) -> Instant {
     Instant::now() + Duration::from_millis(ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS))
 }
 
+fn revoke_and_prune_locked(guard: &mut SharedVmState, revoked_targets: &[(String, HandleFence)]) {
+    let current_epoch = guard.boot_epoch;
+    let mut kill_frames = Vec::new();
+    let mut closed_ports = Vec::new();
+
+    for (id, expected_fence) in revoked_targets {
+        if let Some(entry) = guard.handles.get_mut(id)
+            && !entry.revoked
+            && entry.fence == *expected_fence
+        {
+            entry.revoked = true;
+            if entry.fence.boot_epoch == current_epoch {
+                kill_frames.push(encode_kill_frame(entry.wire_handle_id));
+                if let Some(token) = entry.port_token.take() {
+                    closed_ports.push(token);
+                }
+            }
+        }
+    }
+
+    guard.handles.retain(|_, entry| {
+        let retain = !entry.revoked || !entry.retireable();
+        if !retain {
+            guard
+                .wire_to_session
+                .remove(&(entry.fence.boot_epoch, entry.wire_handle_id));
+        }
+        retain
+    });
+
+    for token in closed_ports {
+        guard.tool_ports.remove(&(current_epoch, token.clone()));
+        guard.outbound.push_back(OutboundWorkerMsg::PortClose {
+            boot_epoch: current_epoch,
+            token,
+        });
+    }
+    for frame in kill_frames {
+        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+            boot_epoch: current_epoch,
+            frame,
+        });
+    }
+}
+
 fn fence_locked(guard: &mut SharedVmState, keep: impl Fn(Owner, &Request, &str) -> bool) {
     let current_epoch = guard.boot_epoch;
     let mut kill_frames = Vec::new();
@@ -1630,9 +1720,22 @@ pub(crate) fn validate_workspace_spec(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn stash_failed_waiter<T>(
+    waiter: ReplyWaiter<T>,
+    err: anyhow::Error,
+    deferred_wakers: &mut Vec<std::task::Waker>,
+) {
+    let mut slot = waiter.lock().unwrap_or_else(|e| e.into_inner());
+    slot.0 = Some(Err(err));
+    if let Some(waker) = slot.1.take() {
+        deferred_wakers.push(waker);
+    }
+}
+
 fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     let reason = reason.into();
     web_sys::console::warn_1(&JsValue::from_str(&format!("[dl-wasm-linux] {reason}")));
+    guard.ready_flag.store(false, Ordering::Release);
     guard.state = WasmGuestState::Unavailable(reason.clone());
     guard.probe = ProbePhase::Settled;
     guard.state_dirty = true;
@@ -1642,10 +1745,18 @@ fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     guard.tool_ports.retain(|(epoch, _), _| *epoch != old_epoch);
     guard.wire_to_session.clear();
     for (_, waiter) in std::mem::take(&mut guard.home_list_waiters) {
-        resolve_waiter(waiter, Err(anyhow::anyhow!("WASM Linux VM Worker stopped")));
+        stash_failed_waiter(
+            waiter,
+            anyhow::anyhow!("WASM Linux VM Worker stopped"),
+            &mut guard.deferred_wakers,
+        );
     }
     for (_, waiter) in std::mem::take(&mut guard.home_mkdir_waiters) {
-        resolve_waiter(waiter, Err(anyhow::anyhow!("WASM Linux VM Worker stopped")));
+        stash_failed_waiter(
+            waiter,
+            anyhow::anyhow!("WASM Linux VM Worker stopped"),
+            &mut guard.deferred_wakers,
+        );
     }
 
     for entry in guard.handles.values() {
@@ -1876,6 +1987,7 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                         if witness.verified() {
                             guard.probe = ProbePhase::Settled;
                             guard.state = WasmGuestState::Ready(witness);
+                            guard.ready_flag.store(true, Ordering::Release);
                             guard.state_dirty = true;
                         } else {
                             fail_guest_locked(
@@ -1927,7 +2039,14 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
         }
     }
 
+    let wakers = {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut guard.deferred_wakers)
+    };
     flush_outbound(runtime_id, shared);
+    for waker in wakers {
+        waker.wake();
+    }
     if let Some(wake) = wake_cb {
         wake();
     }
@@ -2190,12 +2309,18 @@ fn spawn_js_worker(
 
     let shared_err = Arc::clone(&shared);
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-        let wake = {
+        let (wake, wakers) = {
             let mut guard = shared_err.lock().unwrap_or_else(|e| e.into_inner());
             fail_guest_locked(&mut guard, "WASM Linux VM Worker crashed or failed to load");
-            guard.wake.clone()
+            (
+                guard.wake.clone(),
+                std::mem::take(&mut guard.deferred_wakers),
+            )
         };
         flush_outbound(runtime_id, &shared_err);
+        for waker in wakers {
+            waker.wake();
+        }
         if let Some(w) = wake {
             w();
         }
