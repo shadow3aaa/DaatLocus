@@ -6,10 +6,11 @@
   "account_id": "e287f47938375dd5a0a647071dff33f1",
   "main": "src/index.js",
   "compatibility_date": "2026-10-01",
+  "workers_dev": true,
   "routes": [
     {
-      "pattern": "daat-locus.shadow3.work/_dl_proxy*",
-      "zone_name": "shadow3.work"
+      "pattern": "dl-gateway.shadow3.work",
+      "custom_domain": true
     }
   ]
 }

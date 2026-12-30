@@ -190,10 +190,7 @@
             opfsRootDir: "daat-locus-v1",
             opfsWorkerUrl: resolveAsset("opfs-sync-worker.js"),
             vmWorkerUrl: resolveAsset("dl-vm-worker.js"),
-            corsProxyUrl:
-                window.location.hostname === "daat-locus.shadow3.work"
-                    ? `${window.location.origin}/_dl_proxy?url={url}`
-                    : "https://daat-locus.shadow3.work/_dl_proxy?url={url}",
+            corsProxyUrl: "https://dl-gateway.shadow3.work/_dl_proxy?url={url}",
             linux: Object.freeze({
                 v86JsUrl: resolveAsset("linux/libv86.js"),
                 v86WasmUrl: resolveAsset("linux/v86.wasm"),

@@ -1107,7 +1107,7 @@ fn browser_relay_settings_card() {
                             status.set(None);
                         }),
                     )
-                    .placeholder("https://daat-locus.shadow3.work/_dl_proxy?url={url}".to_owned());
+                    .placeholder("https://dl-gateway.shadow3.work/_dl_proxy?url={url}".to_owned());
                     let save = Callback::new(move || {
                         let next = draft.get().into_config();
                         match with_backend(|b| b.set_browser_relay_config(next.clone())) {
