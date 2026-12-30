@@ -51,6 +51,7 @@ folder-tree-name = Folder name
 folder-tree-create = Create
 folder-tree-create-failed = Could not create the folder. Check if the name is already in use.
 folder-tree-select = New session here
+folder-tree-select-project = Select folder
 drawer-new-project-session = New session in { $name }
 drawer-folder-encoding = This folder path cannot be represented as Unicode. Choose another folder.
 drawer-create-options = More creation options

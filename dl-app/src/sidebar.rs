@@ -51,7 +51,7 @@ use tessera_ui::{
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum DialogTarget {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_family = "wasm"))]
     FolderSession,
     RenameProject(ProjectId),
     RenameSession(Actor),
@@ -83,12 +83,7 @@ pub struct SidebarModel {
     fork_device: State<Option<DeviceId>>,
     fork_binding: State<SessionBinding>,
     fork_busy: State<bool>,
-    #[cfg(any(
-        windows,
-        target_os = "macos",
-        target_os = "linux",
-        target_family = "wasm"
-    ))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     picking_folder: State<bool>,
     error: State<Option<String>>,
     scroll: State<LazyListController>,
@@ -107,12 +102,7 @@ impl ModelInit for SidebarModel {
             fork_device: State::new(None),
             fork_binding: State::new(SessionBinding::Unbound),
             fork_busy: State::new(false),
-            #[cfg(any(
-                windows,
-                target_os = "macos",
-                target_os = "linux",
-                target_family = "wasm"
-            ))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             picking_folder: State::new(false),
             error: State::new(None),
             scroll: State::new(LazyListController::new()),
@@ -616,18 +606,59 @@ fn create_folder_session(model: Model<SidebarModel>, path: std::path::PathBuf, c
     }
 }
 
+#[cfg(target_family = "wasm")]
+fn create_wasm_project(model: Model<SidebarModel>, path: std::path::PathBuf, close: Callback) {
+    use anyhow::Context as _;
+    if let Some(outcome) = run(model, |backend| {
+        let folder = path.to_str().context("Folder path is not UTF-8")?;
+        let existing = backend.projects().into_iter().find(|p| p.folder == folder);
+        let (project, reused) = match existing {
+            Some(project) => (project.id, true),
+            None => {
+                let name = if folder == "/root" {
+                    "root"
+                } else {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(folder)
+                };
+                (backend.create_project(name.into(), folder.into())?, false)
+            }
+        };
+        let binding = SessionBinding::Folder(project);
+        let has_active_session = reused
+            && backend
+                .session_records()
+                .into_iter()
+                .any(|s| s.binding == binding && s.status == SessionStatus::Active);
+        let session = if has_active_session {
+            None
+        } else {
+            Some(backend.new_session(binding)?)
+        };
+        Ok((project, binding, session))
+    }) {
+        let (project, binding, session) = outcome;
+        if let Some(id) = session {
+            select_new_session(model, binding, id);
+        } else {
+            model.with(|m| {
+                m.collapsed.with_mut(|ids| {
+                    ids.remove(&project);
+                });
+            });
+        }
+        close.call();
+    }
+}
+
 fn open_folder_picker(model: Model<SidebarModel>, close: Callback) {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_family = "wasm"))]
     {
         close.call();
         open_dialog(model, DialogTarget::FolderSession, String::new());
     }
-    #[cfg(any(
-        windows,
-        target_os = "macos",
-        target_os = "linux",
-        target_family = "wasm"
-    ))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     model.with(|m| m.picking_folder.set(true));
     let _ = (model, close);
 }
@@ -650,57 +681,6 @@ async fn pick_project_folder(model: Model<SidebarModel>) {
         } else {
             model.with(|m| m.error.set(Some(I18N.text("drawer-folder-encoding"))));
         }
-    }
-    model.with(|m| m.picking_folder.set(false));
-}
-
-#[cfg(target_family = "wasm")]
-async fn pick_project_folder(model: Model<SidebarModel>) {
-    use wasm_bindgen::JsCast as _;
-    let imported: Result<Option<String>, String> = async {
-        let win = web_sys::window().ok_or_else(|| String::from("Browser window unavailable"))?;
-        let boot = js_sys::Reflect::get(&win, &wasm_bindgen::JsValue::from_str("__DL_BOOT__"))
-            .map_err(|_| String::from("Folder import bridge is unavailable"))?;
-        let import_fn = js_sys::Reflect::get(
-            &boot,
-            &wasm_bindgen::JsValue::from_str("importHostDirectoryToOpfs"),
-        )
-        .ok()
-        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
-        .ok_or_else(|| String::from("OPFS folder import is unavailable"))?;
-        let promise: js_sys::Promise = import_fn
-            .call0(&boot)
-            .map_err(|e| format!("{e:?}"))?
-            .dyn_into()
-            .map_err(|_| String::from("Invalid import promise"))?;
-        match wasm_bindgen_futures::JsFuture::from(promise).await {
-            Ok(val) => Ok(val.as_string()),
-            Err(err) => {
-                let msg = js_sys::Reflect::get(&err, &wasm_bindgen::JsValue::from_str("message"))
-                    .ok()
-                    .and_then(|v| v.as_string())
-                    .unwrap_or_else(|| format!("{err:?}"));
-                if msg.contains("AbortError") || msg.contains("No folder selected") {
-                    Ok(None)
-                } else {
-                    Err(msg)
-                }
-            }
-        }
-    }
-    .await;
-    match imported {
-        Ok(Some(dest_folder)) => {
-            let display = dest_folder
-                .strip_prefix("project-")
-                .unwrap_or(&dest_folder)
-                .to_owned();
-            run(model, |backend| {
-                backend.create_project(display, dest_folder)
-            });
-        }
-        Ok(None) => {}
-        Err(reason) => model.with(|m| m.error.set(Some(reason))),
     }
     model.with(|m| m.picking_folder.set(false));
 }
@@ -729,12 +709,7 @@ pub fn drawer_body(close: Callback, collapse: Callback, open_settings: Callback,
 
 #[tessera]
 pub fn dialog_host(model: Model<SidebarModel>) {
-    #[cfg(any(
-        windows,
-        target_os = "macos",
-        target_os = "linux",
-        target_family = "wasm"
-    ))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     if model.with(|m| m.picking_folder.get()) {
         tessera_ui::launch_once(pick_project_folder(model));
     }
@@ -755,6 +730,34 @@ pub fn dialog_host(model: Model<SidebarModel>) {
                         }),
                     )
                     .submit_error_optional(model.with(|m| m.error.get()));
+                });
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        if target == DialogTarget::FolderSession {
+            let theme = use_context::<MaterialTheme>().unwrap().get();
+            safe_dialog(dismiss)
+                .controller(controller)
+                .accessibility_label(I18N.text("drawer-choose-folder"))
+                .content(move || {
+                    surface()
+                        .style(theme.color_scheme.surface_container_high.into())
+                        .shape(theme.shapes.extra_large)
+                        .modifier(Modifier::new().size_in(
+                            Some(Dp(312.0)),
+                            Some(Dp(460.0)),
+                            Some(Dp(380.0)),
+                            Some(Dp(500.0)),
+                        ))
+                        .child(move || {
+                            crate::folder_tree::folder_tree(
+                                dismiss,
+                                tessera_ui::CallbackWith::new(move |path| {
+                                    create_wasm_project(model, path, dismiss);
+                                }),
+                            )
+                            .submit_error_optional(model.with(|m| m.error.get()));
+                        });
                 });
             return;
         }
@@ -1877,7 +1880,7 @@ fn dialog_label(target: &DialogTarget) -> &'static str {
     match target {
         DialogTarget::MoveSession(_) => "drawer-move",
         DialogTarget::Fork(..) => "message-fork-title",
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_family = "wasm"))]
         DialogTarget::FolderSession => "drawer-choose-folder",
         _ => "drawer-rename",
     }
@@ -1892,7 +1895,7 @@ fn save_name(model: Model<SidebarModel>, target: DialogTarget, close: Callback) 
         DialogTarget::RenameProject(id) => backend.rename_project(id, name),
         DialogTarget::RenameSession(id) => backend.rename_session(id, name),
         DialogTarget::MoveSession(_) | DialogTarget::Fork(..) => unreachable!(),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_family = "wasm"))]
         DialogTarget::FolderSession => unreachable!(),
     });
     if result.is_some() {

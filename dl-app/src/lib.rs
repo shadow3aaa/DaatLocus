@@ -18,7 +18,7 @@ mod conversation;
     target_family = "wasm"
 ))]
 mod diagnostics;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_family = "wasm"))]
 mod folder_tree;
 mod fonts;
 mod host;

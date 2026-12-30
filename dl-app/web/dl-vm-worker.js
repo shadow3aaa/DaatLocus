@@ -120,22 +120,81 @@ async function decompressSnapshotIfNeeded(arrayBuffer, fzstdUrl) {
     return arrayBuffer;
 }
 
+let opfsInitPromise = null;
+let opfsInitRootName = null;
+
 async function initOpfsHandles(opfsRootDirName) {
-    if (!self.navigator || !self.navigator.storage || typeof self.navigator.storage.getDirectory !== "function") {
-        opfsRootHandle = null;
-        opfsWorkspacesRoot = null;
-        opfsLinuxHome = null;
-        return;
+    const targetName = opfsRootDirName || "daat-locus-v1";
+    if (opfsInitPromise && opfsInitRootName === targetName) {
+        return await opfsInitPromise;
     }
-    try {
-        const storageRoot = await self.navigator.storage.getDirectory();
-        opfsRootHandle = await storageRoot.getDirectoryHandle(opfsRootDirName || "daat-locus-v1", { create: true });
-        opfsWorkspacesRoot = await opfsRootHandle.getDirectoryHandle("workspaces", { create: true });
-        opfsLinuxHome = await opfsRootHandle.getDirectoryHandle("linux-home", { create: true });
-    } catch (_) {
-        opfsRootHandle = null;
-        opfsWorkspacesRoot = null;
-        opfsLinuxHome = null;
+    opfsInitRootName = targetName;
+    opfsInitPromise = (async () => {
+        if (!self.navigator || !self.navigator.storage || typeof self.navigator.storage.getDirectory !== "function") {
+            opfsRootHandle = null;
+            opfsWorkspacesRoot = null;
+            opfsLinuxHome = null;
+            return;
+        }
+        try {
+            const storageRoot = await self.navigator.storage.getDirectory();
+            opfsRootHandle = await storageRoot.getDirectoryHandle(targetName, { create: true });
+            opfsWorkspacesRoot = await opfsRootHandle.getDirectoryHandle("workspaces", { create: true });
+            opfsLinuxHome = await opfsRootHandle.getDirectoryHandle("linux-home", { create: true });
+        } catch (_) {
+            opfsRootHandle = null;
+            opfsWorkspacesRoot = null;
+            opfsLinuxHome = null;
+        }
+    })();
+    return await opfsInitPromise;
+}
+
+function parseGuestHomeRel(wsName) {
+    if (typeof wsName !== "string") return null;
+    if (wsName === "/root") return "";
+    if (!wsName.startsWith("/root/")) return null;
+    const rest = wsName.slice("/root/".length);
+    if (!rest) return null;
+    const parts = rest.split("/");
+    for (const p of parts) {
+        if (!p || p === "." || p === ".." || p.includes("\\") || p.includes("\0") || p.includes(":")) {
+            return null;
+        }
+    }
+    return parts.join("/");
+}
+
+function validateHomeRelSubpath(rawRel, requireNonEmpty) {
+    const raw = String(rawRel || "");
+    if (raw.includes("\\") || raw.includes("\0") || raw.includes(":")) return null;
+    const rawSegments = raw.split("/");
+    if (rawSegments.some((s) => s === "." || s === "..")) return null;
+    const parts = rawSegments.filter(Boolean);
+    if (requireNonEmpty && parts.length === 0) return null;
+    return parts;
+}
+
+function reset9pWorkspaceNode(fs, targetGuestPath) {
+    const existing = fs.SearchPath("/workspace");
+    if (existing && existing.id !== -1) {
+        const inode = fs.inodes[existing.id];
+        if (inode && (inode.mode & S_IFMT) === S_IFDIR) {
+            clear9pDirectoryChildren(fs, "/workspace");
+        }
+        try {
+            fs.Unlink(0, "workspace");
+        } catch (_) {
+            if (fs.inodes[0] && fs.inodes[0].direntries instanceof Map) {
+                fs.inodes[0].direntries.delete("workspace");
+            }
+        }
+    }
+    if (targetGuestPath) {
+        ensure9pDir(fs, targetGuestPath);
+        fs.CreateSymlink("workspace", 0, targetGuestPath);
+    } else {
+        ensure9pDir(fs, "/workspace");
     }
 }
 
@@ -865,35 +924,70 @@ async function handleSwitchWorkspace(msg) {
     }
     await opfsSyncQueue;
     const wsName = String(msg.workspaceDir || "default");
-    if (activeWorkspaceName !== wsName) {
-        suppressOpfsMirror = true;
-        try {
-            ensure9pDir(emulator.fs9p, "/workspace");
-            clear9pDirectoryChildren(emulator.fs9p, "/workspace");
-        } finally {
-            suppressOpfsMirror = false;
-        }
-        if (opfsWorkspacesRoot) {
-            activeWorkspaceHandle = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
-            await hydrate9pFromOpfsDir(emulator.fs9p, "/workspace", activeWorkspaceHandle);
-        } else {
+    const homeRel = parseGuestHomeRel(wsName);
+    if (homeRel !== null) {
+        const targetGuestPath = homeRel ? `/root/${homeRel}` : "/root";
+        if (activeWorkspaceName !== wsName) {
+            suppressOpfsMirror = true;
+            try {
+                reset9pWorkspaceNode(emulator.fs9p, targetGuestPath);
+            } finally {
+                suppressOpfsMirror = false;
+            }
             activeWorkspaceHandle = null;
+            if (opfsLinuxHome && homeRel) {
+                await persistOpfsDir(opfsLinuxHome, homeRel);
+            }
+            activeWorkspaceName = wsName;
         }
-        activeWorkspaceName = wsName;
-    }
-    if (Array.isArray(msg.hostFiles)) {
-        for (const item of msg.hostFiles) {
-            if (item && typeof item.path === "string" && item.data) {
-                const bytes = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data);
-                const rel = item.path.replace(/^\/+/, "");
-                suppressOpfsMirror = true;
-                try {
-                    write9pBinaryFile(emulator.fs9p, `/workspace/${rel}`, bytes, 0o644);
-                } finally {
-                    suppressOpfsMirror = false;
+        if (Array.isArray(msg.hostFiles)) {
+            for (const item of msg.hostFiles) {
+                if (item && typeof item.path === "string" && item.data) {
+                    const bytes = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data);
+                    const rel = item.path.replace(/^\/+/, "");
+                    suppressOpfsMirror = true;
+                    try {
+                        write9pBinaryFile(emulator.fs9p, `${targetGuestPath}/${rel}`, bytes, 0o644);
+                    } finally {
+                        suppressOpfsMirror = false;
+                    }
+                    if (opfsLinuxHome) {
+                        const opfsRel = homeRel ? `${homeRel}/${rel}` : rel;
+                        await persistOpfsFile(opfsLinuxHome, opfsRel, bytes);
+                    }
                 }
-                if (activeWorkspaceHandle) {
-                    await persistOpfsFile(activeWorkspaceHandle, rel, bytes);
+            }
+        }
+    } else {
+        if (activeWorkspaceName !== wsName) {
+            suppressOpfsMirror = true;
+            try {
+                reset9pWorkspaceNode(emulator.fs9p, null);
+            } finally {
+                suppressOpfsMirror = false;
+            }
+            if (opfsWorkspacesRoot) {
+                activeWorkspaceHandle = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
+                await hydrate9pFromOpfsDir(emulator.fs9p, "/workspace", activeWorkspaceHandle);
+            } else {
+                activeWorkspaceHandle = null;
+            }
+            activeWorkspaceName = wsName;
+        }
+        if (Array.isArray(msg.hostFiles)) {
+            for (const item of msg.hostFiles) {
+                if (item && typeof item.path === "string" && item.data) {
+                    const bytes = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data);
+                    const rel = item.path.replace(/^\/+/, "");
+                    suppressOpfsMirror = true;
+                    try {
+                        write9pBinaryFile(emulator.fs9p, `/workspace/${rel}`, bytes, 0o644);
+                    } finally {
+                        suppressOpfsMirror = false;
+                    }
+                    if (activeWorkspaceHandle) {
+                        await persistOpfsFile(activeWorkspaceHandle, rel, bytes);
+                    }
                 }
             }
         }
@@ -912,18 +1006,27 @@ async function handleReadWorkspaceFile(msg) {
     const wsName = String(msg.workspaceDir || activeWorkspaceName || "default");
     const relPath = String(msg.relPath || "").replace(/^\/+/, "");
     const normRel = relPath.split("/").filter(Boolean).join("/");
-    const skipOpfs =
-        wsName === activeWorkspaceName &&
-        emulator &&
-        emulator.fs9p &&
-        unsyncedOpfsPaths.has(`${wsName}:${normRel}`);
+    const homeRel = parseGuestHomeRel(wsName);
+    const opfsBaseRoot = homeRel !== null ? opfsLinuxHome : opfsWorkspacesRoot;
+    const opfsRel = homeRel !== null ? (homeRel ? `${homeRel}/${normRel}` : normRel) : normRel;
+    const dirtyKey = homeRel !== null ? `root:${opfsRel}` : `${wsName}:${normRel}`;
+    const guestFilePath =
+        homeRel !== null
+            ? `${homeRel ? `/root/${homeRel}` : "/root"}/${relPath}`
+            : `/workspace/${relPath}`;
+    const canFallback9p = Boolean(
+        emulator && emulator.fs9p && (homeRel !== null || wsName === activeWorkspaceName)
+    );
+    const skipOpfs = canFallback9p && unsyncedOpfsPaths.has(dirtyKey);
 
-    if (opfsWorkspacesRoot && !skipOpfs) {
+    if (opfsBaseRoot && !skipOpfs) {
         try {
-            const wsDir = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: false });
-            const parts = relPath.split("/").filter(Boolean);
+            let dir =
+                homeRel !== null
+                    ? opfsBaseRoot
+                    : await opfsBaseRoot.getDirectoryHandle(wsName, { create: false });
+            const parts = opfsRel.split("/").filter(Boolean);
             const leaf = parts.pop();
-            let dir = wsDir;
             for (const seg of parts) {
                 dir = await dir.getDirectoryHandle(seg, { create: false });
             }
@@ -946,7 +1049,7 @@ async function handleReadWorkspaceFile(msg) {
             );
             return;
         } catch (err) {
-            if (!emulator || !emulator.fs9p || wsName !== activeWorkspaceName) {
+            if (!canFallback9p) {
                 self.postMessage({
                     type: "workspace_file",
                     bootEpoch: msg.bootEpoch,
@@ -959,8 +1062,8 @@ async function handleReadWorkspaceFile(msg) {
         }
     }
 
-    if (emulator && emulator.fs9p && wsName === activeWorkspaceName) {
-        const found = emulator.fs9p.SearchPath(`/workspace/${relPath}`);
+    if (canFallback9p) {
+        const found = emulator.fs9p.SearchPath(guestFilePath);
         if (found && found.id !== -1) {
             const inode = emulator.fs9p.inodes[found.id];
             const raw = emulator.fs9p.inodedata[found.id];
@@ -994,17 +1097,34 @@ async function handleWriteWorkspaceFile(msg) {
     const wsName = String(msg.workspaceDir || activeWorkspaceName || "default");
     const relPath = String(msg.relPath || "").replace(/^\/+/, "");
     const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data || []);
+    const homeRel = parseGuestHomeRel(wsName);
 
-    if (opfsWorkspacesRoot) {
-        const wsDir = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
-        await persistOpfsFile(wsDir, relPath, bytes);
-    }
-    if (emulator && emulator.fs9p && wsName === activeWorkspaceName) {
-        suppressOpfsMirror = true;
-        try {
-            write9pBinaryFile(emulator.fs9p, `/workspace/${relPath}`, bytes, 0o644);
-        } finally {
-            suppressOpfsMirror = false;
+    if (homeRel !== null) {
+        const opfsRel = homeRel ? `${homeRel}/${relPath}` : relPath;
+        if (opfsLinuxHome) {
+            await persistOpfsFile(opfsLinuxHome, opfsRel, bytes);
+        }
+        if (emulator && emulator.fs9p) {
+            const guestFilePath = `${homeRel ? `/root/${homeRel}` : "/root"}/${relPath}`;
+            suppressOpfsMirror = true;
+            try {
+                write9pBinaryFile(emulator.fs9p, guestFilePath, bytes, 0o644);
+            } finally {
+                suppressOpfsMirror = false;
+            }
+        }
+    } else {
+        if (opfsWorkspacesRoot) {
+            const wsDir = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
+            await persistOpfsFile(wsDir, relPath, bytes);
+        }
+        if (emulator && emulator.fs9p && wsName === activeWorkspaceName) {
+            suppressOpfsMirror = true;
+            try {
+                write9pBinaryFile(emulator.fs9p, `/workspace/${relPath}`, bytes, 0o644);
+            } finally {
+                suppressOpfsMirror = false;
+            }
         }
     }
     self.postMessage({
@@ -1013,6 +1133,170 @@ async function handleWriteWorkspaceFile(msg) {
         reqId: msg.reqId,
         ok: true,
     });
+}
+
+async function handleListHomeDirs(msg) {
+    const reqId = msg.reqId;
+    const parts = validateHomeRelSubpath(msg.relPath, false);
+    if (parts === null) {
+        self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Invalid guest directory" });
+        return;
+    }
+    try {
+        await initOpfsHandles(msg.opfsRootDir);
+        await opfsSyncQueue;
+        if (!emulator && !opfsLinuxHome) {
+            await workerCmdQueue;
+        }
+        if (emulator && emulator.fs9p) {
+            const fs = emulator.fs9p;
+            const targetPath = parts.length > 0 ? `/root/${parts.join("/")}` : "/root";
+            const found = fs.SearchPath(targetPath);
+            if (!found || found.id === -1) {
+                self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Directory not found" });
+                return;
+            }
+            const inode = fs.inodes[found.id];
+            if (!inode || (inode.mode & S_IFMT) !== S_IFDIR) {
+                self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Not a directory" });
+                return;
+            }
+            const dirs = [];
+            if (inode.direntries instanceof Map) {
+                for (const [entryName, childId] of inode.direntries.entries()) {
+                    if (
+                        entryName === "." ||
+                        entryName === ".." ||
+                        entryName.includes("/") ||
+                        entryName.includes(":") ||
+                        entryName.includes("\0")
+                    ) {
+                        continue;
+                    }
+                    const child = fs.inodes[childId];
+                    if (child && (child.mode & S_IFMT) === S_IFDIR) {
+                        dirs.push(entryName);
+                    }
+                }
+            }
+            dirs.sort();
+            self.postMessage({ type: "home_dirs", reqId, ok: true, dirs });
+            return;
+        }
+        if (opfsLinuxHome) {
+            let dir = opfsLinuxHome;
+            for (const seg of parts) {
+                dir = await dir.getDirectoryHandle(seg, { create: false });
+            }
+            const dirs = [];
+            if (typeof dir.entries === "function") {
+                for await (const [entryName, handle] of dir.entries()) {
+                    if (
+                        handle.kind === "directory" &&
+                        entryName !== "." &&
+                        entryName !== ".." &&
+                        !entryName.includes("/") &&
+                        !entryName.includes(":") &&
+                        !entryName.includes("\0")
+                    ) {
+                        dirs.push(entryName);
+                    }
+                }
+            }
+            dirs.sort();
+            self.postMessage({ type: "home_dirs", reqId, ok: true, dirs });
+            return;
+        }
+        self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Guest filesystem is unavailable" });
+    } catch (err) {
+        self.postMessage({
+            type: "home_dirs",
+            reqId,
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+        });
+    }
+}
+
+async function handleCreateHomeDir(msg) {
+    const reqId = msg.reqId;
+    const parts = validateHomeRelSubpath(msg.relPath, true);
+    if (parts === null) {
+        self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Invalid directory name" });
+        return;
+    }
+    const leaf = parts[parts.length - 1];
+    const parentParts = parts.slice(0, -1);
+    try {
+        await initOpfsHandles(msg.opfsRootDir);
+        await opfsSyncQueue;
+        if (!emulator && !opfsLinuxHome) {
+            await workerCmdQueue;
+        }
+        if (emulator && emulator.fs9p) {
+            const fs = emulator.fs9p;
+            const parentPath = parentParts.length > 0 ? `/root/${parentParts.join("/")}` : "/root";
+            const fullPath = `/root/${parts.join("/")}`;
+            const parentFound = fs.SearchPath(parentPath);
+            if (!parentFound || parentFound.id === -1) {
+                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Parent directory not found" });
+                return;
+            }
+            const parentInode = fs.inodes[parentFound.id];
+            if (!parentInode || (parentInode.mode & S_IFMT) !== S_IFDIR) {
+                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Parent path is not a directory" });
+                return;
+            }
+            const existing = fs.SearchPath(fullPath);
+            if (existing && existing.id !== -1) {
+                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Directory already exists" });
+                return;
+            }
+            suppressOpfsMirror = true;
+            try {
+                fs.CreateDirectory(leaf, parentFound.id);
+            } finally {
+                suppressOpfsMirror = false;
+            }
+            if (opfsLinuxHome) {
+                await persistOpfsDir(opfsLinuxHome, parts.join("/"));
+            }
+            self.postMessage({ type: "home_dir_created", reqId, ok: true });
+            return;
+        }
+        if (opfsLinuxHome) {
+            let dir = opfsLinuxHome;
+            for (const seg of parentParts) {
+                dir = await dir.getDirectoryHandle(seg, { create: false });
+            }
+            let exists = false;
+            try {
+                await dir.getDirectoryHandle(leaf, { create: false });
+                exists = true;
+            } catch (_) {}
+            if (!exists) {
+                try {
+                    await dir.getFileHandle(leaf, { create: false });
+                    exists = true;
+                } catch (_) {}
+            }
+            if (exists) {
+                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Directory already exists" });
+                return;
+            }
+            await dir.getDirectoryHandle(leaf, { create: true });
+            self.postMessage({ type: "home_dir_created", reqId, ok: true });
+            return;
+        }
+        self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Guest filesystem is unavailable" });
+    } catch (err) {
+        self.postMessage({
+            type: "home_dir_created",
+            reqId,
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+        });
+    }
 }
 
 function handlePortOpen(msg) {
@@ -1087,6 +1371,16 @@ let workerCmdQueue = Promise.resolve();
 self.onmessage = (event) => {
     const msg = event.data;
     if (!msg || typeof msg.op !== "string") return;
+
+    // Folder browsing / creation run directly without blocking behind `boot` snapshot download.
+    if (msg.op === "list_home_dirs") {
+        void handleListHomeDirs(msg);
+        return;
+    }
+    if (msg.op === "create_home_dir") {
+        void handleCreateHomeDir(msg);
+        return;
+    }
 
     // Fast-path `port_response` and `guest_frame` still wait behind any pending
     // `boot` or `switch_workspace` OPFS hydration in `workerCmdQueue` so `/workspace`

@@ -234,92 +234,10 @@
             }, 220);
         }
 
-        // Host folder import helper (`showDirectoryPicker` on Chromium,
-        // `<input webkitdirectory>` fallback on Firefox/Safari) copying files
-        // into OPFS `daat-locus-v1/workspaces/<folder>` for the Linux VM.
-        async function importHostDirectoryToOpfs(targetWorkspaceName) {
-            if (!navigator.storage || typeof navigator.storage.getDirectory !== "function") {
-                throw new Error("Origin Private File System (OPFS) is unavailable in this browser.");
-            }
-            const opfsRoot = await navigator.storage.getDirectory();
-            const appRoot = await opfsRoot.getDirectoryHandle("daat-locus-v1", { create: true });
-            const wsRoot = await appRoot.getDirectoryHandle("workspaces", { create: true });
-
-            if (typeof window.showDirectoryPicker === "function") {
-                const picked = await window.showDirectoryPicker({ mode: "read" });
-                const destName = targetWorkspaceName || `project-${picked.name.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-                const destDir = await wsRoot.getDirectoryHandle(destName, { create: true });
-
-                async function copyDir(srcHandle, dstHandle) {
-                    for await (const [name, entry] of srcHandle.entries()) {
-                        if (name === ".git") continue;
-                        if (entry.kind === "directory") {
-                            const sub = await dstHandle.getDirectoryHandle(name, { create: true });
-                            await copyDir(entry, sub);
-                        } else if (entry.kind === "file") {
-                            const file = await entry.getFile();
-                            const outFile = await dstHandle.getFileHandle(name, { create: true });
-                            const writable = await outFile.createWritable();
-                            await writable.write(await file.arrayBuffer());
-                            await writable.close();
-                        }
-                    }
-                }
-
-                await copyDir(picked, destDir);
-                return destName;
-            }
-
-            return await new Promise((resolve, reject) => {
-                const input = document.createElement("input");
-                input.type = "file";
-                input.webkitdirectory = true;
-                input.multiple = true;
-                input.style.display = "none";
-                document.body.appendChild(input);
-
-                input.addEventListener("change", async () => {
-                    try {
-                        const files = Array.from(input.files || []);
-                        document.body.removeChild(input);
-                        if (files.length === 0) {
-                            reject(new Error("No folder selected"));
-                            return;
-                        }
-                        const firstRel = files[0].webkitRelativePath || "imported";
-                        const topFolder = firstRel.split("/")[0] || "imported";
-                        const destName = targetWorkspaceName || `project-${topFolder.replace(/[^a-zA-Z0-9._-]/g, "_")}`;
-                        const destDir = await wsRoot.getDirectoryHandle(destName, { create: true });
-
-                        for (const file of files) {
-                            const parts = (file.webkitRelativePath || file.name).split("/").filter(Boolean);
-                            if (parts.length > 1) parts.shift();
-                            if (parts.includes(".git")) continue;
-                            const leaf = parts.pop();
-                            if (!leaf) continue;
-                            let cur = destDir;
-                            for (const seg of parts) {
-                                cur = await cur.getDirectoryHandle(seg, { create: true });
-                            }
-                            const outFile = await cur.getFileHandle(leaf, { create: true });
-                            const writable = await outFile.createWritable();
-                            await writable.write(await file.arrayBuffer());
-                            await writable.close();
-                        }
-                        resolve(destName);
-                    } catch (err) {
-                        reject(err);
-                    }
-                });
-                input.click();
-            });
-        }
-
         window.__DL_BOOT__ = {
             setStatus: setBootStatus,
             markReady: hideBootScreen,
             showError: showBootError,
-            importHostDirectoryToOpfs,
         };
 
         async function bootstrap() {

@@ -331,17 +331,23 @@ impl Host {
         self.guest.poll_probe()
     }
 
+    pub(crate) fn list_home_dirs(
+        &self,
+        rel_path: &str,
+    ) -> wasm_linux::WasmReplyFuture<Vec<String>> {
+        self.guest.list_home_dirs(rel_path)
+    }
+
+    pub(crate) fn create_home_dir(&self, rel_path: &str) -> wasm_linux::WasmReplyFuture<()> {
+        self.guest.create_home_dir(rel_path)
+    }
+
     fn folder(kernel: &Kernel, id: u64) -> Result<PathBuf> {
         let project = kernel
             .projects
             .get(&id)
             .context("Terminal project is unavailable")?;
-        let name = project.folder.trim();
-        ensure!(
-            !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains(".."),
-            "Host filesystem project folders are unavailable in the browser terminal"
-        );
-        Ok(PathBuf::from(name))
+        wasm_linux::validate_workspace_spec(&project.folder).map(PathBuf::from)
     }
 
     fn bound_directory(&self, id: [u8; 16]) -> Result<PathBuf> {

@@ -480,6 +480,53 @@ fn read_i32_le(bytes: &[u8]) -> Option<i32> {
 // Worker Bridge & Startup Probe State Machine
 // ============================================================================
 
+pub struct WasmReplyFuture<T>(Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>);
+
+impl<T> WasmReplyFuture<T> {
+    fn pending() -> (
+        Self,
+        Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>,
+    ) {
+        let slot = Arc::new(Mutex::new((None, None)));
+        (Self(Arc::clone(&slot)), slot)
+    }
+
+    fn failed(err: anyhow::Error) -> Self {
+        Self(Arc::new(Mutex::new((Some(Err(err)), None))))
+    }
+}
+
+impl<T> std::future::Future for WasmReplyFuture<T> {
+    type Output = Result<T>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = guard.0.take() {
+            std::task::Poll::Ready(value)
+        } else {
+            guard.1 = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    }
+}
+
+fn resolve_waiter<T>(
+    waiter: Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>,
+    result: Result<T>,
+) {
+    let waker = {
+        let mut guard = waiter.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Some(result);
+        guard.1.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
 enum OutboundWorkerMsg {
     Boot {
         boot_epoch: u64,
@@ -495,6 +542,16 @@ enum OutboundWorkerMsg {
         req_id: u64,
         workspace_dir: String,
         rel_path: String,
+    },
+    ListHomeDirs {
+        req_id: u64,
+        rel_path: String,
+        opfs_root_dir: String,
+    },
+    CreateHomeDir {
+        req_id: u64,
+        rel_path: String,
+        opfs_root_dir: String,
     },
     GuestFrame {
         boot_epoch: u64,
@@ -599,8 +656,9 @@ struct ArchivedEntry {
     log: Arc<Mutex<HandleLog>>,
 }
 
+type ReplyWaiter<T> = Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>;
+
 struct SharedVmState {
-    #[allow(dead_code)]
     options: WasmTerminalOptions,
     boot_epoch: u64,
     state: WasmGuestState,
@@ -615,6 +673,8 @@ struct SharedVmState {
     wire_to_session: BTreeMap<(u64, u32), String>,
     archives: BTreeMap<String, ArchivedEntry>,
     tool_ports: BTreeMap<(u64, String), mpsc::Sender<String>>,
+    home_list_waiters: BTreeMap<u64, ReplyWaiter<Vec<String>>>,
+    home_mkdir_waiters: BTreeMap<u64, ReplyWaiter<()>>,
     outbound: VecDeque<OutboundWorkerMsg>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -773,6 +833,8 @@ impl Guest {
             wire_to_session: BTreeMap::new(),
             archives: BTreeMap::new(),
             tool_ports: BTreeMap::new(),
+            home_list_waiters: BTreeMap::new(),
+            home_mkdir_waiters: BTreeMap::new(),
             outbound: VecDeque::new(),
             wake: None,
         };
@@ -786,6 +848,60 @@ impl Guest {
         flush_outbound(runtime_id, &shared);
 
         Ok(Self { runtime_id, shared })
+    }
+
+    /// List subdirectories under `/root/<rel_path>` inside the `v86` Linux VM (or OPFS `linux-home/`).
+    pub fn list_home_dirs(&self, rel_path: &str) -> WasmReplyFuture<Vec<String>> {
+        let Ok(clean) = normalize_home_subpath(rel_path, false) else {
+            return WasmReplyFuture::failed(anyhow::anyhow!("Invalid guest directory"));
+        };
+        let (future, waiter) = WasmReplyFuture::pending();
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.state, WasmGuestState::Unavailable(_)) {
+                return WasmReplyFuture::failed(anyhow::anyhow!(
+                    "WASM Linux VM Worker is unavailable"
+                ));
+            }
+            guard.next_req_id += 1;
+            let req_id = guard.next_req_id;
+            let opfs_root_dir = guard.options.opfs_root_dir.clone();
+            guard.home_list_waiters.insert(req_id, waiter);
+            guard.outbound.push_back(OutboundWorkerMsg::ListHomeDirs {
+                req_id,
+                rel_path: clean,
+                opfs_root_dir,
+            });
+        }
+        flush_outbound(self.runtime_id, &self.shared);
+        future
+    }
+
+    /// Create a directory at `/root/<rel_path>` inside the `v86` Linux VM (and persist to OPFS `linux-home/`).
+    pub fn create_home_dir(&self, rel_path: &str) -> WasmReplyFuture<()> {
+        let Ok(clean) = normalize_home_subpath(rel_path, true) else {
+            return WasmReplyFuture::failed(anyhow::anyhow!("Invalid directory name"));
+        };
+        let (future, waiter) = WasmReplyFuture::pending();
+        {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.state, WasmGuestState::Unavailable(_)) {
+                return WasmReplyFuture::failed(anyhow::anyhow!(
+                    "WASM Linux VM Worker is unavailable"
+                ));
+            }
+            guard.next_req_id += 1;
+            let req_id = guard.next_req_id;
+            let opfs_root_dir = guard.options.opfs_root_dir.clone();
+            guard.home_mkdir_waiters.insert(req_id, waiter);
+            guard.outbound.push_back(OutboundWorkerMsg::CreateHomeDir {
+                req_id,
+                rel_path: clean,
+                opfs_root_dir,
+            });
+        }
+        flush_outbound(self.runtime_id, &self.shared);
+        future
     }
 
     /// Register a host wake callback fired whenever guest output, exit status,
@@ -889,8 +1005,9 @@ impl Guest {
         })
     }
 
-    /// Resolve a user/model `workdir` against `/workspace` (`DL.Terminal.selectWorkdir`).
-    pub fn resolve_workdir(workdir: Option<&str>) -> Result<String> {
+    /// Resolve a user/model `workdir` against `/workspace` (or the bound `/root/...` path)
+    /// (`DL.Terminal.selectWorkdir`).
+    pub fn resolve_workdir(workspace_spec: &str, workdir: Option<&str>) -> Result<String> {
         let Some(raw) = workdir.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(WASM_WORKSPACE_MOUNT.to_owned());
         };
@@ -903,9 +1020,22 @@ impl Guest {
             bail!("Ambiguous drive-qualified working directory is not valid in WASM Linux");
         }
 
+        let is_guest_home_ws = workspace_spec == GUEST_HOME || workspace_spec.starts_with("/root/");
         let relative_part = if raw == WASM_WORKSPACE_MOUNT {
             ""
         } else if let Some(rest) = raw.strip_prefix("/workspace/") {
+            rest
+        } else if is_guest_home_ws && raw == workspace_spec {
+            ""
+        } else if workspace_spec == GUEST_HOME
+            && let Some(rest) = raw.strip_prefix("/root/")
+        {
+            rest
+        } else if is_guest_home_ws
+            && let Some(rest) = raw
+                .strip_prefix(workspace_spec)
+                .and_then(|s| s.strip_prefix('/'))
+        {
             rest
         } else if raw.starts_with('/') {
             bail!("Use /workspace or a relative working directory");
@@ -950,13 +1080,8 @@ impl Guest {
             !command.is_empty() && command.len() <= MAX_COMMAND_BYTES && !command.contains('\0'),
             "Terminal command is empty, too long or contains NUL"
         );
-        ensure!(
-            !workspace_dir.is_empty()
-                && !workspace_dir.contains('/')
-                && !workspace_dir.contains(".."),
-            "Invalid Session workspace directory identifier"
-        );
-        let guest_cwd = Self::resolve_workdir(workdir)?;
+        let workspace_spec = validate_workspace_spec(workspace_dir)?;
+        let guest_cwd = Self::resolve_workdir(&workspace_spec, workdir)?;
         let until = deadline_from_ms(yield_time_ms);
 
         let mut argv = vec!["/dl-bin/bash".to_owned()];
@@ -1021,13 +1146,13 @@ impl Guest {
             }
 
             let boot_epoch = guard.boot_epoch;
-            if guard.active_workspace.as_deref() != Some(workspace_dir) {
+            if guard.active_workspace.as_deref() != Some(workspace_spec.as_str()) {
                 // Switching `/workspace` mount in the shared guest fences any
                 // still-live handles that were bound to the prior workspace directory.
-                fence_locked(&mut guard, |_, _, ws| ws == workspace_dir);
+                fence_locked(&mut guard, |_, _, ws| ws == workspace_spec);
                 guard.next_req_id += 1;
                 let req_id = guard.next_req_id;
-                guard.active_workspace = Some(workspace_dir.to_owned());
+                guard.active_workspace = Some(workspace_spec.clone());
                 guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                     boot_epoch,
                     frame: encode_sync_fs_frame(req_id as u32),
@@ -1037,7 +1162,7 @@ impl Guest {
                     .push_back(OutboundWorkerMsg::SwitchWorkspace {
                         boot_epoch,
                         req_id,
-                        workspace_dir: workspace_dir.to_owned(),
+                        workspace_dir: workspace_spec.clone(),
                     });
             }
 
@@ -1083,7 +1208,7 @@ impl Guest {
                 tty,
                 next_input_seq: 1,
                 launched_by: request.clone(),
-                workspace_key: workspace_dir.to_owned(),
+                workspace_key: workspace_spec,
                 output_id,
                 revoked: false,
                 model_cursor: 0,
@@ -1446,6 +1571,65 @@ fn fence_locked(guard: &mut SharedVmState, keep: impl Fn(Owner, &Request, &str) 
     }
 }
 
+fn normalize_home_subpath(raw_rel: &str, require_non_empty: bool) -> Result<String> {
+    let trimmed = raw_rel.trim();
+    ensure!(
+        !trimmed.contains('\\') && !trimmed.contains('\0') && !trimmed.contains(':'),
+        "Invalid guest directory"
+    );
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        ensure!(seg != "." && seg != "..", "Invalid guest directory");
+        parts.push(seg);
+    }
+    ensure!(
+        !require_non_empty || !parts.is_empty(),
+        "Invalid directory name"
+    );
+    Ok(parts.join("/"))
+}
+
+pub(crate) fn validate_workspace_spec(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && !trimmed.contains('\0')
+            && !trimmed.contains('\\')
+            && !trimmed.contains(':'),
+        "Host filesystem project folders are unavailable in the browser terminal"
+    );
+    if trimmed == GUEST_HOME {
+        return Ok(GUEST_HOME.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("/root/") {
+        let mut segments = Vec::new();
+        for seg in rest.split('/') {
+            ensure!(
+                !seg.is_empty() && seg != "." && seg != "..",
+                "Host filesystem project folders are unavailable in the browser terminal"
+            );
+            segments.push(seg);
+        }
+        ensure!(
+            !segments.is_empty(),
+            "Host filesystem project folders are unavailable in the browser terminal"
+        );
+        return Ok(format!("/root/{}", segments.join("/")));
+    }
+    ensure!(
+        !trimmed.starts_with('/')
+            && !trimmed.contains('/')
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.contains(".."),
+        "Host filesystem project folders are unavailable in the browser terminal"
+    );
+    Ok(trimmed.to_owned())
+}
+
 fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     let reason = reason.into();
     web_sys::console::warn_1(&JsValue::from_str(&format!("[dl-wasm-linux] {reason}")));
@@ -1457,6 +1641,12 @@ fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     guard.boot_epoch = guard.boot_epoch.saturating_add(1);
     guard.tool_ports.retain(|(epoch, _), _| *epoch != old_epoch);
     guard.wire_to_session.clear();
+    for (_, waiter) in std::mem::take(&mut guard.home_list_waiters) {
+        resolve_waiter(waiter, Err(anyhow::anyhow!("WASM Linux VM Worker stopped")));
+    }
+    for (_, waiter) in std::mem::take(&mut guard.home_mkdir_waiters) {
+        resolve_waiter(waiter, Err(anyhow::anyhow!("WASM Linux VM Worker stopped")));
+    }
 
     for entry in guard.handles.values() {
         let mut log = entry.log.lock().unwrap_or_else(|e| e.into_inner());
@@ -1483,6 +1673,61 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_default();
+    if msg_type == "home_dirs" || msg_type == "home_dir_created" {
+        let req_id = js_sys::Reflect::get(data, &JsValue::from_str("reqId"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .map(|n| n as u64)
+            .unwrap_or(0);
+        let ok = js_sys::Reflect::get(data, &JsValue::from_str("ok"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let err_msg = js_sys::Reflect::get(data, &JsValue::from_str("error"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_else(|| "Guest filesystem request failed".into());
+        if msg_type == "home_dirs" {
+            let waiter = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .home_list_waiters
+                .remove(&req_id);
+            if let Some(waiter) = waiter {
+                let result = if ok {
+                    let dirs = js_sys::Reflect::get(data, &JsValue::from_str("dirs"))
+                        .ok()
+                        .filter(|v| js_sys::Array::is_array(v))
+                        .map(|v| {
+                            js_sys::Array::from(&v)
+                                .iter()
+                                .filter_map(|item| item.as_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    Ok(dirs)
+                } else {
+                    Err(anyhow::anyhow!(err_msg))
+                };
+                resolve_waiter(waiter, result);
+            }
+        } else {
+            let waiter = shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .home_mkdir_waiters
+                .remove(&req_id);
+            if let Some(waiter) = waiter {
+                let result = if ok {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(err_msg))
+                };
+                resolve_waiter(waiter, result);
+            }
+        }
+        return;
+    }
     let msg_epoch = js_sys::Reflect::get(data, &JsValue::from_str("bootEpoch"))
         .ok()
         .and_then(|v| v.as_f64())
@@ -2055,6 +2300,36 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "reqId", req_id);
                     set_str(&msg, "workspaceDir", &workspace_dir);
                     set_str(&msg, "relPath", &rel_path);
+                    let _ = js.worker.post_message(&msg);
+                }
+                OutboundWorkerMsg::ListHomeDirs {
+                    req_id,
+                    rel_path,
+                    opfs_root_dir,
+                } => {
+                    let Some(js) = workers.get(&runtime_id) else {
+                        continue;
+                    };
+                    let msg = js_sys::Object::new();
+                    set_str(&msg, "op", "list_home_dirs");
+                    set_u64(&msg, "reqId", req_id);
+                    set_str(&msg, "relPath", &rel_path);
+                    set_str(&msg, "opfsRootDir", &opfs_root_dir);
+                    let _ = js.worker.post_message(&msg);
+                }
+                OutboundWorkerMsg::CreateHomeDir {
+                    req_id,
+                    rel_path,
+                    opfs_root_dir,
+                } => {
+                    let Some(js) = workers.get(&runtime_id) else {
+                        continue;
+                    };
+                    let msg = js_sys::Object::new();
+                    set_str(&msg, "op", "create_home_dir");
+                    set_u64(&msg, "reqId", req_id);
+                    set_str(&msg, "relPath", &rel_path);
+                    set_str(&msg, "opfsRootDir", &opfs_root_dir);
                     let _ = js.worker.post_message(&msg);
                 }
                 OutboundWorkerMsg::GuestFrame { boot_epoch, frame } => {

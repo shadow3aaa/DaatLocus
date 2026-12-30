@@ -591,6 +591,32 @@ impl Backend {
         self.store.terminal.as_ref().map(terminal::Host::wasm_state)
     }
 
+    #[cfg(target_family = "wasm")]
+    pub fn wasm_list_home_dirs(
+        &self,
+        rel_path: &str,
+    ) -> Result<terminal::wasm_linux::WasmReplyFuture<Vec<String>>> {
+        let host = self
+            .store
+            .terminal
+            .as_ref()
+            .context("WASM Linux terminal runtime is not configured")?;
+        Ok(host.list_home_dirs(rel_path))
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn wasm_create_home_dir(
+        &self,
+        rel_path: &str,
+    ) -> Result<terminal::wasm_linux::WasmReplyFuture<()>> {
+        let host = self
+            .store
+            .terminal
+            .as_ref()
+            .context("WASM Linux terminal runtime is not configured")?;
+        Ok(host.create_home_dir(rel_path))
+    }
+
     pub fn terminal_available(&self) -> bool {
         self.store.terminal_available()
     }

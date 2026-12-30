@@ -51,6 +51,7 @@ folder-tree-name = 文件夹名称
 folder-tree-create = 创建
 folder-tree-create-failed = 无法创建文件夹，请检查名称是否已被占用
 folder-tree-select = 在此新建会话
+folder-tree-select-project = 选择此文件夹
 drawer-new-project-session = 在「{ $name }」中新建会话
 drawer-folder-encoding = 无法用 Unicode 表示此文件夹路径，请选择其他文件夹。
 drawer-create-options = 更多新建选项
