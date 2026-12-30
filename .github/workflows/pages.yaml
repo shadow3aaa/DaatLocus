@@ -29,6 +29,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
       - uses: Swatinem/rust-cache@v2
       - name: Install wasm-bindgen-cli, Binaryen, and Zstandard
         shell: bash
@@ -52,10 +55,28 @@ jobs:
           fi
       - name: Build DaatLocus Web bundle and warm v86 Linux snapshot
         run: python3 dl-app/web/prepare.py --build-wasm
+      - name: Assemble combined landing site (/) and Web client (/app/)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SITE_SRC="$RUNNER_TEMP/daat-locus-site"
+          rm -rf "$SITE_SRC"
+          git clone --depth=1 https://github.com/shadow3aaa/daat-locus-site.git "$SITE_SRC"
+          (cd "$SITE_SRC" && bun install --frozen-lockfile && bun run build)
+          PAGES_ROOT="target/web-runtime/pages-root"
+          rm -rf "$PAGES_ROOT"
+          mkdir -p "$PAGES_ROOT"
+          cp -a "$SITE_SRC/dist/." "$PAGES_ROOT/"
+          rm -rf "$PAGES_ROOT/app"
+          cp -a target/web-runtime/site "$PAGES_ROOT/app"
+          touch "$PAGES_ROOT/.nojekyll"
+          test -f "$PAGES_ROOT/index.html"
+          test -f "$PAGES_ROOT/app/index.html"
+          test -f "$PAGES_ROOT/app/pkg/dl_app_lib_bg.wasm"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: target/web-runtime/site
+          path: target/web-runtime/pages-root
 
   deploy:
     needs: build
