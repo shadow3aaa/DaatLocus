@@ -61,7 +61,8 @@ pub const DEFAULT_WAIT_MS: u64 = 1000;
 /// `DL.Terminal.maxWaitMillis`
 pub const MAX_WAIT_MS: u64 = 5000;
 
-const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const PROBE_WORKSPACE_NAME: &str = "__dl_startup_probe__";
 const PROBE_WIRE_HANDLE: u32 = 1;
 const FIRST_USER_WIRE_HANDLE: u32 = 2;
@@ -755,7 +756,7 @@ impl Guest {
     pub fn start(options: WasmTerminalOptions) -> Result<Self> {
         let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let boot_epoch = 1_u64;
-        let deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
+        let deadline = Instant::now() + VM_BOOT_TIMEOUT;
 
         let mut shared_state = SharedVmState {
             options: options.clone(),
@@ -805,10 +806,11 @@ impl Guest {
 
     pub fn probe_pending(&self) -> bool {
         let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(
-            guard.state,
-            WasmGuestState::Booting | WasmGuestState::Probing
-        )
+        guard.state_dirty
+            || matches!(
+                guard.state,
+                WasmGuestState::Booting | WasmGuestState::Probing
+            )
     }
 
     pub fn status(&self) -> WasmGuestState {
@@ -1446,6 +1448,7 @@ fn fence_locked(guard: &mut SharedVmState, keep: impl Fn(Owner, &Request, &str) 
 
 fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     let reason = reason.into();
+    web_sys::console::warn_1(&JsValue::from_str(&format!("[dl-wasm-linux] {reason}")));
     guard.state = WasmGuestState::Unavailable(reason.clone());
     guard.probe = ProbePhase::Settled;
     guard.state_dirty = true;
@@ -1501,12 +1504,13 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                         .ok()
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
-                if let ProbePhase::AwaitingVmLoad { deadline } = guard.probe {
+                if matches!(guard.probe, ProbePhase::AwaitingVmLoad { .. }) {
+                    let probe_deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
                     let ping_nonce = random_u32_nonzero();
                     guard.state = WasmGuestState::Probing;
                     guard.state_dirty = true;
                     guard.probe = ProbePhase::AwaitingPingAck {
-                        deadline,
+                        deadline: probe_deadline,
                         ping_nonce,
                         snapshot_restored,
                     };

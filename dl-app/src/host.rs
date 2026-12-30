@@ -617,6 +617,24 @@ pub(crate) fn with_backend<T>(f: impl FnOnce(&mut Backend) -> Result<T>) -> Resu
     .context("Workspace unavailable")?
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn restart_wasm_terminal() -> Result<()> {
+    tessera_ui::with_plugin::<LocalApp, _>(|app| {
+        let mut backend = app
+            .backend
+            .as_ref()
+            .context("Backend unavailable")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Backend unavailable"))?;
+        backend.configure_wasm_terminal(wasm_terminal_options())?;
+        app.conversation.send_modify(|rev| {
+            rev.terminal = rev.terminal.wrapping_add(1);
+        });
+        Ok(())
+    })
+    .context("Workspace unavailable")?
+}
+
 pub(crate) fn submit_message(core: dl_backend::Actor, body: dl_backend::Body) -> Result<u64> {
     let (backend, updates) =
         tessera_ui::with_plugin::<LocalApp, _>(|app| (app.backend.clone(), app.updates.clone()))

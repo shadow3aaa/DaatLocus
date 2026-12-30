@@ -599,6 +599,14 @@ pub(crate) fn composer(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum TerminalUiState {
+    Ready,
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    Starting,
+    Unavailable(Option<String>),
+}
+
 /// Select the terminal command-review mode for this session.
 #[tessera]
 fn permission_menu(model: Model<ComposerModel>, core: Actor) {
@@ -619,7 +627,7 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             {
                 last_messages = Some(rev.messages);
                 last_terminal = Some(rev.terminal);
-                status.set_if_changed((mode, backend.terminal_available()));
+                status.set_if_changed((mode, terminal_ui_state(&backend)));
             }
             if updates.changed().await.is_err() {
                 break;
@@ -628,7 +636,13 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
     });
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
-    let (active, available) = status.get();
+    let (active, ui_state) = status.get();
+    let available = matches!(ui_state, TerminalUiState::Ready);
+    let starting = matches!(ui_state, TerminalUiState::Starting);
+    let unavailable_reason = match ui_state {
+        TerminalUiState::Unavailable(reason) => reason,
+        TerminalUiState::Ready | TerminalUiState::Starting => None,
+    };
     let choose =
         CallbackWith::new(
             move |next| match with_backend(|b| b.set_terminal_mode(core, next)) {
@@ -647,7 +661,7 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             icon_button()
                 .standard()
                 .round()
-                .icon(if available {
+                .icon(if available || starting {
                     terminal_mode_icon(active)
                 } else {
                     tessera_components::md3::material_icons::outlined::WARNING_SVG.into()
@@ -656,7 +670,9 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
                     anchor.set_if_changed(c);
                 }))
                 .accessibility_label(I18N.text("terminal-mode-title"))
-                .accessibility_description(I18N.text(if !available {
+                .accessibility_description(I18N.text(if starting {
+                    "terminal-mode-starting"
+                } else if !available {
                     "terminal-mode-disabled"
                 } else {
                     match active {
@@ -668,11 +684,34 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
                 .on_click(move || menu.with_mut(MenuController::toggle));
         })
         .menu_content(move |scope| {
-            if !available {
+            if starting {
+                menu_item()
+                    .menu(scope)
+                    .label(I18N.text("terminal-mode-starting"))
+                    .enabled(false);
+            } else if !available {
                 menu_item()
                     .menu(scope)
                     .label(I18N.text("terminal-mode-unavailable"))
+                    .supporting_text_optional(unavailable_reason.clone())
                     .enabled(false);
+                if cfg!(target_family = "wasm") {
+                    menu_item()
+                        .menu(scope)
+                        .label(I18N.text("terminal-mode-retry"))
+                        .on_click(move || {
+                            menu.with_mut(MenuController::close);
+                            match restart_terminal() {
+                                Ok(()) => {
+                                    status.set_if_changed(read_terminal_mode(core));
+                                    edit(model, core, |d| d.error = None);
+                                }
+                                Err(error) => {
+                                    edit(model, core, |d| d.error = Some(error.to_string()));
+                                }
+                            }
+                        });
+                }
             }
             for (mode, label, description) in [
                 (
@@ -713,7 +752,40 @@ fn terminal_mode_icon(mode: TerminalMode) -> Painter {
     .into()
 }
 
-fn read_terminal_mode(core: Actor) -> (TerminalMode, bool) {
-    with_backend(|b| Ok((b.terminal_mode(core)?, b.terminal_available())))
-        .unwrap_or((TerminalMode::Automatic, false))
+fn terminal_ui_state(backend: &dl_backend::Backend) -> TerminalUiState {
+    if backend.terminal_available() {
+        return TerminalUiState::Ready;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        match backend.wasm_terminal_state() {
+            Some(dl_backend::WasmGuestState::Booting | dl_backend::WasmGuestState::Probing) => {
+                TerminalUiState::Starting
+            }
+            Some(dl_backend::WasmGuestState::Unavailable(reason)) => {
+                TerminalUiState::Unavailable((!reason.is_empty()).then_some(reason))
+            }
+            _ => TerminalUiState::Unavailable(None),
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        TerminalUiState::Unavailable(None)
+    }
+}
+
+fn read_terminal_mode(core: Actor) -> (TerminalMode, TerminalUiState) {
+    with_backend(|b| Ok((b.terminal_mode(core)?, terminal_ui_state(b))))
+        .unwrap_or((TerminalMode::Automatic, TerminalUiState::Unavailable(None)))
+}
+
+fn restart_terminal() -> anyhow::Result<()> {
+    #[cfg(target_family = "wasm")]
+    {
+        crate::host::restart_wasm_terminal()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Ok(())
+    }
 }

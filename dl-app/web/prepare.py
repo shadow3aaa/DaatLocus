@@ -301,6 +301,7 @@ class Flat9pBuilder:
     def __init__(self, flat_dir: Path) -> None:
         self.flat_dir = flat_dir
         self.flat_dir.mkdir(parents=True, exist_ok=True)
+        self.zstd_bin = shutil.which("zstd")
         self.total_size = 0
         self.tree: dict[str, dict] = {
             "": {"type": "dir", "mode": stat.S_IFDIR | 0o755, "children": {}}
@@ -328,10 +329,35 @@ class Flat9pBuilder:
         leaf = parts.pop()
         parent = self.ensure_dir("/".join(parts))
         digest = sha256(payload).hexdigest()[:HASH_LENGTH]
-        chunk_name = f"{digest}.bin"
-        chunk_path = self.flat_dir / chunk_name
-        if not chunk_path.is_file():
-            chunk_path.write_bytes(payload)
+        if self.zstd_bin and len(payload) >= 4096:
+            chunk_name = f"{digest}.bin.zst"
+            chunk_path = self.flat_dir / chunk_name
+            if not chunk_path.is_file():
+                raw_tmp = self.flat_dir / f"{digest}.tmp"
+                try:
+                    raw_tmp.write_bytes(payload)
+                    subprocess.run(
+                        [
+                            self.zstd_bin,
+                            "-9",
+                            "-T0",
+                            "-q",
+                            "-f",
+                            str(raw_tmp),
+                            "-o",
+                            str(chunk_path),
+                        ],
+                        cwd=WORKSPACE,
+                        check=True,
+                    )
+                finally:
+                    if raw_tmp.exists():
+                        raw_tmp.unlink()
+        else:
+            chunk_name = f"{digest}.bin"
+            chunk_path = self.flat_dir / chunk_name
+            if not chunk_path.is_file():
+                chunk_path.write_bytes(payload)
         self.total_size += len(payload)
         parent["children"][leaf] = {
             "type": "file",

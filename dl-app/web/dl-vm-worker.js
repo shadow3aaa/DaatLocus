@@ -235,16 +235,25 @@ function resolve9pPath(fs, inodeId) {
     let guard = 0;
     while (cur > 0 && guard++ < 64) {
         let parentId = -1;
-        if (typeof fs.GetParent === "function") {
-            parentId = fs.GetParent(cur);
-        }
-        if (parentId < 0) {
-            const curInode = fs.inodes[cur];
-            if (curInode && curInode.direntries instanceof Map && curInode.direntries.has("..")) {
-                parentId = curInode.direntries.get("..");
+        const curInode = fs.inodes[cur];
+        if (
+            curInode &&
+            (curInode.mode & S_IFMT) === S_IFDIR &&
+            curInode.direntries instanceof Map &&
+            curInode.direntries.has("..")
+        ) {
+            parentId = curInode.direntries.get("..");
+        } else if (
+            typeof fs.GetParent === "function" &&
+            curInode &&
+            (curInode.mode & S_IFMT) === S_IFDIR
+        ) {
+            const candidate = fs.GetParent(cur);
+            if (typeof candidate === "number" && candidate >= 0) {
+                parentId = candidate;
             }
         }
-        if (parentId < 0) {
+        if (typeof parentId !== "number" || parentId < 0) {
             // Scan directory inodes to locate parent entry.
             for (let i = 0; i < fs.inodes.length; i++) {
                 const candidate = fs.inodes[i];
@@ -281,6 +290,26 @@ function resolve9pPath(fs, inodeId) {
     return "/" + segments.join("/");
 }
 
+async function readOpfsFileBytes(fileHandle) {
+    if (typeof fileHandle.createSyncAccessHandle === "function") {
+        try {
+            const sync = await fileHandle.createSyncAccessHandle();
+            try {
+                const sz = sync.getSize();
+                const bytes = new Uint8Array(sz);
+                if (sz > 0) sync.read(bytes, { at: 0 });
+                return bytes;
+            } finally {
+                sync.close();
+            }
+        } catch (_) {
+            // Fall through to async `getFile()` when exclusive sync lock is unavailable.
+        }
+    }
+    const file = await fileHandle.getFile();
+    return new Uint8Array(await file.arrayBuffer());
+}
+
 async function hydrate9pFromOpfsDir(fs, mountPrefix, dirHandle) {
     if (!dirHandle || typeof dirHandle.entries !== "function") return;
     suppressOpfsMirror = true;
@@ -292,20 +321,7 @@ async function hydrate9pFromOpfsDir(fs, mountPrefix, dirHandle) {
                 ensure9pDir(fs, childVirtualPath);
                 await hydrate9pFromOpfsDir(fs, childVirtualPath, handle);
             } else if (handle.kind === "file") {
-                let bytes;
-                if (typeof handle.createSyncAccessHandle === "function") {
-                    const sync = await handle.createSyncAccessHandle();
-                    try {
-                        const sz = sync.getSize();
-                        bytes = new Uint8Array(sz);
-                        if (sz > 0) sync.read(bytes, { at: 0 });
-                    } finally {
-                        sync.close();
-                    }
-                } else {
-                    const file = await handle.getFile();
-                    bytes = new Uint8Array(await file.arrayBuffer());
-                }
+                const bytes = await readOpfsFileBytes(handle);
                 write9pBinaryFile(fs, childVirtualPath, bytes, 0o644);
             }
         }
@@ -314,10 +330,19 @@ async function hydrate9pFromOpfsDir(fs, mountPrefix, dirHandle) {
     }
 }
 
+const unsyncedOpfsPaths = new Set();
+
+function opfsDirtyKey(rootHandle, relPath) {
+    const scope = rootHandle === opfsLinuxHome ? "root" : (activeWorkspaceName || "");
+    return `${scope}:${relPath}`;
+}
+
 async function persistOpfsFile(rootHandle, relPath, uint8Data) {
     if (!rootHandle) return;
     const parts = relPath.split("/").filter(Boolean);
     if (parts.length === 0) return;
+    const normRel = parts.join("/");
+    const dirtyKey = opfsDirtyKey(rootHandle, normRel);
     const leaf = parts.pop();
     let dir = rootHandle;
     for (const seg of parts) {
@@ -325,16 +350,39 @@ async function persistOpfsFile(rootHandle, relPath, uint8Data) {
         dir = await dir.getDirectoryHandle(seg, { create: true });
     }
     const fileHandle = await dir.getFileHandle(leaf, { create: true });
-    const sync = await fileHandle.createSyncAccessHandle();
-    try {
-        sync.truncate(0);
-        if (uint8Data.byteLength > 0) {
-            sync.write(uint8Data, { at: 0 });
+    if (typeof fileHandle.createSyncAccessHandle === "function") {
+        try {
+            const sync = await fileHandle.createSyncAccessHandle();
+            try {
+                sync.truncate(0);
+                if (uint8Data.byteLength > 0) {
+                    sync.write(uint8Data, { at: 0 });
+                }
+                sync.flush();
+            } finally {
+                sync.close();
+            }
+            unsyncedOpfsPaths.delete(dirtyKey);
+            return;
+        } catch (_) {
+            // Fall through to `createWritable()` if another tab holds an exclusive lock.
         }
-        sync.flush();
-    } finally {
-        sync.close();
     }
+    if (typeof fileHandle.createWritable === "function") {
+        try {
+            const writable = await fileHandle.createWritable();
+            try {
+                await writable.write(uint8Data);
+            } finally {
+                await writable.close();
+            }
+            unsyncedOpfsPaths.delete(dirtyKey);
+            return;
+        } catch (_) {
+            // Fall back to live in-memory `fs9p` state when OPFS is unwritable.
+        }
+    }
+    unsyncedOpfsPaths.add(dirtyKey);
 }
 
 async function persistOpfsDir(rootHandle, relPath) {
@@ -351,6 +399,7 @@ async function removeOpfsEntry(rootHandle, relPath) {
     if (!rootHandle) return;
     const parts = relPath.split("/").filter(Boolean);
     if (parts.length === 0) return;
+    unsyncedOpfsPaths.delete(opfsDirtyKey(rootHandle, parts.join("/")));
     const leaf = parts.pop();
     let dir = rootHandle;
     try {
@@ -427,14 +476,42 @@ function on9pInodeMutated(fs, inodeId) {
     }
 }
 
+function install9pStorageDedup(fs) {
+    if (!fs || !fs.storage || fs.storage.__dlDeduped || typeof fs.storage.load_from_server !== "function") {
+        return;
+    }
+    fs.storage.__dlDeduped = true;
+    const origLoadFromServer = fs.storage.load_from_server.bind(fs.storage);
+    const inflight = new Map();
+    fs.storage.load_from_server = function (name, size) {
+        const key = String(name);
+        if (inflight.has(key)) {
+            return inflight.get(key);
+        }
+        const promise = Promise.resolve()
+            .then(() => origLoadFromServer(name, size))
+            .finally(() => {
+                inflight.delete(key);
+            });
+        inflight.set(key, promise);
+        return promise;
+    };
+    // `v86` calls `storage.uncache(sha256sum)` on every `CloseInode`, which would
+    // re-fetch immutable `rootfs-flat` chunks (`dl-bash`, `busybox`, `ld-musl`) repeatedly.
+    // Modified files shadow the base chunk in `fs.inodedata[inodeId]` (`status = 0`).
+    if (typeof fs.storage.uncache === "function") {
+        fs.storage.uncache = function () {};
+    }
+}
+
 function install9pInterceptors(fs) {
     if (!fs || fs.__dlHooked) return;
     fs.__dlHooked = true;
 
     if (typeof fs.Write === "function") {
         const origWrite = fs.Write.bind(fs);
-        fs.Write = function (id, offset, count, buffer) {
-            const res = origWrite(id, offset, count, buffer);
+        fs.Write = async function (id, offset, count, buffer) {
+            const res = await origWrite(id, offset, count, buffer);
             on9pInodeMutated(fs, id);
             return res;
         };
@@ -442,8 +519,8 @@ function install9pInterceptors(fs) {
 
     if (typeof fs.ChangeSize === "function") {
         const origChangeSize = fs.ChangeSize.bind(fs);
-        fs.ChangeSize = function (id, newSize) {
-            const res = origChangeSize(id, newSize);
+        fs.ChangeSize = async function (id, newSize) {
+            const res = await origChangeSize(id, newSize);
             on9pInodeMutated(fs, id);
             return res;
         };
@@ -686,7 +763,7 @@ async function handleBoot(msg) {
     let initialState = null;
     if (cfg.vmstateUrl) {
         const rawState = await fetchBinaryAsset(cfg.vmstateUrl);
-        initialState = await decompressSnapshotIfNeeded(rawState, cfg.fzstdUrl);
+        initialState = await decompressSnapshotIfNeeded(rawState, cfg.fzstdUrl || cfg.fzstdJsUrl);
     }
 
     const v86Options = {
@@ -739,7 +816,7 @@ async function handleBoot(msg) {
                 settled = true;
                 reject(new Error("v86 emulator initialization timed out"));
             }
-        }, 20000);
+        }, 120000);
 
         instance.add_listener("emulator-loaded", () => {
             if (!settled) {
@@ -758,6 +835,7 @@ async function handleBoot(msg) {
     });
 
     if (instance.fs9p) {
+        install9pStorageDedup(instance.fs9p);
         install9pInterceptors(instance.fs9p);
         await populateDlBinIfNeeded(instance.fs9p, cfg.dlBashUrl);
         if (opfsLinuxHome) {
@@ -833,8 +911,14 @@ async function handleReadWorkspaceFile(msg) {
     await opfsSyncQueue;
     const wsName = String(msg.workspaceDir || activeWorkspaceName || "default");
     const relPath = String(msg.relPath || "").replace(/^\/+/, "");
+    const normRel = relPath.split("/").filter(Boolean).join("/");
+    const skipOpfs =
+        wsName === activeWorkspaceName &&
+        emulator &&
+        emulator.fs9p &&
+        unsyncedOpfsPaths.has(`${wsName}:${normRel}`);
 
-    if (opfsWorkspacesRoot) {
+    if (opfsWorkspacesRoot && !skipOpfs) {
         try {
             const wsDir = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: false });
             const parts = relPath.split("/").filter(Boolean);
@@ -844,16 +928,12 @@ async function handleReadWorkspaceFile(msg) {
                 dir = await dir.getDirectoryHandle(seg, { create: false });
             }
             const fileHandle = await dir.getFileHandle(leaf, { create: false });
-            const sync = await fileHandle.createSyncAccessHandle();
-            let buf;
-            try {
-                const sz = sync.getSize();
-                const arr = new Uint8Array(sz);
-                if (sz > 0) sync.read(arr, { at: 0 });
-                buf = arr.buffer;
-            } finally {
-                sync.close();
-            }
+            const rawBytes = await readOpfsFileBytes(fileHandle);
+            const arr =
+                rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength
+                    ? rawBytes
+                    : rawBytes.slice();
+            const buf = arr.buffer;
             self.postMessage(
                 {
                     type: "workspace_file",
