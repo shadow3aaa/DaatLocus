@@ -39,6 +39,13 @@ pub fn sleep_blocking(duration: Duration) {
     std::thread::sleep(duration);
 }
 
+/// Async sleep wrapper matching the `wasm` signature on native targets.
+#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)]
+pub async fn sleep_async(duration: Duration) {
+    std::thread::sleep(duration);
+}
+
 /// Non-blocking browser/Worker `setTimeout` sleep on `wasm` targets.
 ///
 /// Works identically in both `Window` and `DedicatedWorkerGlobalScope`

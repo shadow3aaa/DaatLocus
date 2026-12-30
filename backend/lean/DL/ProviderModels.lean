@@ -1,4 +1,5 @@
 import DL.ModelDiscovery
+import DL.ProviderNetwork
 
 namespace DL.Runtime.ProviderModels
 
@@ -478,7 +479,8 @@ def reservedHeaders : List String :=
   ["authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key",
    "cookie", "host", "connection", "proxy-connection", "content-type", "content-length",
    "content-encoding", "transfer-encoding", "expect", "trailer", "upgrade", "te", "accept",
-   "anthropic-version", ProviderAuth.codexAccountHeaderName]
+   "anthropic-version", ProviderAuth.codexAccountHeaderName,
+   ProviderNetwork.forwardedUserAgentHeader]
 
 def reservedBody : List String :=
   ["model", "messages", "input", "stream", "stream_options", "tools", "tool_choice",
@@ -746,6 +748,9 @@ structure Contract : Prop where
   codexAccountHeaderReserved : ∀ openCode settings name value,
     (name, value) ∈ settings.headers → name.toLower = ProviderAuth.codexAccountHeaderName →
     extensionsAllowed openCode settings = false
+  forwardedUserAgentReserved : ∀ openCode settings name value,
+    (name, value) ∈ settings.headers → name.toLower = ProviderNetwork.forwardedUserAgentHeader →
+    extensionsAllowed openCode settings = false
   noUnofferedTerminalGuidance : ∀ connectedOffered, workerTerminalGuidance false connectedOffered = ""
   bashGuidanceWithoutConnectors : workerTerminalGuidance true false = bashGuidance
   noUnofferedBrowserGuidance : workerBrowserGuidance false = ""
@@ -884,6 +889,13 @@ theorem verified : Contract := by
     cases kind <;> native_decide
   · intros; rfl
   · exact ⟨rfl, rfl⟩
+  · intro openCode settings name value member reserved
+    cases allowed : extensionsAllowed openCode settings with
+    | false => rfl
+    | true =>
+      simp only [extensionsAllowed, Bool.and_eq_true] at allowed
+      have header := List.all_eq_true.mp allowed.1.1 (name, value) member
+      simp [reserved, reservedHeaders] at header
   · intro openCode settings name value member reserved
     cases allowed : extensionsAllowed openCode settings with
     | false => rfl

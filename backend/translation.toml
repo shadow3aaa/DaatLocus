@@ -1,6 +1,6 @@
 # Hash from lean/: sorted DL/*.lean, DL.lean and lean-toolchain, each as
 # relative POSIX path + NUL + LF-normalized contents + NUL.
-source_sha256 = "4cdd06a4f7cc73268f36fdd8c7ecf0165b164db60019ecbef82d5044199babe3"
+source_sha256 = "0409bac4e740c4e36dec3f40918579e01c3c248003b837f78f6774a42246902c"
 contract = "DL.Runtime.verified"
 
 [modules]
@@ -119,7 +119,7 @@ contract = "DL.Runtime.verified"
 "src/peer_transport.rs" = ["Runtime.DeviceFederation.TransportPort", "Runtime.DeviceFederation.TransportAssumptions", "Runtime.DeviceFederation.acceptSeq", "Runtime.DeviceFederation.connectPeer", "Runtime.DeviceFederation.disconnectPeer"]
 "src/time_port.rs" = ["ProviderNetwork.TimeoutBudget", "Terminal.waitMillis"]
 "src/spawn_port.rs" = ["Runtime.ReactivationSpec"]
-"src/http_port.rs" = ["ProviderNetwork.TimeoutBudget", "AgentMcp.StreamableHttp.endpointAllowed", "AgentWebFetch.alias"]
+"src/http_port.rs" = ["ProviderNetwork.TimeoutBudget", "ProviderNetwork.forwardedUserAgentHeader", "ProviderNetwork.browserCorsRestrictedHosts", "ProviderNetwork.browserCorsRestrictedHost", "ProviderNetwork.selectBrowserRelay", "ProviderNetwork.rewriteBrowserUserAgent", "AgentMcp.StreamableHttp.endpointAllowed", "AgentWebFetch.alias"]
 "src/web_vfs.rs" = ["Storage.fresh", "Storage.load", "Storage.writes", "FrontendSettings.AtomicReplacement", "UserProfile.AtomicReplacement"]
 # The writer commits the current REST page and cursor together.
 "src/github.rs" = ["AgentGithub.NativeIngress.fixedBinding", "AgentGithub.NativeIngress.normalize", "AgentGithub.NativeIngress.pullRevision", "AgentGithub.NativeIngress.stage", "AgentGithub.NativeIngress.pageNumber", "AgentGithub.NativeIngress.validNext", "AgentGithub.NativeIngress.commitPoll", "AgentGithub.topic"]
@@ -216,7 +216,7 @@ contract = "DL.Runtime.verified"
 "data/models-dev-reasoning.tsv" = ["ProviderModels.ReasoningMetadata", "ProviderModels.reasoningReference"]
 "src/header_template.rs" = ["HeaderTemplate.Var", "HeaderTemplate.token", "HeaderTemplate.variables", "HeaderTemplate.Context", "HeaderTemplate.valid", "HeaderTemplate.available", "HeaderTemplate.render", "HeaderTemplate.expand", "HeaderTemplate.maxLength", "HeaderTemplate.Contract", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.clientIdentity", "ProviderModels.extensionsAllowed", "ProviderModels.userAgentAllowed"]
 "src/opencode_identity.rs" = ["ProviderAuth.openCodeAgent", "ProviderAuth.openCodeClientIdentity", "ProviderAuth.sessionPrefix", "ProviderAuth.requestPrefix", "ProviderAuth.identifierLength", "HeaderTemplate.Context"]
-"src/model_request.rs" = ["ProviderModels.reservedHeaders", "ProviderModels.Contract.codexAccountHeaderReserved", "ProviderModels.extensionsAllowed", "ProviderModels.extend", "ProviderModels.preservesRequest", "ProviderModels.inferenceUserAgent", "ProviderModels.userAgentAllowed", "ProviderModels.samplingFields", "ProviderModels.effectiveOutput", "ProviderAuth.outputLimitField", "HeaderTemplate.valid", "HeaderTemplate.render"]
+"src/model_request.rs" = ["ProviderModels.reservedHeaders", "ProviderModels.Contract.codexAccountHeaderReserved", "ProviderModels.Contract.forwardedUserAgentReserved", "ProviderModels.extensionsAllowed", "ProviderModels.extend", "ProviderModels.preservesRequest", "ProviderModels.inferenceUserAgent", "ProviderModels.userAgentAllowed", "ProviderModels.samplingFields", "ProviderModels.effectiveOutput", "ProviderAuth.outputLimitField", "HeaderTemplate.valid", "HeaderTemplate.render"]
 # Model editor: config.rs/lib.rs implement ProviderModels.Settings, edit, and commitEdit.
 # config.rs implements ProviderAuth.modelRoute, nativeAPI and openCodeEndpoint;
 # provider_probe.rs and runner.rs share those routes and messagesUsesAPIKey.

@@ -707,10 +707,13 @@ fn github_account_card(refresh: Callback) {
         tessera_ui::launch(attempt, async move {
             let current = move || active.is_alive() && active.get() == Some(attempt);
             let result = async {
+                #[cfg(not(target_family = "wasm"))]
                 let started = tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
                     connections::github_device_start()
                 })
                 .await?;
+                #[cfg(target_family = "wasm")]
+                let started = connections::github_device_start_async().await?;
                 if !current() {
                     return Ok(());
                 }
@@ -718,11 +721,17 @@ fn github_account_card(refresh: Callback) {
                 if let Err(e) = connections::open_external_url(connections::GITHUB_VERIFY_URL) {
                     error.set(Some(failure(e)));
                 }
+                #[cfg(not(target_family = "wasm"))]
                 let auth = tessera_ui::on(tessera_ui::Dispatcher::Io, async move {
                     connections::github_device_wait(&started, current)
                         .and_then(connections::identify_github)
                 })
                 .await?;
+                #[cfg(target_family = "wasm")]
+                let auth = {
+                    let authed = connections::github_device_wait_async(&started, current).await?;
+                    connections::identify_github_async(authed).await?
+                };
                 if current() {
                     with_backend(|b| connections::set_github_authorization(b, Some(&auth)))?;
                 }
@@ -844,6 +853,7 @@ pub(super) fn connection_settings() {
     key(revision.get(), move || github_account_card(refresh));
     this_device_card(refresh);
     relay_settings_card(refresh);
+    browser_relay_settings_card();
     paired_devices_section(revision.get().wrapping_add(directory_tick.get()), refresh);
 }
 
@@ -1021,6 +1031,90 @@ fn relay_settings_card(refresh: Callback) {
                                 saved.set(next);
                                 status.set(Some((I18N.text("settings-relay-saved"), false)));
                                 refresh.call();
+                            }
+                            Err(err) => status.set(Some((failure(err), true))),
+                        }
+                    });
+                    actions(I18N.text("drawer-save"), save, dirty);
+                    if let Some((message, is_error)) = status.get() {
+                        status_line(message, is_error);
+                    }
+                });
+            }),
+        ],
+    );
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BrowserRelayDraft {
+    enabled: bool,
+    custom_url: String,
+}
+
+impl BrowserRelayDraft {
+    fn from_config(config: &dl_backend::BrowserRelayConfig) -> Self {
+        Self {
+            enabled: config.enabled,
+            custom_url: config.custom_url.clone().unwrap_or_default(),
+        }
+    }
+
+    fn into_config(&self) -> dl_backend::BrowserRelayConfig {
+        let trimmed = self.custom_url.trim();
+        dl_backend::BrowserRelayConfig {
+            enabled: self.enabled,
+            custom_url: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+        }
+    }
+}
+
+#[tessera]
+fn browser_relay_settings_card() {
+    let initial = with_backend(|b| Ok(b.browser_relay_config())).unwrap_or_default();
+    let saved = remember({
+        let initial = initial.clone();
+        move || initial
+    });
+    let draft = remember(|| BrowserRelayDraft::from_config(&saved.get()));
+    let status = remember(|| None::<(String, bool)>);
+
+    settings_group(
+        I18N.text("settings-browser-relay-title"),
+        vec![
+            RenderSlotWith::new(move |shape| {
+                let checked = draft.with(|d| d.enabled);
+                toggle_row(
+                    shape,
+                    I18N.text("settings-browser-relay-enable"),
+                    checked,
+                    CallbackWith::new(move |value: bool| {
+                        draft.with_mut(|d| d.enabled = value);
+                        status.set(None);
+                    }),
+                )
+                .supporting(I18N.text("settings-browser-relay-enable-help"));
+            }),
+            RenderSlotWith::new(move |shape| {
+                setting_card(shape, move || {
+                    let current = draft.get();
+                    let candidate = current.into_config();
+                    let dirty = candidate != saved.get();
+                    field(
+                        I18N.text("settings-browser-relay-url"),
+                        current.custom_url.clone(),
+                        CallbackWith::new(move |v: String| {
+                            draft.with_mut(|d| d.custom_url = v);
+                            status.set(None);
+                        }),
+                    )
+                    .placeholder("https://daat-locus.shadow3.work/_dl_proxy?url={url}".to_owned());
+                    let save = Callback::new(move || {
+                        let next = draft.get().into_config();
+                        match with_backend(|b| b.set_browser_relay_config(next.clone())) {
+                            Ok(()) => {
+                                saved.set(next);
+                                status
+                                    .set(Some((I18N.text("settings-browser-relay-saved"), false)));
                             }
                             Err(err) => status.set(Some((failure(err), true))),
                         }

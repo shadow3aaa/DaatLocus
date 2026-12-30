@@ -330,6 +330,7 @@ providers-auth-name-locked = 已授权的提供商不能重命名。
 providers-auth-needed = 尚未授权
 providers-auth-card = 账号授权
 providers-auth-copy-code = 复制设备码 { $code }
+providers-auth-open-url = 打开链接
 providers-auth-copy-url = 复制链接
 providers-auth-draft-ready = 已授权（待保存）
 providers-auth-sign-in = 授权
@@ -675,4 +676,9 @@ settings-pair-success = 已与「{ $name }」完成配对。
 settings-paired-devices = 已配对设备
 settings-paired-empty = 还没有已配对的设备。
 settings-pair-remove = 解除配对
+settings-browser-relay-title = 浏览器请求网关
+settings-browser-relay-enable = 启用浏览器 CORS / User-Agent 网关
+settings-browser-relay-enable-help = 在网页版中通过无状态网关转发受跨域或 User-Agent 限制的上游请求（如 OpenCode Go/Zen、Codex、GitHub Copilot）。不保存任何密钥。
+settings-browser-relay-url = 自定义网关地址（可选）
+settings-browser-relay-saved = 浏览器请求网关设置已保存。
 

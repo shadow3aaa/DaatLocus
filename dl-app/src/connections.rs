@@ -577,7 +577,6 @@ fn github_login_request(path: &'static str, form: &[(&str, &str)]) -> Result<ser
         .read_json()?)
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn github_token_response(body: &serde_json::Value) -> Result<GithubAuthorization> {
     let token = body["access_token"]
         .as_str()
@@ -742,19 +741,117 @@ pub(crate) fn github_device_wait(
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) fn identify_github(_auth: GithubAuthorization) -> Result<GithubAuthorization> {
-    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
+async fn github_login_request_async(
+    path: &'static str,
+    form: &[(&str, &str)],
+) -> Result<serde_json::Value> {
+    let req = dl_backend::http_port::HttpRequest::post(path)
+        .header("Accept", "application/json")
+        .form_body(form)
+        .redirects(dl_backend::http_port::RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(15))
+        .max_body_bytes(256 * 1024);
+    let (_, bytes) = dl_backend::http_port::send_bytes(req).await?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) fn github_device_start() -> Result<DeviceCode> {
-    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
-}
-
-#[cfg(target_family = "wasm")]
-pub(crate) fn github_device_wait(
-    _code: &DeviceCode,
-    _keep_waiting: impl Fn() -> bool,
+pub(crate) async fn identify_github_async(
+    mut auth: GithubAuthorization,
 ) -> Result<GithubAuthorization> {
-    anyhow::bail!("GitHub OAuth device sign-in is not available in browser CORS contexts")
+    let req = dl_backend::http_port::HttpRequest::get("https://api.github.com/user")
+        .header("accept", "application/vnd.github+json")
+        .header("user-agent", "Daat-Locus")
+        .header("authorization", format!("Bearer {}", auth.token))
+        .redirects(dl_backend::http_port::RedirectPolicy::None)
+        .global_timeout(Duration::from_secs(15))
+        .max_body_bytes(256 * 1024);
+    let (_, bytes) = dl_backend::http_port::send_bytes(req).await?;
+    let user: serde_json::Value = serde_json::from_slice(&bytes)?;
+    auth.login = Some(
+        user["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .context("GitHub did not return an account")?
+            .to_owned(),
+    );
+    Ok(auth)
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) async fn github_device_start_async() -> Result<DeviceCode> {
+    let started = Instant::now();
+    const SCOPES: &str = "repo workflow gist admin:org admin:org_hook project notifications user admin:public_key admin:gpg_key admin:ssh_signing_key delete_repo";
+    let body = github_login_request_async(
+        "https://github.com/login/device/code",
+        &[("client_id", GITHUB_CLIENT_ID), ("scope", SCOPES)],
+    )
+    .await?;
+    let verification_uri = body["verification_uri"]
+        .as_str()
+        .context("No verification URI")?;
+    anyhow::ensure!(
+        verification_uri == GITHUB_VERIFY_URL,
+        "Unexpected GitHub verification URI"
+    );
+    let expires_in = body["expires_in"]
+        .as_u64()
+        .context("No device-code expiry")?;
+    Ok(DeviceCode {
+        user_code: body["user_code"].as_str().context("No user code")?.into(),
+        device_code: body["device_code"]
+            .as_str()
+            .context("No device code")?
+            .into(),
+        interval: Duration::from_secs(body["interval"].as_u64().unwrap_or(5).max(1)),
+        deadline: started
+            .checked_add(Duration::from_secs(expires_in))
+            .context("Invalid device-code expiry")?,
+    })
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) async fn github_device_wait_async(
+    code: &DeviceCode,
+    keep_waiting: impl Fn() -> bool,
+) -> Result<GithubAuthorization> {
+    let mut interval = code.interval;
+    loop {
+        let remaining = code.deadline.saturating_duration_since(Instant::now());
+        let next = interval.min(remaining);
+        let begin = Instant::now();
+        while begin.elapsed() < next {
+            anyhow::ensure!(keep_waiting(), "GitHub sign-in cancelled");
+            dl_backend::sleep_async(
+                next.saturating_sub(begin.elapsed())
+                    .min(Duration::from_millis(250)),
+            )
+            .await;
+        }
+        anyhow::ensure!(keep_waiting(), "GitHub sign-in cancelled");
+        anyhow::ensure!(Instant::now() < code.deadline, "GitHub sign-in timed out");
+        let body = github_login_request_async(
+            "https://github.com/login/oauth/access_token",
+            &[
+                ("client_id", GITHUB_CLIENT_ID),
+                ("device_code", &code.device_code),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ],
+        )
+        .await?;
+        if body["access_token"].is_string() {
+            return github_token_response(&body);
+        }
+        match body["error"].as_str() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => {
+                interval = interval.saturating_add(Duration::from_secs(5));
+                if let Some(seconds) = body["interval"].as_u64() {
+                    interval = interval.max(Duration::from_secs(seconds));
+                }
+            }
+            Some(other) => anyhow::bail!("GitHub sign-in failed: {other}"),
+            None => anyhow::bail!("GitHub sign-in failed"),
+        }
+    }
 }

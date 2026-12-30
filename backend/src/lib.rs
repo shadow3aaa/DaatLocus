@@ -12,7 +12,7 @@ mod fork;
 mod frontend_settings;
 mod github;
 mod header_template;
-mod http_port;
+pub mod http_port;
 mod kernel;
 mod mcp;
 mod model_discovery;
@@ -67,6 +67,7 @@ pub use github::automation::{GithubEventSettings, GithubEventTask, GithubPullFil
 pub use github::read::{GithubReadOperation, GithubReadScope, GithubReadState};
 pub use github::{GithubIngressOptions, GithubIngressReport, GithubPollStatus};
 pub use header_template::{SESSION as HEADER_TEMPLATE_SESSION, TOKENS as HEADER_TEMPLATE_TOKENS};
+pub use http_port::BrowserRelayConfig;
 pub use kernel::{
     Actor, Body, Destination, Job, Notice, Outcome, Phase, Project, ProjectId, Request, Session,
     SessionBinding, SessionStatus,
@@ -88,6 +89,7 @@ pub use provider_auth::{
 pub use provider_probe::{ProbeCheck, ProbeResponse, ProbeStatus, ProviderProbe};
 use runner::Runner;
 pub use runner::{ProviderRetry, TitleCompletion, TitleRequest};
+pub use spawn_port::{PlatformSend, spawn_future, spawn_named};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -107,6 +109,7 @@ pub use threads::{
     ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,
     ThreadTopic, Threads, WorkerInboxResult,
 };
+pub use time_port::sleep_async;
 pub use trace::{TraceCall, TraceStep};
 pub use user_profile::{
     AvatarPreset, PreparedAvatar, ProfileAvatar, ProfileChange, UserProfile, UserProfileUpdate,
@@ -226,6 +229,7 @@ pub struct Backend {
     device_secrets: Box<dyn DeviceSecretStore>,
     local_device: DeviceIdentity,
     relay_config: RelayConfig,
+    browser_relay_config: BrowserRelayConfig,
     device_directory: device_federation::DeviceDirectory,
     peer_transport: peer_transport::PeerTransportHandle,
     viewed_session: Option<SessionRef>,
@@ -391,6 +395,8 @@ impl Backend {
             DeviceIdentity::default_platform(),
             device_federation::now_ms(),
         )?;
+        let browser_relay_config = device_federation::load_browser_relay_config(store.mcp_db())?;
+        http_port::set_active_browser_relay_config(browser_relay_config.clone());
         let paired_list: Vec<PairedDevice> = device_directory.paired.values().cloned().collect();
         let peer_transport = peer_transport::PeerTransportHandle::new(
             local_device.clone(),
@@ -410,6 +416,7 @@ impl Backend {
             device_secrets,
             local_device,
             relay_config,
+            browser_relay_config,
             device_directory,
             peer_transport,
             viewed_session: None,
@@ -1653,6 +1660,26 @@ impl Backend {
             self.device_directory.disconnect_all();
         }
         self.bump_directory_revision();
+        Ok(())
+    }
+
+    pub fn browser_relay_config(&self) -> BrowserRelayConfig {
+        self.browser_relay_config.clone()
+    }
+
+    pub fn set_browser_relay_config(&mut self, config: BrowserRelayConfig) -> Result<()> {
+        let normalized = BrowserRelayConfig {
+            enabled: config.enabled,
+            custom_url: config
+                .custom_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        };
+        device_federation::save_browser_relay_config(self.store.mcp_db(), &normalized)?;
+        http_port::set_active_browser_relay_config(normalized.clone());
+        self.browser_relay_config = normalized;
         Ok(())
     }
 

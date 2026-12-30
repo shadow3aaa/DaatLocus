@@ -593,61 +593,61 @@ impl ProviderPage {
             actions,
         }));
         let send_err = send.clone();
-        if std::thread::Builder::new()
-            .name("dl-provider-auth".into())
-            .spawn(move || {
-                let finish = |label, error| {
-                    send.send_replace(AuthProgress::Finished(label, error));
-                };
-                let Ok(mut login) = dl_backend::ProviderLogin::start(kind) else {
-                    finish("providers-auth-error", true);
-                    return;
-                };
-                send.send_replace(AuthProgress::Waiting(login.challenge().clone()));
-                let millis = u64::try_from(login.challenge().expires_at_ms).unwrap_or_default();
-                let expires = Duration::from_millis(millis);
+        if dl_backend::spawn_future("dl-provider-auth", async move {
+            let finish = |label, error| {
+                send.send_replace(AuthProgress::Finished(label, error));
+            };
+            let Ok(mut login) = dl_backend::ProviderLogin::start_async(kind).await else {
+                finish("providers-auth-error", true);
+                return;
+            };
+            send.send_replace(AuthProgress::Waiting(login.challenge().clone()));
+            let millis = u64::try_from(login.challenge().expires_at_ms).unwrap_or_default();
+            let expires = Duration::from_millis(millis);
+            loop {
+                match input.try_recv() {
+                    Ok(AuthAction::Confirm) => break,
+                    Ok(AuthAction::Cancel) | Err(mpsc::TryRecvError::Disconnected) => {
+                        finish("providers-auth-cancelled", false);
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
                 let now_epoch = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default();
-                let remaining = expires.saturating_sub(now_epoch);
-                match input.recv_timeout(remaining) {
-                    Ok(AuthAction::Confirm) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        finish("providers-auth-expired", true);
-                        return;
-                    }
-                    _ => {
-                        finish("providers-auth-cancelled", false);
-                        return;
-                    }
+                if now_epoch >= expires {
+                    finish("providers-auth-expired", true);
+                    return;
                 }
-                loop {
-                    let result = login.poll();
-                    if !matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                        finish("providers-auth-cancelled", false);
-                        break;
-                    }
-                    match result {
-                        Ok((PollState::Pending | PollState::SlowDown, _)) => {
-                            if matches!(
-                                input.recv_timeout(Duration::from_secs(1)),
-                                Err(mpsc::RecvTimeoutError::Timeout)
-                            ) {
-                                continue;
-                            }
-                            finish("providers-auth-cancelled", false);
-                        }
-                        Ok((PollState::Ready, Some(authorization))) => {
-                            send.send_replace(AuthProgress::Authorized(authorization));
-                        }
-                        Ok((PollState::Denied, _)) => finish("providers-auth-denied", true),
-                        Ok((PollState::Expired, _)) => finish("providers-auth-expired", true),
-                        _ => finish("providers-auth-error", true),
-                    }
+                dl_backend::sleep_async(Duration::from_millis(200)).await;
+            }
+            loop {
+                let result = login.poll_async().await;
+                if !matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    finish("providers-auth-cancelled", false);
                     break;
                 }
-            })
-            .is_err()
+                match result {
+                    Ok((PollState::Pending | PollState::SlowDown, _)) => {
+                        dl_backend::sleep_async(Duration::from_secs(1)).await;
+                        if !matches!(input.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                            finish("providers-auth-cancelled", false);
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok((PollState::Ready, Some(authorization))) => {
+                        send.send_replace(AuthProgress::Authorized(authorization));
+                    }
+                    Ok((PollState::Denied, _)) => finish("providers-auth-denied", true),
+                    Ok((PollState::Expired, _)) => finish("providers-auth-expired", true),
+                    _ => finish("providers-auth-error", true),
+                }
+                break;
+            }
+        })
+        .is_err()
         {
             send_err.send_replace(AuthProgress::Finished("providers-auth-error", true));
         }
@@ -1393,16 +1393,16 @@ fn probe_dialog(page: ProviderPage, close: Callback, detail: State<Option<ProbeC
         };
         let (send, receive) = watch::channel(next.clone());
         let mut current = next.clone();
-        let worker = std::thread::Builder::new()
-            .name("dl-provider-probe".into())
-            .spawn(move || {
-                probe.run(|check, status| {
+        let worker = dl_backend::spawn_future("dl-provider-probe", async move {
+            probe
+                .run_async(|check, status| {
                     current.results[check as usize] = Some(status);
                     send.send(current.clone()).is_ok()
-                });
-                current.running = false;
-                let _ = send.send(current);
-            });
+                })
+                .await;
+            current.running = false;
+            let _ = send.send(current);
+        });
         if let Err(error) = worker {
             progress.set(ProbeProgress {
                 results: std::array::from_fn(|_| Some(probe_failure(error.to_string()))),
@@ -2032,6 +2032,16 @@ fn authorization_actions(
             .on_click_shared(cancel)
             .child(|| text(I18N.text("providers-auth-cancel")));
         let address = challenge.as_ref().map(|c| c.verification_url.clone());
+        let open_address = address.clone();
+        button()
+            .variant(ButtonVariant::Outlined)
+            .enabled(open_address.is_some())
+            .on_click(move || {
+                if let Some(address) = &open_address {
+                    let _ = crate::connections::open_external_url(address);
+                }
+            })
+            .child(|| text(I18N.text("providers-auth-open-url")));
         button()
             .variant(ButtonVariant::Outlined)
             .enabled(address.is_some())

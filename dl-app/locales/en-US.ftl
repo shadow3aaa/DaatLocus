@@ -333,6 +333,7 @@ providers-auth-name-locked = A signed-in provider cannot be renamed.
 providers-auth-needed = Not signed in
 providers-auth-card = Account authorization
 providers-auth-copy-code = Copy device code { $code }
+providers-auth-open-url = Open link
 providers-auth-copy-url = Copy link
 providers-auth-draft-ready = Authorized (not saved yet)
 providers-auth-sign-in = Authorize
@@ -678,4 +679,9 @@ settings-pair-success = Paired with { $name }.
 settings-paired-devices = Paired devices
 settings-paired-empty = No paired devices yet.
 settings-pair-remove = Unpair
+settings-browser-relay-title = Browser request gateway
+settings-browser-relay-enable = Enable browser CORS / User-Agent gateway
+settings-browser-relay-enable-help = Forward requests blocked by browser CORS or User-Agent rules (such as OpenCode Go/Zen, Codex, and GitHub Copilot) through a stateless gateway. No credentials are stored.
+settings-browser-relay-url = Custom gateway URL (optional)
+settings-browser-relay-saved = Browser request gateway settings saved.
 

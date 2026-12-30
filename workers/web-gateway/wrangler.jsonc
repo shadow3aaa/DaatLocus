@@ -1,0 +1,15 @@
+{
+  // Stateless browser CORS / User-Agent gateway for the DaatLocus WASM client.
+  // Deploy with:
+  //   npx wrangler deploy -c workers/web-gateway/wrangler.jsonc
+  "name": "daat-locus-web-gateway",
+  "account_id": "e287f47938375dd5a0a647071dff33f1",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-01",
+  "routes": [
+    {
+      "pattern": "daat-locus.shadow3.work/_dl_proxy*",
+      "zone_name": "shadow3.work"
+    }
+  ]
+}

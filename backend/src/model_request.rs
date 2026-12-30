@@ -50,6 +50,7 @@ const HEADERS: &[&str] = &[
     "accept",
     "anthropic-version",
     crate::provider_auth::CODEX_ACCOUNT_HEADER,
+    crate::http_port::FORWARDED_USER_AGENT_HEADER,
 ];
 const BODY: &[&str] = &[
     "model",

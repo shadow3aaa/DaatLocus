@@ -212,17 +212,14 @@ impl ModelUi {
             return;
         };
         let (tx, rx) = watch::channel(None);
-        let worker = std::thread::Builder::new()
-            .name("dl-model-catalog".into())
-            .spawn(move || {
-                let result = discovery
-                    .run()
-                    .map(|entries| {
-                        Arc::new(entries.into_iter().map(|e| (e.id.clone(), e)).collect())
-                    })
-                    .map_err(LoadError::Catalog);
-                let _ = tx.send(Some(result));
-            });
+        let worker = dl_backend::spawn_future("dl-model-catalog", async move {
+            let result = discovery
+                .run_async()
+                .await
+                .map(|entries| Arc::new(entries.into_iter().map(|e| (e.id.clone(), e)).collect()))
+                .map_err(LoadError::Catalog);
+            let _ = tx.send(Some(result));
+        });
         self.state.with_mut(|s| {
             s.serial = s.serial.wrapping_add(1);
             s.error = worker.is_err().then_some(LoadError::WorkerStart);

@@ -18,9 +18,128 @@ use crate::time_port::Duration;
 use crate::time_port::Instant;
 use std::fmt;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicBool, Ordering},
 };
+
+/// Custom header used to tunnel `User-Agent` through the stateless browser
+/// gateway Worker (browsers forbid JavaScript from setting `User-Agent` on
+/// `fetch()`). Translates `DL.Runtime.ProviderNetwork.forwardedUserAgentHeader`.
+pub const FORWARDED_USER_AGENT_HEADER: &str = "x-dl-user-agent";
+
+/// Hosts whose upstream CORS policies or CLI `User-Agent` checks require the
+/// browser gateway relay on `wasm32`. Translates
+/// `DL.Runtime.ProviderNetwork.browserCorsRestrictedHosts`.
+pub const BROWSER_CORS_RESTRICTED_HOSTS: &[&str] = &[
+    "opencode.ai",
+    "auth.openai.com",
+    "chatgpt.com",
+    "github.com",
+    "api.github.com",
+    "api.githubcopilot.com",
+    "api.individual.githubcopilot.com",
+    "api.business.githubcopilot.com",
+    "api.enterprise.githubcopilot.com",
+];
+
+/// Persisted browser CORS / `User-Agent` gateway relay settings.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrowserRelayConfig {
+    pub enabled: bool,
+    pub custom_url: Option<String>,
+}
+
+impl Default for BrowserRelayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            custom_url: None,
+        }
+    }
+}
+
+static ACTIVE_BROWSER_RELAY: OnceLock<RwLock<BrowserRelayConfig>> = OnceLock::new();
+
+fn active_browser_relay_lock() -> &'static RwLock<BrowserRelayConfig> {
+    ACTIVE_BROWSER_RELAY.get_or_init(|| RwLock::new(BrowserRelayConfig::default()))
+}
+
+pub fn browser_relay_config() -> BrowserRelayConfig {
+    active_browser_relay_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+pub fn set_active_browser_relay_config(config: BrowserRelayConfig) {
+    *active_browser_relay_lock()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+}
+
+/// Translates `DL.Runtime.ProviderNetwork.browserCorsRestrictedHost`.
+pub fn browser_cors_restricted_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    BROWSER_CORS_RESTRICTED_HOSTS.contains(&lower.as_str()) || lower.ends_with(".githubcopilot.com")
+}
+
+/// Translates `DL.Runtime.ProviderNetwork.selectBrowserRelay`.
+pub fn select_browser_relay(
+    enabled: bool,
+    custom_relay: Option<&str>,
+    default_relay: Option<&str>,
+    is_loopback: bool,
+    is_same_origin: bool,
+    has_custom_user_agent: bool,
+    host: &str,
+) -> Option<String> {
+    if !enabled || is_loopback || is_same_origin {
+        return None;
+    }
+    if let Some(custom) = custom_relay.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(custom.to_owned());
+    }
+    if has_custom_user_agent || browser_cors_restricted_host(host) {
+        return default_relay
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+fn is_loopback_url(parsed: &url::Url) -> bool {
+    match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate a non-empty browser relay prefix (HTTPS or loopback HTTP).
+pub fn validate_browser_relay_url(raw: &str) -> Result<(), HttpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let probe_prefix = trimmed.replace("{url}", "https%3A%2F%2Fexample.com");
+    let parsed_proxy = url::Url::parse(&probe_prefix).map_err(|err| {
+        HttpError::new(
+            HttpErrorKind::InvalidRequest,
+            format!("Invalid browser gateway URL: {err}"),
+        )
+    })?;
+    if parsed_proxy.scheme() != "https"
+        && !(parsed_proxy.scheme() == "http" && is_loopback_url(&parsed_proxy))
+    {
+        return Err(HttpError::new(
+            HttpErrorKind::InvalidRequest,
+            "Browser gateway URL must use HTTPS or loopback HTTP",
+        ));
+    }
+    Ok(())
+}
 
 /// HTTP request verb.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1070,13 +1189,17 @@ fn is_browser_forbidden_header(lower_name: &str) -> bool {
 }
 
 #[cfg(target_family = "wasm")]
-fn is_loopback_url(parsed: &url::Url) -> bool {
-    match parsed.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
+fn host_default_cors_proxy() -> Option<String> {
+    let global = js_sys::global();
+    let cfg = js_sys::Reflect::get(&global, &JsValue::from_str("__DL_WEB_CONFIG__")).ok()?;
+    if cfg.is_undefined() || cfg.is_null() {
+        return None;
     }
+    js_sys::Reflect::get(&cfg, &JsValue::from_str("corsProxyUrl"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(target_family = "wasm")]
@@ -1247,8 +1370,36 @@ async fn platform_send(
     request: HttpRequest,
     parsed_url: &url::Url,
 ) -> Result<(HttpResponseHead, PlatformStream), HttpError> {
-    let fetch_url =
-        rewrite_with_cors_proxy(&request.url, parsed_url, request.cors_proxy.as_deref())?;
+    let is_loopback = is_loopback_url(parsed_url);
+    let is_same = is_same_origin(parsed_url);
+    let has_custom_ua = request
+        .headers
+        .iter()
+        .any(|(k, v)| k.trim().eq_ignore_ascii_case("user-agent") && !v.trim().is_empty());
+    let host = parsed_url.host_str().unwrap_or_default();
+    let active_cfg = browser_relay_config();
+    let default_relay = host_default_cors_proxy();
+    let explicit_relay = request
+        .cors_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let chosen_relay = if is_loopback || is_same {
+        None
+    } else if let Some(explicit) = explicit_relay {
+        Some(explicit.to_owned())
+    } else {
+        select_browser_relay(
+            active_cfg.enabled,
+            active_cfg.custom_url.as_deref(),
+            default_relay.as_deref(),
+            is_loopback,
+            is_same,
+            has_custom_ua,
+            host,
+        )
+    };
+    let fetch_url = rewrite_with_cors_proxy(&request.url, parsed_url, chosen_relay.as_deref())?;
 
     let controller = web_sys::AbortController::new().map_err(|err| {
         HttpError::new(
@@ -1292,6 +1443,26 @@ async fn platform_send(
         let lower = name.trim().to_ascii_lowercase();
         if lower == "anthropic-dangerous-direct-browser-access" {
             has_anthropic_browser_header = true;
+        }
+        if lower == "user-agent" {
+            let trimmed_value = value.trim();
+            if chosen_relay.is_some() && !trimmed_value.is_empty() {
+                headers
+                    .set(FORWARDED_USER_AGENT_HEADER, trimmed_value)
+                    .map_err(|err| {
+                        HttpError::new(
+                            HttpErrorKind::InvalidRequest,
+                            format!(
+                                "Invalid forwarded User-Agent header: {}",
+                                js_error_text(&err)
+                            ),
+                        )
+                    })?;
+            }
+            continue;
+        }
+        if lower == FORWARDED_USER_AGENT_HEADER && chosen_relay.is_none() {
+            continue;
         }
         if is_browser_forbidden_header(&lower) {
             continue;

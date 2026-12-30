@@ -632,20 +632,17 @@ pub(crate) fn submit_message(core: dl_backend::Actor, body: dl_backend::Body) ->
     if let Some(title) = title {
         let discarded = title.discard();
         let locked_backend = backend.clone();
-        if std::thread::Builder::new()
-            .name("dl-session-title".into())
-            .spawn(move || {
-                let completion = title.run();
-                if let Ok(mut backend) = locked_backend.lock()
-                    && backend
-                        .finish_session_title(completion)
-                        .is_ok_and(|changed| changed)
-                {
-                    let _ =
-                        updates.send_replace(snapshot(&mut backend).map_err(|e| format!("{e:#}")));
-                }
-            })
-            .is_err()
+        if dl_backend::spawn_future("dl-session-title", async move {
+            let completion = title.run_async().await;
+            if let Ok(mut backend) = locked_backend.lock()
+                && backend
+                    .finish_session_title(completion)
+                    .is_ok_and(|changed| changed)
+            {
+                let _ = updates.send_replace(snapshot(&mut backend).map_err(|e| format!("{e:#}")));
+            }
+        })
+        .is_err()
             && let Ok(mut backend) = backend.lock()
         {
             let _ = backend.finish_session_title(discarded);

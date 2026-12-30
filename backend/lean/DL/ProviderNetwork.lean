@@ -72,6 +72,33 @@ def inferenceBudget : InferenceTimeoutClass → TimeoutBudget
       ⟨none, some inferenceConnectSecs, some inferencePerWriteSecs,
         some nonStreamedRecvResponseSecs, some nonStreamedPerReadSecs⟩
 
+def forwardedUserAgentHeader : String := "x-dl-user-agent"
+
+def browserCorsRestrictedHosts : List String :=
+  ["opencode.ai", "auth.openai.com", "chatgpt.com", "github.com", "api.github.com",
+   "api.githubcopilot.com", "api.individual.githubcopilot.com",
+   "api.business.githubcopilot.com", "api.enterprise.githubcopilot.com"]
+
+def browserCorsRestrictedHost (host : String) : Bool :=
+  let lower := host.toLower
+  browserCorsRestrictedHosts.contains lower || lower.endsWith ".githubcopilot.com"
+
+def selectBrowserRelay (enabled : Bool) (customRelay defaultRelay : Option String)
+    (isLoopback isSameOrigin hasCustomUserAgent : Bool) (host : String) : Option String :=
+  if !enabled || isLoopback || isSameOrigin then none
+  else
+    match customRelay with
+    | some custom => some custom
+    | none =>
+      if hasCustomUserAgent || browserCorsRestrictedHost host then defaultRelay
+      else none
+
+def rewriteBrowserUserAgent (useRelay : Bool) (name value : String) : Option (String × String) :=
+  if name.toLower == "user-agent" then
+    if useRelay then some (forwardedUserAgentHeader, value) else none
+  else
+    some (name, value)
+
 theorem reuseBound {pooled current idle} (h : canReuseSocket pooled current idle = true) :
     pooled = current ∧ idle < maxIdleAgeSecs := by
   simp [canReuseSocket, Bool.and_eq_true, beq_iff_eq] at h
@@ -105,11 +132,25 @@ structure Contract : Prop where
     inferenceBudget (.longInference streamed) = ⟨none, some c, some w, some r, some p⟩ ∧
       0 < c ∧ 0 < w ∧ 0 < r ∧ 0 < p ∧ r ≤ p
   utilityGloballyBounded : ∀ n, (inferenceBudget (.boundedUtility n)).globalSecs = some n
+  loopbackBypassesBrowserRelay : ∀ enabled custom defaultRelay sameOrigin hasUA host,
+    selectBrowserRelay enabled custom defaultRelay true sameOrigin hasUA host = none
+  sameOriginBypassesBrowserRelay : ∀ enabled custom defaultRelay loopback hasUA host,
+    selectBrowserRelay enabled custom defaultRelay loopback true hasUA host = none
+  disabledBypassesBrowserRelay : ∀ custom defaultRelay loopback sameOrigin hasUA host,
+    selectBrowserRelay false custom defaultRelay loopback sameOrigin hasUA host = none
+  customRelayOverridesDefault : ∀ custom defaultRelay hasUA host,
+    selectBrowserRelay true (some custom) defaultRelay false false hasUA host = some custom
+  openCodeUsesDefaultRelay : ∀ defaultRelay hasUA,
+    selectBrowserRelay true none defaultRelay false false hasUA "opencode.ai" = defaultRelay
+  directBrowserStripsUserAgent : ∀ value,
+    rewriteBrowserUserAgent false "User-Agent" value = none
+  relayedBrowserForwardsUserAgent : ∀ value,
+    rewriteBrowserUserAgent true "User-Agent" value = some (forwardedUserAgentHeader, value)
 
 theorem verified : Contract := by
   refine ⟨fun _ _ _ _ _ => rfl, ?_, ?_, ?_, fun _ _ _ => reuseBound,
     fun _ _ idle changed => proxyChangePreventsReuse idle changed, fun _ _ => rfl, ?_, ?_, ?_,
-    fun _ => rfl⟩
+    fun _ => rfl, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro origin env sys skip bypass h
     simp [route, h]
   · intro origin proxy sys skip bypass h
@@ -126,5 +167,22 @@ theorem verified : Contract := by
         nonStreamedPerReadSecs, rfl, by decide⟩
     · exact ⟨inferenceConnectSecs, inferencePerWriteSecs, streamedRecvResponseSecs,
         streamedPerReadSecs, rfl, by decide⟩
+  · intro enabled custom defaultRelay sameOrigin hasUA host
+    simp [selectBrowserRelay]
+  · intro enabled custom defaultRelay loopback hasUA host
+    simp [selectBrowserRelay]
+  · intro custom defaultRelay loopback sameOrigin hasUA host
+    simp [selectBrowserRelay]
+  · intro custom defaultRelay hasUA host
+    simp [selectBrowserRelay]
+  · intro defaultRelay hasUA
+    have restricted : browserCorsRestrictedHost "opencode.ai" = true := by native_decide
+    simp [selectBrowserRelay, restricted]
+  · intro value
+    have ua : ("User-Agent".toLower == "user-agent") = true := by native_decide
+    simp [rewriteBrowserUserAgent, ua]
+  · intro value
+    have ua : ("User-Agent".toLower == "user-agent") = true := by native_decide
+    simp [rewriteBrowserUserAgent, ua]
 
 end DL.Runtime.ProviderNetwork

@@ -74,7 +74,12 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     relay_url TEXT,
     paired_at_ms INTEGER NOT NULL,
     last_seen_ms INTEGER
-) WITHOUT ROWID;";
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS browser_relay_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    custom_url TEXT
+);";
 
 /// Wall-clock timestamp in milliseconds since Unix epoch (Native + WASM compatible).
 pub fn now_ms() -> u64 {
@@ -2406,6 +2411,51 @@ pub fn save_relay_config(db: &Connection, config: &RelayConfig) -> Result<()> {
             config.advertise_direct_url,
             i64::from(config.auto_connect),
         ],
+    )?;
+    Ok(())
+}
+
+pub fn load_browser_relay_config(db: &Connection) -> Result<crate::http_port::BrowserRelayConfig> {
+    init_schema(db)?;
+    let row = db
+        .query_row(
+            "SELECT enabled, custom_url FROM browser_relay_config WHERE id = 1",
+            [],
+            |r| {
+                let raw_url: Option<String> = r.get(1)?;
+                Ok(crate::http_port::BrowserRelayConfig {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    custom_url: raw_url
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_default())
+}
+
+pub fn save_browser_relay_config(
+    db: &Connection,
+    config: &crate::http_port::BrowserRelayConfig,
+) -> Result<()> {
+    let normalized = config
+        .custom_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = normalized {
+        crate::http_port::validate_browser_relay_url(url)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+    }
+    init_schema(db)?;
+    db.execute(
+        "INSERT INTO browser_relay_config (id, enabled, custom_url)
+         VALUES (1, ?1, ?2)
+         ON CONFLICT(id) DO UPDATE SET
+            enabled = excluded.enabled,
+            custom_url = excluded.custom_url",
+        params![i64::from(config.enabled), normalized],
     )?;
     Ok(())
 }
