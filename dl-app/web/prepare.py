@@ -55,8 +55,8 @@ QEMU_WASM_COMMIT = "8604ed49a3cde392890b014a8d5a959c8a2fe72a"
 QEMU_WASM_RAW_BASE = f"https://raw.githubusercontent.com/ktock/qemu-wasm/{QEMU_WASM_COMMIT}"
 
 QEMU_ASSETS = (
-    (f"{BOOTBOX_RAW_BASE}/public/qemu/out.js", "out.js", "b9d3f344ff4a8ca0758f2922bd78f3f884070a412f426fda0d31a3ade403dd85", LINUX_DIR / "qemu-x86_64.js"),
-    (f"{BOOTBOX_RAW_BASE}/public/qemu/qemu-system-x86_64.wasm", "qemu-system-x86_64.wasm", "cc2f99208a3fd29787e0bf88f83e21333049acc6fa15348321b157cddc9f2991", LINUX_DIR / "qemu-system-x86_64.wasm"),
+    (f"{BOOTBOX_RAW_BASE}/Bootbox/web/vendor/qemu-aload/out.js", "out.js", "b9d3f344ff4a8ca0758f2922bd78f3f884070a412f426fda0d31a3ade403dd85", LINUX_DIR / "qemu-x86_64.js"),
+    (f"{BOOTBOX_RAW_BASE}/Bootbox/web/vendor/qemu-aload/qemu-system-x86_64.wasm", "qemu-system-x86_64.wasm", "cc2f99208a3fd29787e0bf88f83e21333049acc6fa15348321b157cddc9f2991", LINUX_DIR / "qemu-system-x86_64.wasm"),
     (f"{QEMU_WASM_RAW_BASE}/pc-bios/bios-256k.bin", "bios-256k.bin", "f1d4f396011197eb989029659cde250751cc711c336b8fbbe6f77cfe0dc5dcd8", LINUX_DIR / "bios-256k.bin"),
     (f"{QEMU_WASM_RAW_BASE}/pc-bios/vgabios-stdvga.bin", "vgabios-stdvga.bin", "651513519f9e0d5b99d3b051a8f5c68db69e987339b59a441d371068c34c146b", LINUX_DIR / "vgabios-stdvga.bin"),
     (f"{QEMU_WASM_RAW_BASE}/pc-bios/kvmvapic.bin", "kvmvapic.bin", "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27", LINUX_DIR / "kvmvapic.bin"),
