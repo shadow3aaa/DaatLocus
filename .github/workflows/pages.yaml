@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown,i686-unknown-linux-musl
+          targets: wasm32-unknown-unknown,x86_64-unknown-linux-musl
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
@@ -57,7 +57,7 @@ jobs:
           if ! (curl -fsSL "$URL" | tar -xz -C "$BIN_DIR" --strip-components=1); then
             cargo install wasm-bindgen-cli --version "$WB_VER" --locked
           fi
-      - name: Build DaatLocus Web bundle and warm v86 Linux snapshot
+      - name: Build DaatLocus Web bundle and x86_64 QEMU Linux runtime
         run: python3 dl-app/web/prepare.py --build-wasm
       - name: Assemble combined landing site (/) and Web client (/app/)
         shell: bash

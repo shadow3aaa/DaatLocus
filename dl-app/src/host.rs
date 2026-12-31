@@ -67,18 +67,30 @@ fn wasm_terminal_options() -> dl_backend::WasmTerminalOptions {
         if let Some(s) = get_str(&cfg, "opfsRootDir") {
             opts.opfs_root_dir = s;
         }
+        if let Some(s) = get_str(&cfg, "vmHostHtmlUrl") {
+            opts.vm_host_html_url = s;
+        }
         if let Some(s) = get_str(&cfg, "vmWorkerUrl") {
             opts.worker_script_url = s;
+        }
+        if let Some(s) = get_str(&cfg, "wispRelayUrl") {
+            opts.network_relay_url = Some(s);
+        }
+        if let Ok(enabled) =
+            js_sys::Reflect::get(&cfg, &wasm_bindgen::JsValue::from_str("networkEnabled"))
+            && let Some(flag) = enabled.as_bool()
+        {
+            opts.network_enabled = flag;
         }
         if let Ok(linux) = js_sys::Reflect::get(&cfg, &wasm_bindgen::JsValue::from_str("linux"))
             && !linux.is_null()
             && !linux.is_undefined()
         {
-            if let Some(s) = get_str(&linux, "v86JsUrl") {
-                opts.v86_js_url = s;
+            if let Some(s) = get_str(&linux, "qemuJsUrl") {
+                opts.qemu_js_url = s;
             }
-            if let Some(s) = get_str(&linux, "v86WasmUrl") {
-                opts.v86_wasm_url = s;
+            if let Some(s) = get_str(&linux, "qemuWasmUrl") {
+                opts.qemu_wasm_url = s;
             }
             if let Some(s) = get_str(&linux, "fzstdJsUrl") {
                 opts.fzstd_js_url = Some(s);
@@ -89,20 +101,20 @@ fn wasm_terminal_options() -> dl_backend::WasmTerminalOptions {
             if let Some(s) = get_str(&linux, "vgaBiosUrl") {
                 opts.vga_bios_url = Some(s);
             }
-            if let Some(s) = get_str(&linux, "vmstateUrl") {
-                opts.vmstate_url = Some(s);
+            if let Some(s) = get_str(&linux, "kvmVapicUrl") {
+                opts.kvm_vapic_url = Some(s);
+            }
+            if let Some(s) = get_str(&linux, "linuxbootDmaUrl") {
+                opts.linuxboot_dma_url = Some(s);
+            }
+            if let Some(s) = get_str(&linux, "efiVirtioUrl") {
+                opts.efi_virtio_url = Some(s);
             }
             if let Some(s) = get_str(&linux, "bzimageUrl") {
                 opts.bzimage_url = Some(s);
             }
             if let Some(s) = get_str(&linux, "initrdUrl") {
                 opts.initrd_url = Some(s);
-            }
-            if let Some(s) = get_str(&linux, "rootfsJsonUrl") {
-                opts.rootfs_json_url = Some(s);
-            }
-            if let Some(s) = get_str(&linux, "rootfsFlatUrl") {
-                opts.rootfs_flat_url = Some(s);
             }
             if let Some(s) = get_str(&linux, "dlBashUrl") {
                 opts.dl_bash_url = Some(s);

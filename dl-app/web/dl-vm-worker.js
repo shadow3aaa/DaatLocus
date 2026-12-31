@@ -1,42 +1,22 @@
-// Dedicated `v86` WASM Linux VM Worker for DaatLocus Web (`backend/src/terminal/wasm_linux.rs`).
+// 64-bit `qemu-system-x86_64.wasm` Coordinator for DaatLocus Web (`backend/src/terminal/wasm_linux.rs`).
 //
-// Responsibilities:
-// 1. Boots `v86` (BSD-2-Clause x86-to-WASM JIT) in a Dedicated Web Worker without
-//    requiring `SharedArrayBuffer` or `COOP`/`COEP` headers.
-// 2. Restores a warm Zstandard/Gzip/raw Linux VM snapshot (`vmstate.bin.zst`) in
-//    <300 ms with `dl-guestd` already listening on raw `/dev/ttyS0` (or cold-boots
-//    `bzImage` + `initrd` when no snapshot URL is configured).
-// 3. Bridges `virtio-9p` (`host9p`, mounted with `cache=none`) across 4 namespaces:
-//    - `/workspace`: active Session OPFS workspace directory (`DL.Terminal.wasmWorkspaceMount`)
-//    - `/root`: persistent guest home in OPFS `linux-home/` (`DL.Terminal.guestHome`)
-//    - `/dl-bin`: read-only `dl-bash` (`i686-unknown-linux-musl`) + 96 `DL.CommandRuntime` applets
-//    - `/dl-port`: zero-polling launch-scoped RPC bridge (`requests`, `responses`, `bin/*`)
-//      forwarding `daat-locus-bash::tool_port` JSON frames to `dl-backend` on the main thread.
-// 4. Routes `/dev/ttyS0` binary multiplexed frames (`[0xD1, 0x4C, tag, handle_id, len, payload]`)
-//    with paced UART input feeding and epoch tagging (`bootEpoch`).
+// Runs inside the hidden same-origin `<iframe src="./dl-vm-host.html">` so Emscripten's
+// `-sPROXY_TO_PTHREAD=1` runs QEMU `main()`, both vCPU threads (`-smp 2`), and I/O
+// threads in child `em-pthread` Web Workers completely off the UI thread. Removing
+// the iframe cleanly terminates every pthread worker and reclaims `SharedArrayBuffer`.
+//
+// Also embeds a BSD-2-Clause-inspired L2 Ethernet/ARP/IPv4/ICMP/Fake-IP-DNS/TCP NAT
+// router bridging QEMU's `-netdev socket` (`virtio-net-pci`, `eth0`) to a stateless
+// WISP v1 WebSocket relay (`wss://dl-gateway.shadow3.work/_dl_wisp`).
 
 "use strict";
+
+const globalScope = typeof window !== "undefined" ? window : self;
 
 const MAGIC_0 = 0xD1;
 const MAGIC_1 = 0x4C;
 const HEADER_LEN = 11;
 const MAX_FRAME_PAYLOAD = 65536;
-
-// All 96 verified `DL.CommandRuntime` applets served by `/dl-bin/dl-bash`.
-const DL_COMMAND_CATALOG = [
-    "dl-bash", "bash", "sh", "rg", "grep", "find", "xargs",
-    "arch", "b2sum", "base32", "base64", "basename", "basenc", "cat", "cksum",
-    "comm", "cp", "csplit", "cut", "date", "dd", "df", "dir", "dircolors",
-    "dirname", "du", "echo", "env", "expand", "expr", "factor", "false", "fmt",
-    "fold", "head", "hostid", "hostname", "join", "kill", "link", "ln", "ls",
-    "md5sum", "mkdir", "mktemp", "more", "mv", "nice", "nl", "nohup", "nproc",
-    "numfmt", "od", "paste", "pathchk", "pr", "printenv", "printf", "ptx", "pwd",
-    "readlink", "realpath", "rm", "rmdir", "seq", "sha1sum", "sha224sum", "sha256sum",
-    "sha384sum", "sha512sum", "shred", "shuf", "sleep", "sort", "split", "sum", "sync",
-    "tac", "tail", "tee", "test", "timeout", "touch", "tr", "true", "truncate", "tsort",
-    "tty", "uname", "unexpand", "uniq", "unlink", "uptime", "vdir", "wc",
-    "whoami", "yes", "["
-];
 
 const S_IFMT = 0xF000;
 const S_IFDIR = 0x4000;
@@ -46,8 +26,34 @@ const S_IFLNK = 0xA000;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
+// ============================================================================
+// Host Transport (`MessagePort` in hidden iframe or Dedicated Worker fallback)
+// ============================================================================
+
+let hostPort = null;
+
+function postToHost(msg, transfer) {
+    if (hostPort) {
+        if (transfer && transfer.length > 0) {
+            hostPort.postMessage(msg, transfer);
+        } else {
+            hostPort.postMessage(msg);
+        }
+    } else if (typeof self.postMessage === "function") {
+        if (transfer && transfer.length > 0) {
+            self.postMessage(msg, transfer);
+        } else {
+            self.postMessage(msg);
+        }
+    }
+}
+
 let currentBootEpoch = 0;
-let emulator = null;
+let qemuInstance = null;
+let qemuFS = null;
+let activeConfig = null;
+let networkBridge = null;
+
 let opfsRootHandle = null;
 let opfsWorkspacesRoot = null;
 let opfsLinuxHome = null;
@@ -55,25 +61,247 @@ let activeWorkspaceName = null;
 let activeWorkspaceHandle = null;
 let suppressOpfsMirror = false;
 
-/** Sequential queue for OPFS write-through mutations from `virtio-9p`. */
+/** Sequential queue for OPFS write-through mutations from `virtio-9p` (`MEMFS`). */
 let opfsSyncQueue = Promise.resolve();
+const unsyncedOpfsPaths = new Set();
 
-/** @type {Map<string, { requestsOffset: number, reqInodeId: number, respInodeId: number }>} */
+/** @type {Map<string, { requestsOffset: number }>} */
 const activeToolPorts = new Map();
 
 /** Incoming `/dev/ttyS0` byte accumulator for `dl-guestd` frame parsing. */
 let rxBuffer = new Uint8Array(HEADER_LEN + MAX_FRAME_PAYLOAD * 2);
 let rxLen = 0;
 
-/** Paced outgoing `/dev/ttyS0` byte queue to avoid 16550A UART FIFO overruns. */
-const txChunks = [];
-let txPumpScheduled = false;
+/** Host -> Guest PTY RX queue (with `0x01` escaped as `[0x01, 0x01]` for `-nographic` `mon:stdio`). */
+const ptyRxQueue = [];
+let ptyRxOffset = 0;
+const ptyReadableListeners = new Set();
+const ptySignalListeners = new Set();
+let ptyPollNotifyCallbacks = [];
+let ptyTermios = {
+    iflag: 0,
+    oflag: 0,
+    cflag: 0x00BF, // CS8 | CREAD | HUPCL | B38400
+    lflag: 0,
+    cc: new Array(32).fill(0),
+};
+
+const customPty = {
+    get readable() {
+        return ptyRxQueue.length > 0;
+    },
+    get writable() {
+        return true;
+    },
+    onReadable(cb) {
+        if (typeof cb === "function") {
+            ptyReadableListeners.add(cb);
+        }
+        return {
+            dispose() {
+                ptyReadableListeners.delete(cb);
+            },
+        };
+    },
+    onSignal(cb) {
+        if (typeof cb === "function") {
+            ptySignalListeners.add(cb);
+        }
+        return {
+            dispose() {
+                ptySignalListeners.delete(cb);
+            },
+        };
+    },
+    ioctl(name, arg) {
+        if (name === "TCGETS") {
+            return ptyTermios;
+        }
+        if (name === "TCSETS" && arg) {
+            ptyTermios = {
+                iflag: arg.iflag || 0,
+                oflag: arg.oflag || 0,
+                cflag: arg.cflag || 0,
+                lflag: arg.lflag || 0,
+                cc: Array.isArray(arg.cc) ? arg.cc.slice() : ptyTermios.cc,
+            };
+            return 0;
+        }
+        if (name === "TIOCGWINSZ") {
+            return [80, 24];
+        }
+        return undefined;
+    },
+    read(length) {
+        const maxLen = typeof length === "number" && length > 0 ? length : 0;
+        if (maxLen === 0 || ptyRxQueue.length === 0) return new Uint8Array(0);
+        const chunks = [];
+        let total = 0;
+        while (total < maxLen && ptyRxQueue.length > 0) {
+            const head = ptyRxQueue[0];
+            const avail = head.byteLength - ptyRxOffset;
+            const take = Math.min(avail, maxLen - total);
+            chunks.push(head.subarray(ptyRxOffset, ptyRxOffset + take));
+            total += take;
+            ptyRxOffset += take;
+            if (ptyRxOffset >= head.byteLength) {
+                ptyRxQueue.shift();
+                ptyRxOffset = 0;
+            }
+        }
+        if (chunks.length === 1) return chunks[0].slice();
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+            out.set(c, off);
+            off += c.byteLength;
+        }
+        return out;
+    },
+    write(data) {
+        if (!data) return 0;
+        const bytes =
+            data instanceof Uint8Array
+                ? data
+                : ArrayBuffer.isView(data)
+                ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                : new Uint8Array(data);
+        for (let i = 0; i < bytes.byteLength; i++) {
+            appendRxByte(bytes[i]);
+        }
+        return bytes.byteLength;
+    },
+};
+
+function sendGuestSerialBytes(rawBytes) {
+    // QEMU `-nographic` multiplexes HMP Monitor on stdio via `0x01` (`Ctrl-A`).
+    // Escape every literal `0x01` byte as `[0x01, 0x01]` so binary framing passes untouched.
+    let extra = 0;
+    for (let i = 0; i < rawBytes.byteLength; i++) {
+        if (rawBytes[i] === 0x01) extra++;
+    }
+    let out;
+    if (extra === 0) {
+        out = rawBytes.slice();
+    } else {
+        out = new Uint8Array(rawBytes.byteLength + extra);
+        let j = 0;
+        for (let i = 0; i < rawBytes.byteLength; i++) {
+            const b = rawBytes[i];
+            if (b === 0x01) {
+                out[j++] = 0x01;
+                out[j++] = 0x01;
+            } else {
+                out[j++] = b;
+            }
+        }
+    }
+    ptyRxQueue.push(out);
+    for (const cb of Array.from(ptyReadableListeners)) {
+        try {
+            cb();
+        } catch (_) {}
+    }
+    if (ptyPollNotifyCallbacks.length > 0) {
+        const pending = ptyPollNotifyCallbacks;
+        ptyPollNotifyCallbacks = [];
+        for (const cb of pending) {
+            try {
+                if (typeof cb === "function") cb();
+                else if (cb && typeof cb.notify === "function") cb.notify();
+            } catch (_) {}
+        }
+    }
+}
+
+function installTtyPollOverride(mod) {
+    // Without this override, Emscripten's `TTY.stream_ops.poll` throws
+    // `ErrnoError(1006)` (`PTY_askToWaitAgain`) and stalls QEMU's I/O loop.
+    if (mod && mod.TTY && mod.TTY.stream_ops) {
+        mod.TTY.stream_ops.poll = function (_stream, _timeout, notify) {
+            if (!customPty.readable && notify != null) {
+                if (typeof notify.registerCleanupFunc === "function") {
+                    notify.registerCleanupFunc(() => {
+                        const idx = ptyPollNotifyCallbacks.indexOf(notify);
+                        if (idx !== -1) ptyPollNotifyCallbacks.splice(idx, 1);
+                    });
+                }
+                ptyPollNotifyCallbacks.push(notify);
+            }
+            return (customPty.readable ? 1 : 0) | (customPty.writable ? 4 : 0);
+        };
+    }
+}
+
+function appendRxByte(byte) {
+    if (rxLen >= rxBuffer.byteLength) {
+        const next = new Uint8Array(rxBuffer.byteLength * 2);
+        next.set(rxBuffer.subarray(0, rxLen), 0);
+        rxBuffer = next;
+    }
+    rxBuffer[rxLen++] = byte & 0xFF;
+
+    while (rxLen >= HEADER_LEN) {
+        if (rxBuffer[0] !== MAGIC_0 || rxBuffer[1] !== MAGIC_1) {
+            let magicPos = -1;
+            for (let i = 1; i + 1 < rxLen; i++) {
+                if (rxBuffer[i] === MAGIC_0 && rxBuffer[i + 1] === MAGIC_1) {
+                    magicPos = i;
+                    break;
+                }
+            }
+            if (magicPos === -1) {
+                rxBuffer[0] = rxBuffer[rxLen - 1];
+                rxLen = rxBuffer[0] === MAGIC_0 ? 1 : 0;
+                break;
+            }
+            rxBuffer.copyWithin(0, magicPos, rxLen);
+            rxLen -= magicPos;
+            if (rxLen < HEADER_LEN) break;
+        }
+
+        const tag = rxBuffer[2];
+        const handleId =
+            (rxBuffer[3] | (rxBuffer[4] << 8) | (rxBuffer[5] << 16) | (rxBuffer[6] << 24)) >>> 0;
+        const payloadLen =
+            (rxBuffer[7] | (rxBuffer[8] << 8) | (rxBuffer[9] << 16) | (rxBuffer[10] << 24)) >>> 0;
+
+        if (payloadLen > MAX_FRAME_PAYLOAD) {
+            rxBuffer.copyWithin(0, 2, rxLen);
+            rxLen -= 2;
+            continue;
+        }
+        const totalLen = HEADER_LEN + payloadLen;
+        if (rxLen < totalLen) break;
+
+        const payload = rxBuffer.slice(HEADER_LEN, totalLen);
+        rxBuffer.copyWithin(0, totalLen, rxLen);
+        rxLen -= totalLen;
+
+        postToHost(
+            {
+                type: "guest_frame",
+                bootEpoch: currentBootEpoch,
+                tag,
+                handleId,
+                payload: payload.buffer,
+            },
+            [payload.buffer]
+        );
+    }
+}
 
 function enqueueOpfsTask(fn) {
     opfsSyncQueue = opfsSyncQueue.then(fn).catch((err) => {
         console.warn("[dl-vm-worker] OPFS sync warning:", err);
     });
     return opfsSyncQueue;
+}
+
+function appendQueryParam(rawUrl, key, value) {
+    const parsed = new URL(rawUrl, globalScope.location ? globalScope.location.href : undefined);
+    parsed.searchParams.set(key, value);
+    return parsed.toString();
 }
 
 async function fetchBinaryAsset(url) {
@@ -84,41 +312,69 @@ async function fetchBinaryAsset(url) {
     return await resp.arrayBuffer();
 }
 
-async function decompressSnapshotIfNeeded(arrayBuffer, fzstdUrl) {
-    const bytes = new Uint8Array(arrayBuffer);
-    if (bytes.byteLength >= 4 &&
-        bytes[0] === 0x28 && bytes[1] === 0xB5 && bytes[2] === 0x2F && bytes[3] === 0xFD) {
-        // Zstandard magic `0xFD2FB528` (little-endian).
-        if (typeof self.DecompressionStream === "function") {
+function loadClassicScript(url) {
+    return new Promise((resolve, reject) => {
+        if (typeof importScripts === "function") {
             try {
-                const ds = new self.DecompressionStream("zstd");
+                importScripts(url);
+                resolve();
+            } catch (err) {
+                reject(err);
+            }
+            return;
+        }
+        const s = document.createElement("script");
+        s.src = url;
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error(`Failed to load script ${url}`));
+        document.head.appendChild(s);
+    });
+}
+
+async function decompressIfNeeded(arrayBuffer, fzstdUrl) {
+    const bytes = new Uint8Array(arrayBuffer);
+    if (
+        bytes.byteLength >= 4 &&
+        bytes[0] === 0x28 &&
+        bytes[1] === 0xB5 &&
+        bytes[2] === 0x2F &&
+        bytes[3] === 0xFD
+    ) {
+        if (typeof globalScope.DecompressionStream === "function") {
+            try {
+                const ds = new globalScope.DecompressionStream("zstd");
                 const blob = new Blob([bytes]);
-                const decompressed = await new Response(blob.stream().pipeThrough(ds)).arrayBuffer();
-                return decompressed;
+                return await new Response(blob.stream().pipeThrough(ds)).arrayBuffer();
             } catch (_) {
-                // Fall through to bundled `fzstd` pure-JS decoder.
+                // Fall back to bundled pure-JS `fzstd`.
             }
         }
-        if (!self.fzstd && fzstdUrl) {
-            self.importScripts(fzstdUrl);
+        if (!globalScope.fzstd && fzstdUrl) {
+            await loadClassicScript(fzstdUrl);
         }
-        if (self.fzstd && typeof self.fzstd.decompress === "function") {
-            const out = self.fzstd.decompress(bytes);
+        if (globalScope.fzstd && typeof globalScope.fzstd.decompress === "function") {
+            const out = globalScope.fzstd.decompress(bytes);
             return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
         }
-        throw new Error("Zstandard snapshot decompression requires fzstd.js or browser DecompressionStream('zstd')");
+        throw new Error(
+            "Zstandard decompression requires fzstd.js or browser DecompressionStream('zstd')"
+        );
     }
     if (bytes.byteLength >= 2 && bytes[0] === 0x1F && bytes[1] === 0x8B) {
-        // Gzip magic `0x1F 0x8B`.
-        if (typeof self.DecompressionStream !== "function") {
+        if (typeof globalScope.DecompressionStream !== "function") {
             throw new Error("DecompressionStream('gzip') is unavailable in this browser");
         }
-        const ds = new self.DecompressionStream("gzip");
+        const ds = new globalScope.DecompressionStream("gzip");
         const blob = new Blob([bytes]);
         return await new Response(blob.stream().pipeThrough(ds)).arrayBuffer();
     }
     return arrayBuffer;
 }
+
+// ============================================================================
+// OPFS Helpers
+// ============================================================================
 
 let opfsInitPromise = null;
 let opfsInitRootName = null;
@@ -130,14 +386,18 @@ async function initOpfsHandles(opfsRootDirName) {
     }
     opfsInitRootName = targetName;
     opfsInitPromise = (async () => {
-        if (!self.navigator || !self.navigator.storage || typeof self.navigator.storage.getDirectory !== "function") {
+        if (
+            !globalScope.navigator ||
+            !globalScope.navigator.storage ||
+            typeof globalScope.navigator.storage.getDirectory !== "function"
+        ) {
             opfsRootHandle = null;
             opfsWorkspacesRoot = null;
             opfsLinuxHome = null;
             return;
         }
         try {
-            const storageRoot = await self.navigator.storage.getDirectory();
+            const storageRoot = await globalScope.navigator.storage.getDirectory();
             opfsRootHandle = await storageRoot.getDirectoryHandle(targetName, { create: true });
             opfsWorkspacesRoot = await opfsRootHandle.getDirectoryHandle("workspaces", { create: true });
             opfsLinuxHome = await opfsRootHandle.getDirectoryHandle("linux-home", { create: true });
@@ -175,506 +435,162 @@ function validateHomeRelSubpath(rawRel, requireNonEmpty) {
     return parts;
 }
 
-function reset9pWorkspaceNode(fs, targetGuestPath) {
-    const existing = fs.SearchPath("/workspace");
-    if (existing && existing.id !== -1) {
-        const inode = fs.inodes[existing.id];
-        if (inode && (inode.mode & S_IFMT) === S_IFDIR) {
-            clear9pDirectoryChildren(fs, "/workspace");
-        }
-        try {
-            fs.Unlink(0, "workspace");
-        } catch (_) {
-            if (fs.inodes[0] && fs.inodes[0].direntries instanceof Map) {
-                fs.inodes[0].direntries.delete("workspace");
-            }
-        }
-    }
-    if (targetGuestPath) {
-        ensure9pDir(fs, targetGuestPath);
-        fs.CreateSymlink("workspace", 0, targetGuestPath);
-    } else {
-        ensure9pDir(fs, "/workspace");
-    }
-}
-
-// ============================================================================
-// `v86` `fs9p` Virtual Tree Helpers & Live OPFS / `/dl-port` Hooks
-// ============================================================================
-
-function ensure9pDir(fs, fullPath) {
-    const parts = fullPath.split("/").filter(Boolean);
-    let parentId = 0;
-    let accum = "";
-    for (const part of parts) {
-        accum += "/" + part;
-        const found = fs.SearchPath(accum);
-        if (found && found.id !== -1) {
-            parentId = found.id;
-        } else {
-            parentId = fs.CreateDirectory(part, parentId);
-        }
-    }
-    return parentId;
-}
-
-function write9pBinaryFile(fs, fullPath, uint8, mode) {
-    const parts = fullPath.split("/").filter(Boolean);
-    if (parts.length === 0) return -1;
-    const leaf = parts.pop();
-    const parentPath = "/" + parts.join("/");
-    const parentId = parts.length === 0 ? 0 : ensure9pDir(fs, parentPath);
-    const existing = fs.SearchPath(fullPath);
-    const copy = new Uint8Array(uint8.byteLength);
-    copy.set(uint8);
-    let inodeId;
-    if (existing && existing.id !== -1) {
-        inodeId = existing.id;
-    } else {
-        inodeId = fs.CreateFile(leaf, parentId);
-    }
-    fs.inodedata[inodeId] = copy;
-    const inode = fs.inodes[inodeId];
-    if (inode) {
-        inode.size = copy.byteLength;
-        inode.status = 0;
-        if (typeof mode === "number") {
-            inode.mode = S_IFREG | (mode & 0o7777);
-        }
-    }
-    return inodeId;
-}
-
-function ensure9pSymlink(fs, fullPath, target) {
-    const existing = fs.SearchPath(fullPath);
-    if (existing && existing.id !== -1) {
-        return existing.id;
-    }
-    const parts = fullPath.split("/").filter(Boolean);
-    const leaf = parts.pop();
-    const parentId = parts.length === 0 ? 0 : ensure9pDir(fs, "/" + parts.join("/"));
-    return fs.CreateSymlink(leaf, parentId, target);
-}
-
-function clear9pDirectoryChildren(fs, dirPath) {
-    const found = fs.SearchPath(dirPath);
-    if (!found || found.id === -1) return;
-    const dirId = found.id;
-    const inode = fs.inodes[dirId];
-    if (!inode || !inode.direntries) return;
-
-    // `v86` `FS` stores directory children in `inode.direntries` (`Map<string, number>`).
-    if (inode.direntries instanceof Map) {
-        const names = Array.from(inode.direntries.keys()).filter((n) => n !== "." && n !== "..");
-        for (const name of names) {
-            const childId = inode.direntries.get(name);
-            const child = fs.inodes[childId];
-            if (child && (child.mode & S_IFMT) === S_IFDIR) {
-                clear9pDirectoryChildren(fs, `${dirPath}/${name}`);
-            }
-            try {
-                fs.Unlink(dirId, name);
-            } catch (_) {
-                inode.direntries.delete(name);
-            }
-        }
-    }
-}
-
-function resolve9pPath(fs, inodeId) {
-    if (inodeId === 0) return "/";
-    // Walk parent pointers (`direntries.get("..")` or `fs.GetParent`) up to root 0.
-    const segments = [];
-    let cur = inodeId;
-    let guard = 0;
-    while (cur > 0 && guard++ < 64) {
-        let parentId = -1;
-        const curInode = fs.inodes[cur];
-        if (
-            curInode &&
-            (curInode.mode & S_IFMT) === S_IFDIR &&
-            curInode.direntries instanceof Map &&
-            curInode.direntries.has("..")
-        ) {
-            parentId = curInode.direntries.get("..");
-        } else if (
-            typeof fs.GetParent === "function" &&
-            curInode &&
-            (curInode.mode & S_IFMT) === S_IFDIR
-        ) {
-            const candidate = fs.GetParent(cur);
-            if (typeof candidate === "number" && candidate >= 0) {
-                parentId = candidate;
-            }
-        }
-        if (typeof parentId !== "number" || parentId < 0) {
-            // Scan directory inodes to locate parent entry.
-            for (let i = 0; i < fs.inodes.length; i++) {
-                const candidate = fs.inodes[i];
-                if (candidate && candidate.direntries instanceof Map) {
-                    for (const [entryName, childId] of candidate.direntries.entries()) {
-                        if (entryName !== "." && entryName !== ".." && childId === cur) {
-                            segments.push(entryName);
-                            parentId = i;
-                            break;
-                        }
-                    }
-                    if (parentId >= 0) break;
-                }
-            }
-            if (parentId < 0) return null;
-        } else {
-            const parentInode = fs.inodes[parentId];
-            let foundName = null;
-            if (parentInode && parentInode.direntries instanceof Map) {
-                for (const [entryName, childId] of parentInode.direntries.entries()) {
-                    if (entryName !== "." && entryName !== ".." && childId === cur) {
-                        foundName = entryName;
-                        break;
-                    }
-                }
-            }
-            if (!foundName) return null;
-            segments.push(foundName);
-        }
-        cur = parentId;
-    }
-    if (cur !== 0) return null;
-    segments.reverse();
-    return "/" + segments.join("/");
-}
-
 async function readOpfsFileBytes(fileHandle) {
-    if (typeof fileHandle.createSyncAccessHandle === "function") {
-        try {
-            const sync = await fileHandle.createSyncAccessHandle();
-            try {
-                const sz = sync.getSize();
-                const bytes = new Uint8Array(sz);
-                if (sz > 0) sync.read(bytes, { at: 0 });
-                return bytes;
-            } finally {
-                sync.close();
-            }
-        } catch (_) {
-            // Fall through to async `getFile()` when exclusive sync lock is unavailable.
-        }
-    }
     const file = await fileHandle.getFile();
     return new Uint8Array(await file.arrayBuffer());
 }
 
-async function hydrate9pFromOpfsDir(fs, mountPrefix, dirHandle) {
-    if (!dirHandle || typeof dirHandle.entries !== "function") return;
-    suppressOpfsMirror = true;
-    try {
-        ensure9pDir(fs, mountPrefix);
-        for await (const [name, handle] of dirHandle.entries()) {
-            const childVirtualPath = `${mountPrefix}/${name}`;
-            if (handle.kind === "directory") {
-                ensure9pDir(fs, childVirtualPath);
-                await hydrate9pFromOpfsDir(fs, childVirtualPath, handle);
-            } else if (handle.kind === "file") {
-                const bytes = await readOpfsFileBytes(handle);
-                write9pBinaryFile(fs, childVirtualPath, bytes, 0o644);
-            }
-        }
-    } finally {
-        suppressOpfsMirror = false;
+async function ensureOpfsSubdir(baseHandle, relDir) {
+    let cur = baseHandle;
+    for (const seg of relDir.split("/").filter(Boolean)) {
+        cur = await cur.getDirectoryHandle(seg, { create: true });
     }
+    return cur;
 }
 
-const unsyncedOpfsPaths = new Set();
-
-function opfsDirtyKey(rootHandle, relPath) {
-    const scope = rootHandle === opfsLinuxHome ? "root" : (activeWorkspaceName || "");
-    return `${scope}:${relPath}`;
+async function persistOpfsDir(baseHandle, relPath) {
+    if (!baseHandle || !relPath) return;
+    await ensureOpfsSubdir(baseHandle, relPath);
 }
 
-async function persistOpfsFile(rootHandle, relPath, uint8Data) {
-    if (!rootHandle) return;
+async function persistOpfsFile(baseHandle, relPath, bytes) {
+    if (!baseHandle || !relPath) return;
     const parts = relPath.split("/").filter(Boolean);
-    if (parts.length === 0) return;
-    const normRel = parts.join("/");
-    const dirtyKey = opfsDirtyKey(rootHandle, normRel);
     const leaf = parts.pop();
-    let dir = rootHandle;
-    for (const seg of parts) {
-        if (seg === "." || seg === "..") return;
-        dir = await dir.getDirectoryHandle(seg, { create: true });
-    }
-    const fileHandle = await dir.getFileHandle(leaf, { create: true });
-    if (typeof fileHandle.createSyncAccessHandle === "function") {
-        try {
-            const sync = await fileHandle.createSyncAccessHandle();
-            try {
-                sync.truncate(0);
-                if (uint8Data.byteLength > 0) {
-                    sync.write(uint8Data, { at: 0 });
-                }
-                sync.flush();
-            } finally {
-                sync.close();
-            }
-            unsyncedOpfsPaths.delete(dirtyKey);
-            return;
-        } catch (_) {
-            // Fall through to `createWritable()` if another tab holds an exclusive lock.
-        }
-    }
-    if (typeof fileHandle.createWritable === "function") {
-        try {
-            const writable = await fileHandle.createWritable();
-            try {
-                await writable.write(uint8Data);
-            } finally {
-                await writable.close();
-            }
-            unsyncedOpfsPaths.delete(dirtyKey);
-            return;
-        } catch (_) {
-            // Fall back to live in-memory `fs9p` state when OPFS is unwritable.
-        }
-    }
-    unsyncedOpfsPaths.add(dirtyKey);
+    if (!leaf) return;
+    const dir = await ensureOpfsSubdir(baseHandle, parts.join("/"));
+    const fh = await dir.getFileHandle(leaf, { create: true });
+    const writable = await fh.createWritable();
+    await writable.write(bytes);
+    await writable.close();
 }
 
-async function persistOpfsDir(rootHandle, relPath) {
-    if (!rootHandle) return;
+async function removeOpfsEntry(baseHandle, relPath) {
+    if (!baseHandle || !relPath) return;
     const parts = relPath.split("/").filter(Boolean);
-    let dir = rootHandle;
-    for (const seg of parts) {
-        if (seg === "." || seg === "..") return;
-        dir = await dir.getDirectoryHandle(seg, { create: true });
-    }
-}
-
-async function removeOpfsEntry(rootHandle, relPath) {
-    if (!rootHandle) return;
-    const parts = relPath.split("/").filter(Boolean);
-    if (parts.length === 0) return;
-    unsyncedOpfsPaths.delete(opfsDirtyKey(rootHandle, parts.join("/")));
     const leaf = parts.pop();
-    let dir = rootHandle;
-    try {
-        for (const seg of parts) {
+    if (!leaf) return;
+    let dir = baseHandle;
+    for (const seg of parts) {
+        try {
             dir = await dir.getDirectoryHandle(seg, { create: false });
+        } catch (_) {
+            return;
         }
+    }
+    try {
         await dir.removeEntry(leaf, { recursive: true });
     } catch (_) {}
 }
 
-function drainToolPortRequests(fs, token, portState) {
-    const raw = fs.inodedata[portState.reqInodeId];
-    const inode = fs.inodes[portState.reqInodeId];
-    if (!raw || !inode) return;
-    const total = Math.min(inode.size, raw.byteLength);
-    let scan = portState.requestsOffset;
-    while (scan < total) {
-        let nl = -1;
-        for (let i = scan; i < total; i++) {
-            if (raw[i] === 0x0A) {
-                nl = i;
-                break;
-            }
-        }
-        if (nl === -1) break;
-        const lineBytes = raw.subarray(scan, nl);
-        const line = textDecoder.decode(lineBytes);
-        scan = nl + 1;
-        if (line.length > 0) {
-            self.postMessage({
-                type: "tool_port_request",
-                bootEpoch: currentBootEpoch,
-                token,
-                line,
-            });
+async function snapshotOpfsTree(dirHandle, prefix = "") {
+    const entries = [];
+    if (!dirHandle || typeof dirHandle.entries !== "function") return entries;
+    for await (const [name, handle] of dirHandle.entries()) {
+        if (!name || name === "." || name === "..") continue;
+        const rel = prefix ? `${prefix}/${name}` : name;
+        if (handle.kind === "directory") {
+            entries.push({ kind: "dir", rel });
+            const sub = await snapshotOpfsTree(handle, rel);
+            entries.push(...sub);
+        } else if (handle.kind === "file") {
+            try {
+                const bytes = await readOpfsFileBytes(handle);
+                entries.push({ kind: "file", rel, bytes });
+            } catch (_) {}
         }
     }
-    portState.requestsOffset = scan;
+    return entries;
 }
 
-function on9pInodeMutated(fs, inodeId) {
-    if (suppressOpfsMirror) return;
-    const fullPath = resolve9pPath(fs, inodeId);
-    if (!fullPath) return;
+// ============================================================================
+// Emscripten `MEMFS` Helpers & Live Write-Through / `/dl-port` Hooks
+// ============================================================================
 
-    if (fullPath.startsWith("/dl-port/")) {
-        const rest = fullPath.slice("/dl-port/".length);
-        const slash = rest.indexOf("/");
-        if (slash > 0) {
-            const token = rest.slice(0, slash);
-            const sub = rest.slice(slash + 1);
-            if (sub === "requests") {
-                const state = activeToolPorts.get(token);
-                if (state) {
-                    drainToolPortRequests(fs, token, state);
-                }
+function ensureMemfsDir(FS, fullPath, mode = 0o755) {
+    const parts = fullPath.split("/").filter(Boolean);
+    let cur = "";
+    for (const part of parts) {
+        cur += "/" + part;
+        try {
+            const info = FS.analyzePath(cur);
+            if (!info.exists) {
+                FS.mkdir(cur, mode);
             }
+        } catch (_) {
+            try {
+                FS.mkdir(cur, mode);
+            } catch (_) {}
         }
+    }
+}
+
+function clearMemfsChildren(FS, dirPath) {
+    let entries;
+    try {
+        entries = FS.readdir(dirPath);
+    } catch (_) {
         return;
     }
-
-    const inode = fs.inodes[inodeId];
-    const raw = fs.inodedata[inodeId];
-    const size = inode ? inode.size : 0;
-    const snapshot = raw ? new Uint8Array(raw.subarray(0, size)) : new Uint8Array(0);
-
-    if (fullPath.startsWith("/workspace/") && activeWorkspaceHandle) {
-        const rel = fullPath.slice("/workspace/".length);
-        const targetHandle = activeWorkspaceHandle;
-        enqueueOpfsTask(() => persistOpfsFile(targetHandle, rel, snapshot));
-    } else if (fullPath.startsWith("/root/") && opfsLinuxHome) {
-        const rel = fullPath.slice("/root/".length);
-        enqueueOpfsTask(() => persistOpfsFile(opfsLinuxHome, rel, snapshot));
+    for (const name of entries) {
+        if (name === "." || name === "..") continue;
+        const childPath = dirPath === "/" ? `/${name}` : `${dirPath}/${name}`;
+        let st;
+        try {
+            st = FS.lstat(childPath);
+        } catch (_) {
+            continue;
+        }
+        if ((st.mode & S_IFMT) === S_IFDIR) {
+            clearMemfsChildren(FS, childPath);
+            try {
+                FS.rmdir(childPath);
+            } catch (_) {}
+        } else {
+            try {
+                FS.unlink(childPath);
+            } catch (_) {}
+        }
     }
 }
 
-function install9pStorageDedup(fs) {
-    if (!fs || !fs.storage || fs.storage.__dlDeduped || typeof fs.storage.load_from_server !== "function") {
+function removeMemfsEntry(FS, fullPath) {
+    let st;
+    try {
+        st = FS.lstat(fullPath);
+    } catch (_) {
         return;
     }
-    fs.storage.__dlDeduped = true;
-    const origLoadFromServer = fs.storage.load_from_server.bind(fs.storage);
-    const inflight = new Map();
-    fs.storage.load_from_server = function (name, size) {
-        const key = String(name);
-        if (inflight.has(key)) {
-            return inflight.get(key);
-        }
-        const promise = Promise.resolve()
-            .then(() => origLoadFromServer(name, size))
-            .finally(() => {
-                inflight.delete(key);
-            });
-        inflight.set(key, promise);
-        return promise;
-    };
-    // `v86` calls `storage.uncache(sha256sum)` on every `CloseInode`, which would
-    // re-fetch immutable `rootfs-flat` chunks (`dl-bash`, `busybox`, `ld-musl`) repeatedly.
-    // Modified files shadow the base chunk in `fs.inodedata[inodeId]` (`status = 0`).
-    if (typeof fs.storage.uncache === "function") {
-        fs.storage.uncache = function () {};
+    if ((st.mode & S_IFMT) === S_IFDIR) {
+        clearMemfsChildren(FS, fullPath);
+        try {
+            FS.rmdir(fullPath);
+        } catch (_) {}
+    } else {
+        try {
+            FS.unlink(fullPath);
+        } catch (_) {}
     }
 }
 
-function install9pInterceptors(fs) {
-    if (!fs || fs.__dlHooked) return;
-    fs.__dlHooked = true;
-
-    if (typeof fs.Write === "function") {
-        const origWrite = fs.Write.bind(fs);
-        fs.Write = async function (id, offset, count, buffer) {
-            const res = await origWrite(id, offset, count, buffer);
-            on9pInodeMutated(fs, id);
-            return res;
-        };
+function writeMemfsFile(FS, fullPath, bytes, mode = 0o644) {
+    const idx = fullPath.lastIndexOf("/");
+    if (idx > 0) {
+        ensureMemfsDir(FS, fullPath.slice(0, idx), 0o755);
     }
-
-    if (typeof fs.ChangeSize === "function") {
-        const origChangeSize = fs.ChangeSize.bind(fs);
-        fs.ChangeSize = async function (id, newSize) {
-            const res = await origChangeSize(id, newSize);
-            on9pInodeMutated(fs, id);
-            return res;
-        };
-    }
-
-    if (typeof fs.CreateFile === "function") {
-        const origCreateFile = fs.CreateFile.bind(fs);
-        fs.CreateFile = function (filename, parentId) {
-            const id = origCreateFile(filename, parentId);
-            on9pInodeMutated(fs, id);
-            return id;
-        };
-    }
-
-    if (typeof fs.CreateDirectory === "function") {
-        const origCreateDir = fs.CreateDirectory.bind(fs);
-        fs.CreateDirectory = function (filename, parentId) {
-            const id = origCreateDir(filename, parentId);
-            if (!suppressOpfsMirror) {
-                const fullPath = resolve9pPath(fs, id);
-                if (fullPath && fullPath.startsWith("/workspace/") && activeWorkspaceHandle) {
-                    const rel = fullPath.slice("/workspace/".length);
-                    const targetHandle = activeWorkspaceHandle;
-                    enqueueOpfsTask(() => persistOpfsDir(targetHandle, rel));
-                } else if (fullPath && fullPath.startsWith("/root/") && opfsLinuxHome) {
-                    const rel = fullPath.slice("/root/".length);
-                    enqueueOpfsTask(() => persistOpfsDir(opfsLinuxHome, rel));
-                }
-            }
-            return id;
-        };
-    }
-
-    if (typeof fs.Unlink === "function") {
-        const origUnlink = fs.Unlink.bind(fs);
-        fs.Unlink = function (parentId, name) {
-            const parentPath = suppressOpfsMirror ? null : resolve9pPath(fs, parentId);
-            const res = origUnlink(parentId, name);
-            if (!suppressOpfsMirror && parentPath) {
-                const fullPath = parentPath === "/" ? `/${name}` : `${parentPath}/${name}`;
-                if (fullPath.startsWith("/workspace/") && activeWorkspaceHandle) {
-                    const rel = fullPath.slice("/workspace/".length);
-                    const targetHandle = activeWorkspaceHandle;
-                    enqueueOpfsTask(() => removeOpfsEntry(targetHandle, rel));
-                } else if (fullPath.startsWith("/root/") && opfsLinuxHome) {
-                    const rel = fullPath.slice("/root/".length);
-                    enqueueOpfsTask(() => removeOpfsEntry(opfsLinuxHome, rel));
-                }
-            }
-            return res;
-        };
-    }
-
-    if (typeof fs.Rename === "function") {
-        const origRename = fs.Rename.bind(fs);
-        fs.Rename = async function (oldDirId, oldName, newDirId, newName) {
-            const oldParent = suppressOpfsMirror ? null : resolve9pPath(fs, oldDirId);
-            const res = await origRename(oldDirId, oldName, newDirId, newName);
-            if (!suppressOpfsMirror) {
-                if (oldParent) {
-                    const oldFull = oldParent === "/" ? `/${oldName}` : `${oldParent}/${oldName}`;
-                    if (oldFull.startsWith("/workspace/") && activeWorkspaceHandle) {
-                        const targetHandle = activeWorkspaceHandle;
-                        enqueueOpfsTask(() => removeOpfsEntry(targetHandle, oldFull.slice("/workspace/".length)));
-                    } else if (oldFull.startsWith("/root/") && opfsLinuxHome) {
-                        enqueueOpfsTask(() => removeOpfsEntry(opfsLinuxHome, oldFull.slice("/root/".length)));
-                    }
-                }
-                const newParent = resolve9pPath(fs, newDirId);
-                if (newParent) {
-                    const newFull = newParent === "/" ? `/${newName}` : `${newParent}/${newName}`;
-                    const found = fs.SearchPath(newFull);
-                    if (found && found.id !== -1) {
-                        on9pInodeMutated(fs, found.id);
-                    }
-                }
-            }
-            return res;
-        };
-    }
+    FS.writeFile(fullPath, bytes, { mode });
 }
 
-async function populateDlBinIfNeeded(fs, dlBashUrl) {
+function populateMemfsFromSnapshot(FS, guestBase, entries) {
     suppressOpfsMirror = true;
     try {
-        ensure9pDir(fs, "/workspace");
-        ensure9pDir(fs, "/root");
-        ensure9pDir(fs, "/dl-bin");
-        ensure9pDir(fs, "/dl-port");
-
-        const existingBash = fs.SearchPath("/dl-bin/dl-bash");
-        if ((!existingBash || existingBash.id === -1) && dlBashUrl) {
-            const bashBuf = await fetchBinaryAsset(dlBashUrl);
-            write9pBinaryFile(fs, "/dl-bin/dl-bash", new Uint8Array(bashBuf), 0o755);
-        }
-        const checkPrimary = fs.SearchPath("/dl-bin/dl-bash");
-        if (checkPrimary && checkPrimary.id !== -1) {
-            for (const applet of DL_COMMAND_CATALOG) {
-                if (applet === "dl-bash") continue;
-                ensure9pSymlink(fs, `/dl-bin/${applet}`, "/dl-bin/dl-bash");
+        ensureMemfsDir(FS, guestBase, 0o755);
+        for (const item of entries) {
+            const target = `${guestBase}/${item.rel}`;
+            if (item.kind === "dir") {
+                ensureMemfsDir(FS, target, 0o755);
+            } else if (item.kind === "file") {
+                writeMemfsFile(FS, target, item.bytes, 0o644);
             }
         }
     } finally {
@@ -682,233 +598,1400 @@ async function populateDlBinIfNeeded(fs, dlBashUrl) {
     }
 }
 
-// ============================================================================
-// `/dev/ttyS0` Binary Multiplexer Frame Parser & Paced Sender
-// ============================================================================
-
-function appendRxByte(byte) {
-    if (rxLen >= rxBuffer.byteLength) {
-        const next = new Uint8Array(rxBuffer.byteLength * 2);
-        next.set(rxBuffer.subarray(0, rxLen));
-        rxBuffer = next;
-    }
-    rxBuffer[rxLen++] = byte & 0xFF;
-
-    let consumed = 0;
-    while (rxLen - consumed >= HEADER_LEN) {
-        if (rxBuffer[consumed] !== MAGIC_0 || rxBuffer[consumed + 1] !== MAGIC_1) {
-            consumed++;
-            continue;
+function readMemfsNodeBytes(FS, node) {
+    if (!node) return new Uint8Array(0);
+    try {
+        const len = node.usedBytes || 0;
+        if (!node.contents || len === 0) return new Uint8Array(0);
+        if (node.contents instanceof Uint8Array) {
+            return node.contents.slice(0, len);
         }
-        const tag = rxBuffer[consumed + 2];
-        const view = new DataView(rxBuffer.buffer, rxBuffer.byteOffset + consumed, HEADER_LEN);
-        const handleId = view.getUint32(3, true);
-        const payloadLen = view.getUint32(7, true);
-        if (payloadLen > MAX_FRAME_PAYLOAD) {
-            consumed += 2;
-            continue;
-        }
-        if (rxLen - consumed < HEADER_LEN + payloadLen) {
-            break;
-        }
-        const payloadCopy = rxBuffer.slice(consumed + HEADER_LEN, consumed + HEADER_LEN + payloadLen);
-        consumed += HEADER_LEN + payloadLen;
-        self.postMessage(
-            {
-                type: "guest_frame",
-                bootEpoch: currentBootEpoch,
-                tag,
-                handleId,
-                payload: payloadCopy.buffer,
-            },
-            [payloadCopy.buffer]
-        );
-    }
-
-    if (consumed > 0) {
-        if (consumed < rxLen) {
-            rxBuffer.copyWithin(0, consumed, rxLen);
-        }
-        rxLen -= consumed;
+        return new Uint8Array(node.contents).slice(0, len);
+    } catch (_) {
+        return new Uint8Array(0);
     }
 }
 
-function pumpSerialTx() {
-    txPumpScheduled = false;
-    if (!emulator || txChunks.length === 0) return;
-
-    // If `v86` exposes `serial_send_bytes(0, Uint8Array)`, send directly into UART ring;
-    // otherwise feed paced slices via `bus.send("serial0-input", byte)`.
-    const BATCH_BYTES = 1024;
-    let budget = BATCH_BYTES;
-    while (txChunks.length > 0 && budget > 0) {
-        const front = txChunks[0];
-        if (typeof emulator.serial_send_bytes === "function") {
-            txChunks.shift();
-            emulator.serial_send_bytes(0, front.data.subarray(front.offset));
-            continue;
-        }
-        const remaining = front.data.byteLength - front.offset;
-        const n = Math.min(remaining, budget);
-        for (let i = 0; i < n; i++) {
-            emulator.bus.send("serial0-input", front.data[front.offset + i]);
-        }
-        front.offset += n;
-        budget -= n;
-        if (front.offset >= front.data.byteLength) {
-            txChunks.shift();
-        }
+function resolveOpfsTargetForHost9p(fullPath) {
+    if (!fullPath || typeof fullPath !== "string") return null;
+    if (fullPath.startsWith("/host9p/root/")) {
+        const rel = fullPath.slice("/host9p/root/".length);
+        if (!rel || !opfsLinuxHome) return null;
+        return { base: opfsLinuxHome, rel, key: `root:${rel}` };
     }
+    if (fullPath.startsWith("/host9p/workspace/")) {
+        const rel = fullPath.slice("/host9p/workspace/".length);
+        if (!rel) return null;
+        const homeRel = parseGuestHomeRel(activeWorkspaceName);
+        if (homeRel !== null) {
+            if (!opfsLinuxHome) return null;
+            const opfsRel = homeRel ? `${homeRel}/${rel}` : rel;
+            return { base: opfsLinuxHome, rel: opfsRel, key: `root:${opfsRel}` };
+        }
+        if (!activeWorkspaceHandle) return null;
+        return { base: activeWorkspaceHandle, rel, key: `${activeWorkspaceName}:${rel}` };
+    }
+    return null;
+}
 
-    if (txChunks.length > 0 && !txPumpScheduled) {
-        txPumpScheduled = true;
-        setTimeout(pumpSerialTx, 2);
+function scheduleOpfsWrite(fullPath, bytes) {
+    const target = resolveOpfsTargetForHost9p(fullPath);
+    if (!target) return;
+    unsyncedOpfsPaths.add(target.key);
+    enqueueOpfsTask(async () => {
+        try {
+            await persistOpfsFile(target.base, target.rel, bytes);
+        } finally {
+            unsyncedOpfsPaths.delete(target.key);
+        }
+    });
+}
+
+function scheduleOpfsMkdir(fullPath) {
+    const target = resolveOpfsTargetForHost9p(fullPath);
+    if (!target) return;
+    enqueueOpfsTask(() => persistOpfsDir(target.base, target.rel));
+}
+
+function scheduleOpfsRemove(fullPath) {
+    const target = resolveOpfsTargetForHost9p(fullPath);
+    if (!target) return;
+    unsyncedOpfsPaths.add(target.key);
+    enqueueOpfsTask(async () => {
+        try {
+            await removeOpfsEntry(target.base, target.rel);
+        } finally {
+            unsyncedOpfsPaths.delete(target.key);
+        }
+    });
+}
+
+function inspectToolPortWrite(FS, node) {
+    if (!node || activeToolPorts.size === 0) return;
+    let fullPath;
+    try {
+        fullPath = FS.getPath(node);
+    } catch (_) {
+        return;
+    }
+    if (!fullPath.startsWith("/host9p/dl-port/") || !fullPath.endsWith("/requests")) return;
+    const token = fullPath.slice("/host9p/dl-port/".length, -"/requests".length);
+    const portState = activeToolPorts.get(token);
+    if (!portState) return;
+    const total = node.usedBytes || 0;
+    if (total <= portState.requestsOffset) return;
+    const raw =
+        node.contents instanceof Uint8Array
+            ? node.contents.subarray(portState.requestsOffset, total)
+            : new Uint8Array(node.contents || []).subarray(portState.requestsOffset, total);
+    const text = textDecoder.decode(raw);
+    const lastNewline = text.lastIndexOf("\n");
+    if (lastNewline < 0) return;
+    const completeChunk = text.slice(0, lastNewline + 1);
+    portState.requestsOffset += textEncoder.encode(completeChunk).byteLength;
+    for (const line of completeChunk.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        postToHost({
+            type: "tool_port_request",
+            bootEpoch: currentBootEpoch,
+            token,
+            line: trimmed,
+        });
     }
 }
 
-function sendSerialBytes(uint8) {
-    if (!emulator) return;
-    const copy = new Uint8Array(uint8.byteLength);
-    copy.set(uint8);
-    txChunks.push({ data: copy, offset: 0 });
-    if (!txPumpScheduled) {
-        txPumpScheduled = true;
-        pumpSerialTx();
+function installMemfsHooks(FS) {
+    const probeDir = "/__dl_hook_probe__";
+    const probeFile = `${probeDir}/f`;
+    FS.mkdir(probeDir, 0o755);
+    FS.writeFile(probeFile, new Uint8Array(0));
+    const dirNode = FS.lookupPath(probeDir).node;
+    const fileNode = FS.lookupPath(probeFile).node;
+    const dirOps = dirNode.node_ops;
+    const fileNodeOps = fileNode.node_ops;
+    const fileStreamOps = fileNode.stream_ops;
+
+    if (!fileStreamOps.__dlHooked) {
+        fileStreamOps.__dlHooked = true;
+        const origWrite = fileStreamOps.write;
+        fileStreamOps.write = function (stream, buffer, offset, length, position, canOwn) {
+            const ret = origWrite.call(this, stream, buffer, offset, length, position, canOwn);
+            if (!suppressOpfsMirror && stream && stream.node) {
+                inspectToolPortWrite(FS, stream.node);
+                try {
+                    const p = FS.getPath(stream.node);
+                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
+                        scheduleOpfsWrite(p, readMemfsNodeBytes(FS, stream.node));
+                    }
+                } catch (_) {}
+            }
+            return ret;
+        };
     }
+
+    if (!fileNodeOps.__dlHooked) {
+        fileNodeOps.__dlHooked = true;
+        const origSetattr = fileNodeOps.setattr;
+        fileNodeOps.setattr = function (node, attr) {
+            const ret = origSetattr.call(this, node, attr);
+            if (!suppressOpfsMirror && attr && typeof attr.size === "number" && node) {
+                try {
+                    const p = FS.getPath(node);
+                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
+                        scheduleOpfsWrite(p, readMemfsNodeBytes(FS, node));
+                    }
+                } catch (_) {}
+            }
+            return ret;
+        };
+    }
+
+    if (!dirOps.__dlHooked) {
+        dirOps.__dlHooked = true;
+        const origMknod = dirOps.mknod;
+        dirOps.mknod = function (parent, name, mode, dev) {
+            const node = origMknod.call(this, parent, name, mode, dev);
+            if (!suppressOpfsMirror && node) {
+                try {
+                    const p = FS.getPath(node);
+                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
+                        if ((mode & S_IFMT) === S_IFDIR) {
+                            scheduleOpfsMkdir(p);
+                        } else if ((mode & S_IFMT) === S_IFREG) {
+                            scheduleOpfsWrite(p, new Uint8Array(0));
+                        }
+                    }
+                } catch (_) {}
+            }
+            return node;
+        };
+
+        const origUnlink = dirOps.unlink;
+        dirOps.unlink = function (parent, name) {
+            let p = null;
+            if (!suppressOpfsMirror) {
+                try {
+                    const base = FS.getPath(parent);
+                    p = base === "/" ? `/${name}` : `${base}/${name}`;
+                } catch (_) {}
+            }
+            const ret = origUnlink.call(this, parent, name);
+            if (p && (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/"))) {
+                scheduleOpfsRemove(p);
+            }
+            return ret;
+        };
+
+        const origRmdir = dirOps.rmdir;
+        dirOps.rmdir = function (parent, name) {
+            let p = null;
+            if (!suppressOpfsMirror) {
+                try {
+                    const base = FS.getPath(parent);
+                    p = base === "/" ? `/${name}` : `${base}/${name}`;
+                } catch (_) {}
+            }
+            const ret = origRmdir.call(this, parent, name);
+            if (p && (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/"))) {
+                scheduleOpfsRemove(p);
+            }
+            return ret;
+        };
+
+        const origRename = dirOps.rename;
+        dirOps.rename = function (oldNode, newDir, newName) {
+            let oldPath = null;
+            if (!suppressOpfsMirror) {
+                try {
+                    oldPath = FS.getPath(oldNode);
+                } catch (_) {}
+            }
+            const ret = origRename.call(this, oldNode, newDir, newName);
+            if (!suppressOpfsMirror) {
+                try {
+                    const newPath = FS.getPath(oldNode);
+                    if (oldPath && oldPath !== newPath) {
+                        scheduleOpfsRemove(oldPath);
+                    }
+                    if (newPath.startsWith("/host9p/workspace/") || newPath.startsWith("/host9p/root/")) {
+                        if ((oldNode.mode & S_IFMT) === S_IFDIR) {
+                            scheduleOpfsMkdir(newPath);
+                        } else if ((oldNode.mode & S_IFMT) === S_IFREG) {
+                            scheduleOpfsWrite(newPath, readMemfsNodeBytes(FS, oldNode));
+                        }
+                    }
+                } catch (_) {}
+            }
+            return ret;
+        };
+    }
+
+    FS.unlink(probeFile);
+    FS.rmdir(probeDir);
 }
 
 // ============================================================================
-// Worker Command Handlers
+// In-Browser L2 Ethernet / ARP / IPv4 / ICMP / Fake-IP DNS / TCP NAT <-> WISP v1
+// ============================================================================
+
+const NativeWebSocket = globalScope.WebSocket;
+const ROUTER_MAC = [0x02, 0x00, 0x00, 0x00, 0x00, 0xFE];
+const ROUTER_IP = [192, 168, 86, 1];
+const GUEST_IP_DEFAULT = [192, 168, 86, 100];
+
+const WISP_TYPE_CONNECT = 0x01;
+const WISP_TYPE_DATA = 0x02;
+const WISP_TYPE_CONTINUE = 0x03;
+const WISP_TYPE_CLOSE = 0x04;
+
+function internetChecksum(buf, offset, length) {
+    let sum = 0;
+    const end = offset + length;
+    for (let i = offset; i < end - 1; i += 2) {
+        sum += (buf[i] << 8) | buf[i + 1];
+    }
+    if (length & 1) {
+        sum += buf[end - 1] << 8;
+    }
+    while (sum >>> 16) {
+        sum = (sum & 0xFFFF) + (sum >>> 16);
+    }
+    return (~sum) & 0xFFFF;
+}
+
+function tcpChecksum(srcIp, dstIp, tcpSegment) {
+    let sum = 0;
+    sum += (srcIp[0] << 8) | srcIp[1];
+    sum += (srcIp[2] << 8) | srcIp[3];
+    sum += (dstIp[0] << 8) | dstIp[1];
+    sum += (dstIp[2] << 8) | dstIp[3];
+    sum += 6; // IPPROTO_TCP
+    sum += tcpSegment.byteLength;
+    for (let i = 0; i < tcpSegment.byteLength - 1; i += 2) {
+        sum += (tcpSegment[i] << 8) | tcpSegment[i + 1];
+    }
+    if (tcpSegment.byteLength & 1) {
+        sum += tcpSegment[tcpSegment.byteLength - 1] << 8;
+    }
+    while (sum >>> 16) {
+        sum = (sum & 0xFFFF) + (sum >>> 16);
+    }
+    return (~sum) & 0xFFFF;
+}
+
+function udpChecksum(srcIp, dstIp, udpSegment) {
+    let sum = 0;
+    sum += (srcIp[0] << 8) | srcIp[1];
+    sum += (srcIp[2] << 8) | srcIp[3];
+    sum += (dstIp[0] << 8) | dstIp[1];
+    sum += (dstIp[2] << 8) | dstIp[3];
+    sum += 17; // IPPROTO_UDP
+    sum += udpSegment.byteLength;
+    for (let i = 0; i < udpSegment.byteLength - 1; i += 2) {
+        sum += (udpSegment[i] << 8) | udpSegment[i + 1];
+    }
+    if (udpSegment.byteLength & 1) {
+        sum += udpSegment[udpSegment.byteLength - 1] << 8;
+    }
+    while (sum >>> 16) {
+        sum = (sum & 0xFFFF) + (sum >>> 16);
+    }
+    const res = (~sum) & 0xFFFF;
+    return res === 0 ? 0xFFFF : res;
+}
+
+function ipKey(bytes) {
+    return `${bytes[0]}.${bytes[1]}.${bytes[2]}.${bytes[3]}`;
+}
+
+function parseDnsQuery(udpPayload) {
+    if (udpPayload.byteLength < 12) return null;
+    const txId = (udpPayload[0] << 8) | udpPayload[1];
+    const qdCount = (udpPayload[4] << 8) | udpPayload[5];
+    if (qdCount < 1) return null;
+    let off = 12;
+    const labels = [];
+    while (off < udpPayload.byteLength) {
+        const len = udpPayload[off++];
+        if (len === 0) break;
+        if ((len & 0xC0) !== 0 || off + len > udpPayload.byteLength) return null;
+        labels.push(textDecoder.decode(udpPayload.subarray(off, off + len)));
+        off += len;
+    }
+    if (off + 4 > udpPayload.byteLength) return null;
+    const qEnd = off + 4;
+    const qType = (udpPayload[off] << 8) | udpPayload[off + 1];
+    const qClass = (udpPayload[off + 2] << 8) | udpPayload[off + 3];
+    return {
+        txId,
+        name: labels.join("."),
+        qType,
+        qClass,
+        questionBytes: udpPayload.subarray(12, qEnd),
+    };
+}
+
+function buildDnsResponse(query, flags, answerIpBytes) {
+    const qLen = query.questionBytes.byteLength;
+    const hasAnswer = Boolean(answerIpBytes);
+    const out = new Uint8Array(12 + qLen + (hasAnswer ? 16 : 0));
+    out[0] = (query.txId >>> 8) & 0xFF;
+    out[1] = query.txId & 0xFF;
+    out[2] = (flags >>> 8) & 0xFF;
+    out[3] = flags & 0xFF;
+    out[4] = 0;
+    out[5] = 1; // QDCOUNT = 1
+    out[6] = 0;
+    out[7] = hasAnswer ? 1 : 0; // ANCOUNT
+    out.set(query.questionBytes, 12);
+    if (hasAnswer) {
+        const aOff = 12 + qLen;
+        out[aOff + 0] = 0xC0;
+        out[aOff + 1] = 0x0C; // pointer to QNAME
+        out[aOff + 2] = 0x00;
+        out[aOff + 3] = 0x01; // TYPE A
+        out[aOff + 4] = 0x00;
+        out[aOff + 5] = 0x01; // CLASS IN
+        out[aOff + 6] = 0x00;
+        out[aOff + 7] = 0x00;
+        out[aOff + 8] = 0x00;
+        out[aOff + 9] = 60; // TTL 60s
+        out[aOff + 10] = 0x00;
+        out[aOff + 11] = 0x04; // RDLENGTH 4
+        out.set(answerIpBytes, aOff + 12);
+    }
+    return out;
+}
+
+class WispNetworkBridge {
+    constructor(relayUrl) {
+        this.relayUrl = relayUrl || null;
+        this.guestMac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        this.sendEthFn = null;
+
+        this.ws = null;
+        this.wsOpen = false;
+        this.wsConnecting = false;
+        this.wsPendingFrames = [];
+        this.nextStreamId = 1;
+        this.stream0Window = 0;
+        this.ipIdCounter = 1;
+
+        this.nextFakeIpCounter = 1;
+        this.hostToFakeIp = new Map();
+        this.fakeIpToHost = new Map();
+
+        this.tcpFlows = new Map(); // flowKey -> flow
+        this.streamToTcp = new Map(); // streamId -> flow
+        this.streamToDns = new Map(); // streamId -> { guestIp, guestPort, routerPort }
+    }
+
+    attachGuestSender(fn) {
+        this.sendEthFn = fn;
+    }
+
+    close() {
+        this.tcpFlows.clear();
+        this.streamToTcp.clear();
+        this.streamToDns.clear();
+        if (this.ws) {
+            try {
+                this.ws.close();
+            } catch (_) {}
+            this.ws = null;
+        }
+        this.wsOpen = false;
+        this.wsConnecting = false;
+    }
+
+    allocFakeIp(hostname) {
+        const lower = hostname.toLowerCase();
+        const existing = this.hostToFakeIp.get(lower);
+        if (existing) return existing;
+        const idx = this.nextFakeIpCounter++;
+        if (this.nextFakeIpCounter >= 16384 * 256) {
+            this.nextFakeIpCounter = 1;
+        }
+        const b1 = 64 + ((idx >>> 16) & 0x3F);
+        const b2 = (idx >>> 8) & 0xFF;
+        const b3 = (idx & 0xFE) | 1;
+        const bytes = [100, b1, b2, b3];
+        const key = ipKey(bytes);
+        const prev = this.fakeIpToHost.get(key);
+        if (prev) this.hostToFakeIp.delete(prev);
+        this.fakeIpToHost.set(key, lower);
+        this.hostToFakeIp.set(lower, bytes);
+        return bytes;
+    }
+
+    ensureWispSocket() {
+        if (!this.relayUrl) return false;
+        if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) {
+            return true;
+        }
+        this.wsConnecting = true;
+        this.wsOpen = false;
+        this.stream0Window = 0;
+        const ws = new NativeWebSocket(this.relayUrl);
+        ws.binaryType = "arraybuffer";
+        this.ws = ws;
+
+        ws.addEventListener("open", () => {
+            if (this.ws !== ws) return;
+            this.wsOpen = true;
+            this.wsConnecting = false;
+            this.flushWispQueue();
+        });
+
+        ws.addEventListener("message", (ev) => {
+            if (this.ws !== ws || !(ev.data instanceof ArrayBuffer)) return;
+            const bytes = new Uint8Array(ev.data);
+            if (bytes.byteLength < 5) return;
+            const type = bytes[0];
+            const streamId =
+                (bytes[1] | (bytes[2] << 8) | (bytes[3] << 16) | (bytes[4] << 24)) >>> 0;
+            const payload = bytes.subarray(5);
+            this.handleWispFrame(type, streamId, payload);
+        });
+
+        const handleClose = () => {
+            if (this.ws !== ws) return;
+            this.ws = null;
+            this.wsOpen = false;
+            this.wsConnecting = false;
+            for (const flow of this.tcpFlows.values()) {
+                this.sendTcpPacket(flow, 0x14 /* RST|ACK */, null);
+            }
+            this.tcpFlows.clear();
+            this.streamToTcp.clear();
+            this.streamToDns.clear();
+            this.wsPendingFrames = [];
+        };
+        ws.addEventListener("close", handleClose);
+        ws.addEventListener("error", handleClose);
+        return true;
+    }
+
+    sendWispRaw(frame, streamId = 0) {
+        if (!this.ensureWispSocket()) return;
+        const isData = frame[0] === WISP_TYPE_DATA;
+        if (!this.wsOpen || (isData && streamId > 0 && !this.canSendData(streamId))) {
+            this.wsPendingFrames.push({ frame, streamId });
+            return;
+        }
+        if (isData && streamId > 0) {
+            this.consumeWindow(streamId);
+        }
+        try {
+            this.ws.send(frame);
+        } catch (_) {}
+    }
+
+    canSendData(streamId) {
+        const flow = this.streamToTcp.get(streamId);
+        if (flow) return flow.window > 0;
+        return this.stream0Window > 0;
+    }
+
+    consumeWindow(streamId) {
+        const flow = this.streamToTcp.get(streamId);
+        if (flow && flow.window > 0) {
+            flow.window--;
+        } else if (this.stream0Window > 0) {
+            this.stream0Window--;
+        }
+    }
+
+    flushWispQueue() {
+        if (!this.wsOpen || !this.ws || this.wsPendingFrames.length === 0) return;
+        const remaining = [];
+        for (const item of this.wsPendingFrames) {
+            const isData = item.frame[0] === WISP_TYPE_DATA;
+            if (isData && item.streamId > 0 && !this.canSendData(item.streamId)) {
+                remaining.push(item);
+                continue;
+            }
+            if (isData && item.streamId > 0) {
+                this.consumeWindow(item.streamId);
+            }
+            try {
+                this.ws.send(item.frame);
+            } catch (_) {}
+        }
+        this.wsPendingFrames = remaining;
+    }
+
+    wispConnect(streamId, streamType, port, host) {
+        const hb = textEncoder.encode(host);
+        const frame = new Uint8Array(5 + 3 + hb.byteLength);
+        frame[0] = WISP_TYPE_CONNECT;
+        frame[1] = streamId & 0xFF;
+        frame[2] = (streamId >>> 8) & 0xFF;
+        frame[3] = (streamId >>> 16) & 0xFF;
+        frame[4] = (streamId >>> 24) & 0xFF;
+        frame[5] = streamType;
+        frame[6] = port & 0xFF;
+        frame[7] = (port >>> 8) & 0xFF;
+        frame.set(hb, 8);
+        this.sendWispRaw(frame, 0);
+    }
+
+    wispData(streamId, payload) {
+        const frame = new Uint8Array(5 + payload.byteLength);
+        frame[0] = WISP_TYPE_DATA;
+        frame[1] = streamId & 0xFF;
+        frame[2] = (streamId >>> 8) & 0xFF;
+        frame[3] = (streamId >>> 16) & 0xFF;
+        frame[4] = (streamId >>> 24) & 0xFF;
+        frame.set(payload, 5);
+        this.sendWispRaw(frame, streamId);
+    }
+
+    wispClose(streamId, reason = 0x02) {
+        const frame = new Uint8Array(6);
+        frame[0] = WISP_TYPE_CLOSE;
+        frame[1] = streamId & 0xFF;
+        frame[2] = (streamId >>> 8) & 0xFF;
+        frame[3] = (streamId >>> 16) & 0xFF;
+        frame[4] = (streamId >>> 24) & 0xFF;
+        frame[5] = reason & 0xFF;
+        this.sendWispRaw(frame, 0);
+    }
+
+    disposeFlow(flow) {
+        if (flow.rtoTimer) {
+            clearTimeout(flow.rtoTimer);
+            flow.rtoTimer = null;
+        }
+        if (flow.zwpTimer) {
+            clearTimeout(flow.zwpTimer);
+            flow.zwpTimer = null;
+        }
+        if (flow.cleanupTimer) {
+            clearTimeout(flow.cleanupTimer);
+            flow.cleanupTimer = null;
+        }
+        this.tcpFlows.delete(flow.key);
+        this.streamToTcp.delete(flow.streamId);
+    }
+
+    scheduleFlowCleanup(flow, delayMs = 10000) {
+        if (flow.cleanupTimer) clearTimeout(flow.cleanupTimer);
+        flow.cleanupTimer = setTimeout(() => {
+            this.disposeFlow(flow);
+        }, delayMs);
+    }
+
+    armRtoTimer(flow) {
+        if (flow.rtoTimer || flow.unacked.length === 0) return;
+        flow.rtoTimer = setTimeout(() => {
+            flow.rtoTimer = null;
+            if (!this.tcpFlows.has(flow.key) || flow.unacked.length === 0) return;
+            const head = flow.unacked[0];
+            if (Date.now() - head.sentAt >= 250) {
+                head.sentAt = Date.now();
+                this.sendTcpPacketAtSeq(flow, head.seq, 0x18 /* PSH|ACK */, head.seg, false);
+            }
+            this.armRtoTimer(flow);
+        }, 250);
+    }
+
+    armZeroWndProbe(flow) {
+        if (flow.zwpTimer || flow.guestWnd > 0 || flow.rxQueue.length === 0) return;
+        flow.zwpTimer = setTimeout(() => {
+            flow.zwpTimer = null;
+            if (!this.tcpFlows.has(flow.key) || flow.rxQueue.length === 0) return;
+            if (flow.guestWnd > 0) {
+                this.pumpFlowRx(flow);
+                return;
+            }
+            if (flow.unacked.length === 0) {
+                const head = flow.rxQueue[0];
+                const seg = head.slice(flow.rxQueueOffset, flow.rxQueueOffset + 1);
+                flow.rxQueueOffset += 1;
+                flow.rxQueueBytes -= 1;
+                if (flow.rxQueueOffset >= head.byteLength) {
+                    flow.rxQueue.shift();
+                    flow.rxQueueOffset = 0;
+                }
+                const segSeq = flow.mySeq >>> 0;
+                this.sendTcpPacketAtSeq(flow, segSeq, 0x18 /* PSH|ACK */, seg, false);
+                flow.unacked.push({ seq: segSeq, len: 1, seg, sentAt: Date.now() });
+                flow.mySeq = (flow.mySeq + 1) >>> 0;
+                this.armRtoTimer(flow);
+            }
+            this.armZeroWndProbe(flow);
+        }, 200);
+    }
+
+    pumpFlowRx(flow) {
+        if (!this.tcpFlows.has(flow.key)) return;
+        const MSS = 1400;
+        const maxInFlight = Math.min(24 * MSS, flow.guestWnd);
+        while (flow.rxQueue.length > 0) {
+            const inFlight = (flow.mySeq - flow.lastGuestAck) >>> 0;
+            if (inFlight >= maxInFlight) {
+                if (flow.guestWnd === 0) {
+                    this.armZeroWndProbe(flow);
+                }
+                break;
+            }
+            const allow = Math.min(MSS, maxInFlight - inFlight);
+            const head = flow.rxQueue[0];
+            const avail = head.byteLength - flow.rxQueueOffset;
+            const take = Math.min(allow, avail);
+            const seg = head.slice(flow.rxQueueOffset, flow.rxQueueOffset + take);
+            flow.rxQueueOffset += take;
+            flow.rxQueueBytes -= take;
+            if (flow.rxQueueOffset >= head.byteLength) {
+                flow.rxQueue.shift();
+                flow.rxQueueOffset = 0;
+            }
+            const segSeq = flow.mySeq >>> 0;
+            this.sendTcpPacketAtSeq(flow, segSeq, 0x18 /* PSH|ACK */, seg, false);
+            flow.unacked.push({ seq: segSeq, len: seg.byteLength, seg, sentAt: Date.now() });
+            flow.mySeq = (flow.mySeq + seg.byteLength) >>> 0;
+            this.armRtoTimer(flow);
+        }
+        if (flow.rxQueue.length === 0 && flow.wispClosed && !flow.finSent) {
+            flow.finSent = true;
+            flow.finSeq = flow.mySeq >>> 0;
+            this.sendTcpPacketAtSeq(flow, flow.finSeq, 0x11 /* FIN|ACK */, null, false);
+            flow.mySeq = (flow.mySeq + 1) >>> 0;
+            this.scheduleFlowCleanup(flow, 10000);
+        }
+    }
+
+    handleWispFrame(type, streamId, payload) {
+        if (type === WISP_TYPE_CONTINUE && payload.byteLength >= 4) {
+            const win =
+                (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
+            if (streamId === 0) {
+                this.stream0Window = win;
+            } else {
+                const flow = this.streamToTcp.get(streamId);
+                if (flow) flow.window = win;
+            }
+            this.flushWispQueue();
+            return;
+        }
+
+        if (type === WISP_TYPE_DATA) {
+            const dnsEntry = this.streamToDns.get(streamId);
+            if (dnsEntry) {
+                this.sendUdpPacket(
+                    ROUTER_IP,
+                    dnsEntry.guestIp,
+                    dnsEntry.routerPort,
+                    dnsEntry.guestPort,
+                    payload
+                );
+                this.streamToDns.delete(streamId);
+                this.wispClose(streamId, 0x02);
+                return;
+            }
+            const flow = this.streamToTcp.get(streamId);
+            if (!flow) return;
+            flow.rxBytes += payload.byteLength;
+            flow.rxQueue.push(payload.slice());
+            flow.rxQueueBytes += payload.byteLength;
+            this.pumpFlowRx(flow);
+            return;
+        }
+
+        if (type === WISP_TYPE_CLOSE) {
+            this.streamToDns.delete(streamId);
+            const flow = this.streamToTcp.get(streamId);
+            if (!flow) return;
+            const reason = payload.byteLength > 0 ? payload[0] : 0x02;
+            if (
+                reason === 0x41 ||
+                reason === 0x42 ||
+                reason === 0x47 ||
+                (flow.rxBytes === 0 && !flow.established && flow.rxQueueBytes === 0)
+            ) {
+                this.sendTcpPacket(flow, 0x14 /* RST|ACK */, null);
+                this.disposeFlow(flow);
+                return;
+            }
+            flow.wispClosed = true;
+            this.pumpFlowRx(flow);
+        }
+    }
+
+    emitEthernet(etherType, payload) {
+        if (!this.sendEthFn) return;
+        const frame = new Uint8Array(14 + payload.byteLength);
+        frame.set(this.guestMac, 0);
+        frame.set(ROUTER_MAC, 6);
+        frame[12] = (etherType >>> 8) & 0xFF;
+        frame[13] = etherType & 0xFF;
+        frame.set(payload, 14);
+        this.sendEthFn(frame);
+    }
+
+    emitIpv4(srcIp, dstIp, proto, l4Payload) {
+        const ipLen = 20 + l4Payload.byteLength;
+        const pkt = new Uint8Array(ipLen);
+        const id = this.ipIdCounter++ & 0xFFFF;
+        pkt[0] = 0x45;
+        pkt[1] = 0x00;
+        pkt[2] = (ipLen >>> 8) & 0xFF;
+        pkt[3] = ipLen & 0xFF;
+        pkt[4] = (id >>> 8) & 0xFF;
+        pkt[5] = id & 0xFF;
+        pkt[6] = 0x40; // DF
+        pkt[7] = 0x00;
+        pkt[8] = 64; // TTL
+        pkt[9] = proto;
+        pkt.set(srcIp, 12);
+        pkt.set(dstIp, 16);
+        const csum = internetChecksum(pkt, 0, 20);
+        pkt[10] = (csum >>> 8) & 0xFF;
+        pkt[11] = csum & 0xFF;
+        pkt.set(l4Payload, 20);
+        this.emitEthernet(0x0800, pkt);
+    }
+
+    sendUdpPacket(srcIp, dstIp, srcPort, dstPort, payload) {
+        const len = 8 + payload.byteLength;
+        const udp = new Uint8Array(len);
+        udp[0] = (srcPort >>> 8) & 0xFF;
+        udp[1] = srcPort & 0xFF;
+        udp[2] = (dstPort >>> 8) & 0xFF;
+        udp[3] = dstPort & 0xFF;
+        udp[4] = (len >>> 8) & 0xFF;
+        udp[5] = len & 0xFF;
+        udp.set(payload, 8);
+        const csum = udpChecksum(srcIp, dstIp, udp);
+        udp[6] = (csum >>> 8) & 0xFF;
+        udp[7] = csum & 0xFF;
+        this.emitIpv4(srcIp, dstIp, 17, udp);
+    }
+
+    sendTcpPacketAtSeq(flow, seqNum, flags, payload, includeMss = false) {
+        const optLen = includeMss ? 4 : 0;
+        const hdrLen = 20 + optLen;
+        const pLen = payload ? payload.byteLength : 0;
+        const seg = new Uint8Array(hdrLen + pLen);
+        const dv = new DataView(seg.buffer);
+        dv.setUint16(0, flow.dstPort, false);
+        dv.setUint16(2, flow.srcPort, false);
+        dv.setUint32(4, seqNum >>> 0, false);
+        dv.setUint32(8, (flags & 0x10) ? (flow.guestSeq >>> 0) : 0, false);
+        seg[12] = ((hdrLen / 4) << 4) & 0xF0;
+        seg[13] = flags & 0xFF;
+        dv.setUint16(14, 65535, false);
+        if (includeMss) {
+            seg[20] = 2; // MSS option
+            seg[21] = 4;
+            seg[22] = (1400 >>> 8) & 0xFF;
+            seg[23] = 1400 & 0xFF;
+        }
+        if (pLen > 0) {
+            seg.set(payload, hdrLen);
+        }
+        const csum = tcpChecksum(flow.dstIp, flow.srcIp, seg);
+        dv.setUint16(16, csum, false);
+        this.emitIpv4(flow.dstIp, flow.srcIp, 6, seg);
+    }
+
+    sendTcpPacket(flow, flags, payload, includeMss = false) {
+        this.sendTcpPacketAtSeq(flow, flow.mySeq, flags, payload, includeMss);
+    }
+
+    handleGuestEthernet(frame) {
+        if (frame.byteLength < 14) return;
+        this.guestMac = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+        const etherType = (frame[12] << 8) | frame[13];
+        const l3 = frame.subarray(14);
+
+        if (etherType === 0x0806) {
+            this.handleArp(l3);
+        } else if (etherType === 0x0800) {
+            this.handleIpv4(l3);
+        }
+    }
+
+    handleArp(arp) {
+        if (arp.byteLength < 28) return;
+        const oper = (arp[6] << 8) | arp[7];
+        if (oper !== 1) return; // ARP request only
+        const tpa = arp.subarray(24, 28);
+        if (
+            tpa[0] !== ROUTER_IP[0] ||
+            tpa[1] !== ROUTER_IP[1] ||
+            tpa[2] !== ROUTER_IP[2] ||
+            tpa[3] !== ROUTER_IP[3]
+        ) {
+            return;
+        }
+        const reply = new Uint8Array(28);
+        reply[0] = 0; reply[1] = 1; // Ethernet
+        reply[2] = 0x08; reply[3] = 0x00; // IPv4
+        reply[4] = 6; reply[5] = 4;
+        reply[6] = 0; reply[7] = 2; // ARP reply
+        reply.set(ROUTER_MAC, 8);
+        reply.set(ROUTER_IP, 14);
+        reply.set(arp.subarray(8, 14), 18);
+        reply.set(arp.subarray(14, 18), 24);
+        this.emitEthernet(0x0806, reply);
+    }
+
+    handleIpv4(pkt) {
+        if (pkt.byteLength < 20) return;
+        const version = pkt[0] >>> 4;
+        const ihl = (pkt[0] & 0x0F) * 4;
+        if (version !== 4 || ihl < 20 || pkt.byteLength < ihl) return;
+        const totalLen = (pkt[2] << 8) | pkt[3];
+        const end = Math.min(pkt.byteLength, totalLen);
+        const proto = pkt[9];
+        const srcIp = [pkt[12], pkt[13], pkt[14], pkt[15]];
+        const dstIp = [pkt[16], pkt[17], pkt[18], pkt[19]];
+        const l4 = pkt.subarray(ihl, end);
+
+        if (proto === 1) {
+            this.handleIcmp(srcIp, dstIp, l4);
+        } else if (proto === 17) {
+            this.handleUdp(srcIp, dstIp, l4);
+        } else if (proto === 6) {
+            this.handleTcp(srcIp, dstIp, l4);
+        }
+    }
+
+    handleIcmp(srcIp, dstIp, icmp) {
+        if (icmp.byteLength < 8) return;
+        if (icmp[0] !== 8) return; // Echo request
+        if (
+            dstIp[0] === ROUTER_IP[0] &&
+            dstIp[1] === ROUTER_IP[1] &&
+            dstIp[2] === ROUTER_IP[2] &&
+            dstIp[3] === ROUTER_IP[3]
+        ) {
+            const reply = icmp.slice();
+            reply[0] = 0; // Echo reply
+            reply[2] = 0;
+            reply[3] = 0;
+            const csum = internetChecksum(reply, 0, reply.byteLength);
+            reply[2] = (csum >>> 8) & 0xFF;
+            reply[3] = csum & 0xFF;
+            this.emitIpv4(dstIp, srcIp, 1, reply);
+            return;
+        }
+        // ICMP Destination Host Unreachable for external pings so `ping` exits fast.
+        const unreach = new Uint8Array(8 + 20 + Math.min(8, icmp.byteLength));
+        unreach[0] = 3;
+        unreach[1] = 0;
+        const ipHdr = new Uint8Array(20);
+        ipHdr[0] = 0x45;
+        ipHdr[9] = 1;
+        ipHdr.set(srcIp, 12);
+        ipHdr.set(dstIp, 16);
+        unreach.set(ipHdr, 8);
+        unreach.set(icmp.subarray(0, Math.min(8, icmp.byteLength)), 28);
+        const csum = internetChecksum(unreach, 0, unreach.byteLength);
+        unreach[2] = (csum >>> 8) & 0xFF;
+        unreach[3] = csum & 0xFF;
+        this.emitIpv4(ROUTER_IP, srcIp, 1, unreach);
+    }
+
+    handleUdp(srcIp, dstIp, udp) {
+        if (udp.byteLength < 8) return;
+        const srcPort = (udp[0] << 8) | udp[1];
+        const dstPort = (udp[2] << 8) | udp[3];
+        const len = (udp[4] << 8) | udp[5];
+        const payload = udp.subarray(8, Math.min(udp.byteLength, len));
+
+        if (dstPort !== 53) return;
+        const query = parseDnsQuery(payload);
+        if (!query) return;
+
+        if (!this.relayUrl) {
+            const fail = buildDnsResponse(query, 0x8182 /* SERVFAIL */, null);
+            this.sendUdpPacket(dstIp, srcIp, dstPort, srcPort, fail);
+            return;
+        }
+
+        if (query.qType === 1 && query.name) {
+            // Instant synthetic Fake-IP (`100.64.0.0/10`) reply so WISP receives the
+            // real domain name instead of a raw IPv4 literal.
+            const fakeIp = this.allocFakeIp(query.name);
+            const resp = buildDnsResponse(query, 0x8180 /* NOERROR */, fakeIp);
+            this.sendUdpPacket(dstIp, srcIp, dstPort, srcPort, resp);
+            return;
+        }
+        if (query.qType === 28) {
+            // Return empty NOERROR for AAAA so musl uses IPv4 immediately.
+            const resp = buildDnsResponse(query, 0x8180 /* NOERROR */, null);
+            this.sendUdpPacket(dstIp, srcIp, dstPort, srcPort, resp);
+            return;
+        }
+
+        const streamId = this.nextStreamId++;
+        this.streamToDns.set(streamId, {
+            guestIp: srcIp,
+            guestPort: srcPort,
+            routerPort: dstPort,
+        });
+        this.wispConnect(streamId, 0x02 /* UDP */, 53, "1.1.1.1");
+        this.wispData(streamId, payload);
+    }
+
+    handleTcp(srcIp, dstIp, seg) {
+        if (seg.byteLength < 20) return;
+        const dv = new DataView(seg.buffer, seg.byteOffset, seg.byteLength);
+        const srcPort = dv.getUint16(0, false);
+        const dstPort = dv.getUint16(2, false);
+        const seq = dv.getUint32(4, false) >>> 0;
+        const ack = dv.getUint32(8, false) >>> 0;
+        const dataOff = ((seg[12] >>> 4) & 0x0F) * 4;
+        const flags = seg[13];
+        const advertWnd = dv.getUint16(14, false);
+        if (dataOff < 20 || dataOff > seg.byteLength) return;
+        const payload = seg.subarray(dataOff);
+
+        const syn = (flags & 0x02) !== 0;
+        const fin = (flags & 0x01) !== 0;
+        const rst = (flags & 0x04) !== 0;
+        const hasAck = (flags & 0x10) !== 0;
+        const key = `${ipKey(srcIp)}:${srcPort}->${ipKey(dstIp)}:${dstPort}`;
+
+        if (rst) {
+            const flow = this.tcpFlows.get(key);
+            if (flow) {
+                const sid = flow.streamId;
+                const shouldCloseWisp = !flow.wispClosed;
+                this.disposeFlow(flow);
+                if (shouldCloseWisp) {
+                    this.wispClose(sid, 0x02);
+                }
+            }
+            return;
+        }
+
+        if (syn) {
+            if (!this.relayUrl) {
+                const dummy = {
+                    srcIp,
+                    dstIp,
+                    srcPort,
+                    dstPort,
+                    mySeq: 0,
+                    guestSeq: (seq + 1) >>> 0,
+                };
+                this.sendTcpPacket(dummy, 0x14 /* RST|ACK */, null);
+                return;
+            }
+            const existing = this.tcpFlows.get(key);
+            if (existing) {
+                // Re-send SYN|ACK at initial sequence number for duplicate SYN.
+                this.sendTcpPacketAtSeq(existing, (existing.initSeq) >>> 0, 0x12 /* SYN|ACK */, null, true);
+                return;
+            }
+            const targetHost = this.fakeIpToHost.get(ipKey(dstIp)) || ipKey(dstIp);
+            const streamId = this.nextStreamId++;
+            const initSeq = (Math.floor(Math.random() * 0x7FFFFFFF) + 1) >>> 0;
+            const flow = {
+                key,
+                streamId,
+                srcIp,
+                dstIp,
+                srcPort,
+                dstPort,
+                initSeq,
+                mySeq: initSeq,
+                lastGuestAck: (initSeq + 1) >>> 0,
+                guestSeq: (seq + 1) >>> 0,
+                guestWnd: advertWnd > 0 ? advertWnd : 65535,
+                window: this.stream0Window > 0 ? this.stream0Window : 128,
+                established: false,
+                wispClosed: false,
+                finSent: false,
+                finSeq: 0,
+                rxBytes: 0,
+                rxQueue: [],
+                rxQueueOffset: 0,
+                rxQueueBytes: 0,
+                unacked: [],
+                dupAckCount: 0,
+                rtoTimer: null,
+                zwpTimer: null,
+                cleanupTimer: null,
+            };
+            this.tcpFlows.set(key, flow);
+            this.streamToTcp.set(streamId, flow);
+            this.wispConnect(streamId, 0x01 /* TCP */, dstPort, targetHost);
+            this.sendTcpPacketAtSeq(flow, initSeq, 0x12 /* SYN|ACK */, null, true);
+            flow.mySeq = (initSeq + 1) >>> 0;
+            return;
+        }
+
+        const flow = this.tcpFlows.get(key);
+        if (!flow) {
+            const dummy = {
+                srcIp,
+                dstIp,
+                srcPort,
+                dstPort,
+                mySeq: ack,
+                guestSeq: (seq + payload.byteLength + (fin ? 1 : 0)) >>> 0,
+            };
+            this.sendTcpPacket(dummy, 0x14 /* RST|ACK */, null);
+            return;
+        }
+
+        flow.established = true;
+        const prevWnd = flow.guestWnd;
+        flow.guestWnd = advertWnd;
+        if (advertWnd > 0 && flow.zwpTimer) {
+            clearTimeout(flow.zwpTimer);
+            flow.zwpTimer = null;
+        }
+
+        if (hasAck) {
+            const ackedDelta = (ack - flow.lastGuestAck) | 0;
+            if (ackedDelta > 0) {
+                flow.lastGuestAck = ack;
+                flow.dupAckCount = 0;
+                while (flow.unacked.length > 0) {
+                    const u = flow.unacked[0];
+                    const endSeq = (u.seq + u.len) >>> 0;
+                    if (((ack - endSeq) | 0) >= 0) {
+                        flow.unacked.shift();
+                    } else {
+                        break;
+                    }
+                }
+                if (flow.unacked.length === 0 && flow.rtoTimer) {
+                    clearTimeout(flow.rtoTimer);
+                    flow.rtoTimer = null;
+                }
+                this.pumpFlowRx(flow);
+            } else if (ackedDelta === 0 && advertWnd > prevWnd) {
+                this.pumpFlowRx(flow);
+            } else if (ackedDelta === 0 && payload.byteLength === 0 && !fin && !syn && flow.unacked.length > 0) {
+                flow.dupAckCount++;
+                if (flow.dupAckCount === 3) {
+                    const head = flow.unacked[0];
+                    head.sentAt = Date.now();
+                    this.sendTcpPacketAtSeq(flow, head.seq, 0x18 /* PSH|ACK */, head.seg, false);
+                }
+            }
+        }
+
+        if (payload.byteLength > 0) {
+            const diff = (seq - flow.guestSeq) | 0;
+            if (diff === 0) {
+                flow.guestSeq = (flow.guestSeq + payload.byteLength) >>> 0;
+                this.sendTcpPacket(flow, 0x10 /* ACK */, null);
+                if (!flow.wispClosed) {
+                    this.wispData(flow.streamId, payload);
+                }
+            } else if (diff < 0 && diff + payload.byteLength > 0) {
+                // Partially overlapping retransmit: forward only the new suffix.
+                const fresh = payload.subarray(-diff);
+                flow.guestSeq = (flow.guestSeq + fresh.byteLength) >>> 0;
+                this.sendTcpPacket(flow, 0x10 /* ACK */, null);
+                if (!flow.wispClosed) {
+                    this.wispData(flow.streamId, fresh);
+                }
+            } else {
+                // Duplicate or out-of-order segment: re-ACK expected seq.
+                this.sendTcpPacket(flow, 0x10 /* ACK */, null);
+            }
+        }
+
+        if (fin && ((seq + payload.byteLength - flow.guestSeq) | 0) === 0) {
+            flow.guestSeq = (flow.guestSeq + 1) >>> 0;
+            this.sendTcpPacket(flow, 0x10 /* ACK */, null);
+            if (!flow.wispClosed) {
+                flow.wispClosed = true;
+                this.wispClose(flow.streamId, 0x02);
+            }
+            if (!flow.finSent && flow.rxQueue.length === 0) {
+                flow.finSent = true;
+                flow.finSeq = flow.mySeq >>> 0;
+                this.sendTcpPacketAtSeq(flow, flow.finSeq, 0x11 /* FIN|ACK */, null, false);
+                flow.mySeq = (flow.mySeq + 1) >>> 0;
+            }
+            this.scheduleFlowCleanup(flow, 10000);
+        }
+    }
+}
+
+function installLocalNetWebSocketInterceptor(bridge) {
+    function LocalNetWS(url) {
+        if (/^wss?:\/\/(127\.0\.0\.1|localhost):7002\b/i.test(String(url))) {
+            this.url = String(url);
+            this.binaryType = "arraybuffer";
+            this.readyState = 0; // CONNECTING
+            this.bufferedAmount = 0;
+            this.onopen = null;
+            this.onmessage = null;
+            this.onclose = null;
+            this.onerror = null;
+            this._listeners = { open: [], message: [], close: [], error: [] };
+            this._rxStream = new Uint8Array(0);
+            const selfWs = this;
+
+            bridge.attachGuestSender((ethFrame) => {
+                if (selfWs.readyState !== 1) return;
+                const pkt = new Uint8Array(4 + ethFrame.byteLength);
+                const dv = new DataView(pkt.buffer);
+                dv.setUint32(0, ethFrame.byteLength, false);
+                pkt.set(ethFrame, 4);
+                selfWs._dispatch("message", { data: pkt.buffer });
+            });
+
+            setTimeout(() => {
+                selfWs.readyState = 1; // OPEN
+                selfWs._dispatch("open", { type: "open" });
+            }, 0);
+            return;
+        }
+        return arguments.length > 1 && arguments[1] !== undefined
+            ? new NativeWebSocket(url, arguments[1])
+            : new NativeWebSocket(url);
+    }
+
+    // Emscripten `SOCKFS.poll` inspects `dest.socket.readyState === dest.socket.OPEN`
+    // on the instance prototype, not only on the constructor.
+    Object.assign(LocalNetWS.prototype, {
+        CONNECTING: 0,
+        OPEN: 1,
+        CLOSING: 2,
+        CLOSED: 3,
+        addEventListener(type, fn) {
+            if (this._listeners && this._listeners[type]) {
+                this._listeners[type].push(fn);
+            }
+        },
+        removeEventListener(type, fn) {
+            if (this._listeners && this._listeners[type]) {
+                this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+            }
+        },
+        _dispatch(type, ev) {
+            const prop = this["on" + type];
+            if (typeof prop === "function") {
+                try {
+                    prop.call(this, ev);
+                } catch (_) {}
+            }
+            const list = this._listeners && this._listeners[type];
+            if (list) {
+                for (const fn of list) {
+                    try {
+                        fn.call(this, ev);
+                    } catch (_) {}
+                }
+            }
+        },
+        send(data) {
+            if (this.readyState !== 1) return;
+            const chunk =
+                data instanceof ArrayBuffer
+                    ? new Uint8Array(data)
+                    : ArrayBuffer.isView(data)
+                    ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+                    : new Uint8Array(0);
+            if (chunk.byteLength === 0) return;
+
+            const merged = new Uint8Array(this._rxStream.byteLength + chunk.byteLength);
+            merged.set(this._rxStream, 0);
+            merged.set(chunk, this._rxStream.byteLength);
+            let off = 0;
+            while (off + 4 <= merged.byteLength) {
+                const frameLen =
+                    ((merged[off] << 24) |
+                        (merged[off + 1] << 16) |
+                        (merged[off + 2] << 8) |
+                        merged[off + 3]) >>>
+                    0;
+                if (frameLen > 65536) {
+                    off = merged.byteLength;
+                    break;
+                }
+                if (off + 4 + frameLen > merged.byteLength) break;
+                const ethFrame = merged.subarray(off + 4, off + 4 + frameLen);
+                bridge.handleGuestEthernet(ethFrame);
+                off += 4 + frameLen;
+            }
+            this._rxStream = off < merged.byteLength ? merged.slice(off) : new Uint8Array(0);
+        },
+        close() {
+            if (this.readyState === 3) return;
+            this.readyState = 3; // CLOSED
+            this._dispatch("close", { type: "close", code: 1000, reason: "" });
+        },
+    });
+    Object.assign(LocalNetWS, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+    globalScope.WebSocket = LocalNetWS;
+}
+
+// ============================================================================
+// VM Boot & Command Handlers
 // ============================================================================
 
 async function handleBoot(msg) {
     const bootEpoch = msg.bootEpoch;
-    currentBootEpoch = bootEpoch;
-    activeToolPorts.clear();
-    rxLen = 0;
-    txChunks.length = 0;
-
-    if (emulator) {
-        try {
-            await emulator.destroy();
-        } catch (_) {}
-        emulator = null;
-    }
-
     const cfg = msg.config || {};
+    currentBootEpoch = bootEpoch;
+    activeConfig = cfg;
+    rxLen = 0;
+    ptyRxQueue.length = 0;
+    ptyRxOffset = 0;
+    activeToolPorts.clear();
+
+    if (!globalScope.crossOriginIsolated || typeof SharedArrayBuffer === "undefined") {
+        throw new Error(
+            "64-bit x86_64 Linux VM requires Cross-Origin Isolation (SharedArrayBuffer)"
+        );
+    }
+
     await initOpfsHandles(cfg.opfsRootDir);
+    const homeSnapshot = opfsLinuxHome ? await snapshotOpfsTree(opfsLinuxHome) : [];
 
-    if (typeof WebAssembly !== "object" || typeof WebAssembly.compile !== "function") {
-        throw new Error("WebAssembly dynamic JIT compilation is disabled in this browser environment");
+    if (!cfg.qemuJsUrl || !cfg.qemuWasmUrl || !cfg.bzimageUrl || !cfg.initrdUrl) {
+        throw new Error("Missing required QEMU x86_64 asset URLs in WasmTerminalOptions");
     }
 
-    const V86Ctor = self.V86 || self.V86Starter;
-    if (!V86Ctor) {
-        if (!cfg.v86JsUrl) {
-            throw new Error("Missing libv86.js URL in WasmTerminalOptions");
+    const romEntries = [
+        ["bios-256k.bin", cfg.biosUrl],
+        ["vgabios-stdvga.bin", cfg.vgaBiosUrl],
+        ["kvmvapic.bin", cfg.kvmVapicUrl],
+        ["linuxboot_dma.bin", cfg.linuxbootDmaUrl],
+        ["efi-virtio.rom", cfg.efiVirtioUrl],
+    ];
+    for (const [name, url] of romEntries) {
+        if (!url) {
+            throw new Error(`Missing PC-BIOS ROM URL for ${name}`);
         }
-        self.importScripts(cfg.v86JsUrl);
-    }
-    const ResolvedV86 = self.V86 || self.V86Starter;
-    if (typeof ResolvedV86 !== "function") {
-        throw new Error("libv86.js did not export V86 constructor");
     }
 
-    let initialState = null;
-    if (cfg.vmstateUrl) {
-        const rawState = await fetchBinaryAsset(cfg.vmstateUrl);
-        initialState = await decompressSnapshotIfNeeded(rawState, cfg.fzstdUrl || cfg.fzstdJsUrl);
+    const [romBuffers, bzImageBuf, initrdCompressed, dlBashRaw] = await Promise.all([
+        Promise.all(romEntries.map(async ([name, url]) => [name, await fetchBinaryAsset(url)])),
+        fetchBinaryAsset(cfg.bzimageUrl),
+        fetchBinaryAsset(cfg.initrdUrl),
+        cfg.dlBashUrl ? fetchBinaryAsset(cfg.dlBashUrl) : Promise.resolve(null),
+    ]);
+    const [initrdBuf, dlBashBuf] = await Promise.all([
+        decompressIfNeeded(initrdCompressed, cfg.fzstdUrl),
+        dlBashRaw ? decompressIfNeeded(dlBashRaw, cfg.fzstdUrl) : Promise.resolve(null),
+    ]);
+
+    if (networkBridge) {
+        networkBridge.close();
+    }
+    networkBridge = new WispNetworkBridge(cfg.networkRelayUrl || null);
+    installLocalNetWebSocketInterceptor(networkBridge);
+
+    // `?nogc=1` disables Bootbox's iPad WebKit GC-nudge 4 GiB Memory probe loop.
+    const qemuJsUrlWithNoGc = appendQueryParam(cfg.qemuJsUrl, "nogc", "1");
+    const qemuModule = await import(qemuJsUrlWithNoGc);
+    const initQemu = qemuModule.default || qemuModule;
+    if (typeof initQemu !== "function") {
+        throw new Error("QEMU WASM loader module did not export a default initializer");
     }
 
-    const v86Options = {
-        wasm_path: cfg.v86WasmUrl,
-        memory_size: 512 * 1024 * 1024,
-        vga_memory_size: 2 * 1024 * 1024,
-        bios: cfg.biosUrl ? { url: cfg.biosUrl } : undefined,
-        vga_bios: cfg.vgaBiosUrl ? { url: cfg.vgaBiosUrl } : undefined,
-        filesystem: (cfg.rootfsJsonUrl && cfg.rootfsFlatUrl)
-            ? { basefs: cfg.rootfsJsonUrl, baseurl: cfg.rootfsFlatUrl }
-            : {},
-        autostart: false,
-        disable_keyboard: true,
-        disable_mouse: true,
-        disable_speaker: true,
-        uart1: true,
-        uart2: true,
+    const memArg = `${Number.isInteger(cfg.memoryMiB) && cfg.memoryMiB > 0 ? cfg.memoryMiB : 512}M`;
+    const smpArg = String(Number.isInteger(cfg.cpuCores) && cfg.cpuCores > 0 ? cfg.cpuCores : 2);
+    const tuneText = [
+        "max=40000",
+        "chain=2",
+        "tsc=1",
+        "fasttci=1",
+        "lazywasm=1",
+        "share=1",
+        "gcmem=300",
+    ].join("\n") + "\n";
+
+    const modArg = {
+        mainScriptUrlOrBlob: qemuJsUrlWithNoGc,
+        locateFile(path) {
+            if (path.endsWith(".wasm")) return cfg.qemuWasmUrl;
+            return new URL(path, qemuJsUrlWithNoGc).toString();
+        },
+        pty: customPty,
+        print(text) {
+            console.log("[qemu]", text);
+        },
+        printErr(text) {
+            console.warn("[qemu:err]", text);
+        },
+        preRun: [
+            function (mod) {
+                const FS = mod.FS;
+                qemuFS = FS;
+                writeMemfsFile(FS, "/bootbox-tune", textEncoder.encode(tuneText), 0o644);
+                ensureMemfsDir(FS, "/pack", 0o755);
+                for (const [name, buf] of romBuffers) {
+                    writeMemfsFile(FS, `/pack/${name}`, new Uint8Array(buf), 0o644);
+                }
+                writeMemfsFile(FS, "/pack/bzImage", new Uint8Array(bzImageBuf), 0o644);
+                writeMemfsFile(FS, "/pack/initrd.img", new Uint8Array(initrdBuf), 0o644);
+
+                ensureMemfsDir(FS, "/host9p", 0o755);
+                ensureMemfsDir(FS, "/host9p/workspace", 0o755);
+                ensureMemfsDir(FS, "/host9p/root", 0o700);
+                ensureMemfsDir(FS, "/host9p/dl-port", 0o755);
+                if (dlBashBuf) {
+                    ensureMemfsDir(FS, "/host9p/dl-bin", 0o755);
+                    writeMemfsFile(FS, "/host9p/dl-bin/dl-bash", new Uint8Array(dlBashBuf), 0o755);
+                }
+                populateMemfsFromSnapshot(FS, "/host9p/root", homeSnapshot);
+                installMemfsHooks(FS);
+                installTtyPollOverride(mod);
+            },
+        ],
+        arguments: [
+            "-object",
+            "main-loop,id=mainloop0,thread-pool-max=4",
+            "-nographic",
+            "-cpu",
+            "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+cx16,+rdrand",
+            "-m",
+            memArg,
+            "-accel",
+            "tcg,tb-size=256,thread=multi",
+            "-smp",
+            smpArg,
+            "-L",
+            "/pack/",
+            "-kernel",
+            "/pack/bzImage",
+            "-initrd",
+            "/pack/initrd.img",
+            "-append",
+            "quiet loglevel=3 init_on_alloc=0 console=ttyS0,115200n8 lpj=1000000 nokaslr nohz=on nowatchdog nosoftlockup audit=0 mitigations=off tsc=reliable no_timer_check cryptomgr.notests random.trust_cpu=on rdinit=/init",
+            "-virtfs",
+            "local,path=/host9p,mount_tag=host9p,security_model=passthrough,id=host9p",
+            "-netdev",
+            "socket,id=vmnic,connect=127.0.0.1:7002",
+            "-device",
+            "virtio-net-pci,netdev=vmnic,mac=02:00:00:00:00:01,romfile=",
+        ],
     };
 
-    if (cfg.networkRelayUrl) {
-        v86Options.network_relay_url = cfg.networkRelayUrl;
+    const instance = await initQemu(modArg);
+    qemuInstance = instance;
+    if (instance.FS && !qemuFS) {
+        qemuFS = instance.FS;
     }
+    installTtyPollOverride(instance);
 
-    if (initialState) {
-        v86Options.initial_state = { buffer: initialState };
-    } else if (cfg.bzimageUrl) {
-        v86Options.bzimage = { url: cfg.bzimageUrl };
-        if (cfg.initrdUrl) {
-            v86Options.initrd = { url: cfg.initrdUrl };
-        }
-        v86Options.cmdline =
-            "rw root=host9p rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none,msize=65536 " +
-            "console=ttyS1 tsc=reliable mitigations=off random.trust_cpu=on init=/sbin/dl-guestd";
-    } else {
-        throw new Error("Neither vmstate snapshot nor bzImage kernel URL was configured");
-    }
-
-    const instance = new ResolvedV86(v86Options);
-    emulator = instance;
-
-    instance.add_listener("serial0-output-byte", (byte) => {
-        if (bootEpoch !== currentBootEpoch) return;
-        appendRxByte(byte);
-    });
-
-    await new Promise((resolve, reject) => {
-        let settled = false;
-        const timer = setTimeout(() => {
-            if (!settled) {
-                settled = true;
-                reject(new Error("v86 emulator initialization timed out"));
-            }
-        }, 120000);
-
-        instance.add_listener("emulator-loaded", () => {
-            if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                resolve();
-            }
-        });
-        instance.add_listener("emulator-error", (err) => {
-            if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                reject(err instanceof Error ? err : new Error(String(err)));
-            }
-        });
-    });
-
-    if (instance.fs9p) {
-        install9pStorageDedup(instance.fs9p);
-        install9pInterceptors(instance.fs9p);
-        await populateDlBinIfNeeded(instance.fs9p, cfg.dlBashUrl);
-        if (opfsLinuxHome) {
-            await hydrate9pFromOpfsDir(instance.fs9p, "/root", opfsLinuxHome);
-        }
-    }
-
-    instance.run();
-
-    self.postMessage({
+    postToHost({
         type: "vm_loaded",
         bootEpoch,
-        snapshotRestored: Boolean(initialState),
+        arch: "x86_64",
+        snapshotRestored: false,
     });
 }
 
 async function handleSwitchWorkspace(msg) {
-    if (msg.bootEpoch !== currentBootEpoch || !emulator || !emulator.fs9p) {
-        self.postMessage({
+    if (msg.bootEpoch !== currentBootEpoch || !qemuFS) {
+        postToHost({
             type: "workspace_switched",
             bootEpoch: msg.bootEpoch,
             reqId: msg.reqId,
@@ -918,76 +2001,55 @@ async function handleSwitchWorkspace(msg) {
         return;
     }
     await opfsSyncQueue;
+    const FS = qemuFS;
     const wsName = String(msg.workspaceDir || "default");
     const homeRel = parseGuestHomeRel(wsName);
-    if (homeRel !== null) {
-        const targetGuestPath = homeRel ? `/root/${homeRel}` : "/root";
-        if (activeWorkspaceName !== wsName) {
-            suppressOpfsMirror = true;
-            try {
-                reset9pWorkspaceNode(emulator.fs9p, targetGuestPath);
-            } finally {
-                suppressOpfsMirror = false;
-            }
-            activeWorkspaceHandle = null;
-            if (opfsLinuxHome && homeRel) {
-                await persistOpfsDir(opfsLinuxHome, homeRel);
-            }
-            activeWorkspaceName = wsName;
-        }
-        if (Array.isArray(msg.hostFiles)) {
-            for (const item of msg.hostFiles) {
-                if (item && typeof item.path === "string" && item.data) {
-                    const bytes = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data);
-                    const rel = item.path.replace(/^\/+/, "");
-                    suppressOpfsMirror = true;
-                    try {
-                        write9pBinaryFile(emulator.fs9p, `${targetGuestPath}/${rel}`, bytes, 0o644);
-                    } finally {
-                        suppressOpfsMirror = false;
-                    }
-                    if (opfsLinuxHome) {
-                        const opfsRel = homeRel ? `${homeRel}/${rel}` : rel;
-                        await persistOpfsFile(opfsLinuxHome, opfsRel, bytes);
-                    }
-                }
-            }
-        }
-    } else {
-        if (activeWorkspaceName !== wsName) {
-            suppressOpfsMirror = true;
-            try {
-                reset9pWorkspaceNode(emulator.fs9p, null);
-            } finally {
-                suppressOpfsMirror = false;
-            }
-            if (opfsWorkspacesRoot) {
-                activeWorkspaceHandle = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
-                await hydrate9pFromOpfsDir(emulator.fs9p, "/workspace", activeWorkspaceHandle);
-            } else {
+
+    suppressOpfsMirror = true;
+    try {
+        if (homeRel !== null) {
+            const targetGuestPath = homeRel ? `/root/${homeRel}` : "/root";
+            const hostTarget = homeRel ? `/host9p/root/${homeRel}` : "/host9p/root";
+            ensureMemfsDir(FS, hostTarget, 0o755);
+            if (activeWorkspaceName !== wsName) {
+                removeMemfsEntry(FS, "/host9p/workspace");
+                FS.symlink(targetGuestPath, "/host9p/workspace");
                 activeWorkspaceHandle = null;
-            }
-            activeWorkspaceName = wsName;
-        }
-        if (Array.isArray(msg.hostFiles)) {
-            for (const item of msg.hostFiles) {
-                if (item && typeof item.path === "string" && item.data) {
-                    const bytes = item.data instanceof Uint8Array ? item.data : new Uint8Array(item.data);
-                    const rel = item.path.replace(/^\/+/, "");
-                    suppressOpfsMirror = true;
-                    try {
-                        write9pBinaryFile(emulator.fs9p, `/workspace/${rel}`, bytes, 0o644);
-                    } finally {
-                        suppressOpfsMirror = false;
-                    }
-                    if (activeWorkspaceHandle) {
-                        await persistOpfsFile(activeWorkspaceHandle, rel, bytes);
-                    }
+                if (opfsLinuxHome && homeRel) {
+                    await persistOpfsDir(opfsLinuxHome, homeRel);
                 }
+                activeWorkspaceName = wsName;
+            }
+        } else {
+            if (activeWorkspaceName !== wsName) {
+                let wsIsDir = false;
+                try {
+                    const st = FS.lstat("/host9p/workspace");
+                    wsIsDir = (st.mode & S_IFMT) === S_IFDIR;
+                } catch (_) {}
+                if (wsIsDir) {
+                    clearMemfsChildren(FS, "/host9p/workspace");
+                } else {
+                    removeMemfsEntry(FS, "/host9p/workspace");
+                    FS.mkdir("/host9p/workspace", 0o755);
+                }
+                if (opfsWorkspacesRoot) {
+                    activeWorkspaceHandle = await opfsWorkspacesRoot.getDirectoryHandle(wsName, {
+                        create: true,
+                    });
+                    const snap = await snapshotOpfsTree(activeWorkspaceHandle);
+                    populateMemfsFromSnapshot(FS, "/host9p/workspace", snap);
+                } else {
+                    activeWorkspaceHandle = null;
+                }
+                activeWorkspaceName = wsName;
             }
         }
+    } finally {
+        suppressOpfsMirror = false;
     }
-    self.postMessage({
+
+    postToHost({
         type: "workspace_switched",
         bootEpoch: msg.bootEpoch,
         reqId: msg.reqId,
@@ -1005,14 +2067,12 @@ async function handleReadWorkspaceFile(msg) {
     const opfsBaseRoot = homeRel !== null ? opfsLinuxHome : opfsWorkspacesRoot;
     const opfsRel = homeRel !== null ? (homeRel ? `${homeRel}/${normRel}` : normRel) : normRel;
     const dirtyKey = homeRel !== null ? `root:${opfsRel}` : `${wsName}:${normRel}`;
-    const guestFilePath =
+    const host9pPath =
         homeRel !== null
-            ? `${homeRel ? `/root/${homeRel}` : "/root"}/${relPath}`
-            : `/workspace/${relPath}`;
-    const canFallback9p = Boolean(
-        emulator && emulator.fs9p && (homeRel !== null || wsName === activeWorkspaceName)
-    );
-    const skipOpfs = canFallback9p && unsyncedOpfsPaths.has(dirtyKey);
+            ? `${homeRel ? `/host9p/root/${homeRel}` : "/host9p/root"}/${normRel}`
+            : `/host9p/workspace/${normRel}`;
+    const canFallbackMemfs = Boolean(qemuFS && (homeRel !== null || wsName === activeWorkspaceName));
+    const skipOpfs = canFallbackMemfs && unsyncedOpfsPaths.has(dirtyKey);
 
     if (opfsBaseRoot && !skipOpfs) {
         try {
@@ -1025,27 +2085,23 @@ async function handleReadWorkspaceFile(msg) {
             for (const seg of parts) {
                 dir = await dir.getDirectoryHandle(seg, { create: false });
             }
-            const fileHandle = await dir.getFileHandle(leaf, { create: false });
-            const rawBytes = await readOpfsFileBytes(fileHandle);
-            const arr =
-                rawBytes.byteOffset === 0 && rawBytes.byteLength === rawBytes.buffer.byteLength
-                    ? rawBytes
-                    : rawBytes.slice();
-            const buf = arr.buffer;
-            self.postMessage(
+            const fh = await dir.getFileHandle(leaf, { create: false });
+            const rawBytes = await readOpfsFileBytes(fh);
+            const copy = rawBytes.slice();
+            postToHost(
                 {
                     type: "workspace_file",
                     bootEpoch: msg.bootEpoch,
                     reqId: msg.reqId,
                     ok: true,
-                    data: buf,
+                    data: copy.buffer,
                 },
-                [buf]
+                [copy.buffer]
             );
             return;
         } catch (err) {
-            if (!canFallback9p) {
-                self.postMessage({
+            if (!canFallbackMemfs) {
+                postToHost({
                     type: "workspace_file",
                     bootEpoch: msg.bootEpoch,
                     reqId: msg.reqId,
@@ -1057,14 +2113,11 @@ async function handleReadWorkspaceFile(msg) {
         }
     }
 
-    if (canFallback9p) {
-        const found = emulator.fs9p.SearchPath(guestFilePath);
-        if (found && found.id !== -1) {
-            const inode = emulator.fs9p.inodes[found.id];
-            const raw = emulator.fs9p.inodedata[found.id];
-            const sz = inode ? inode.size : 0;
-            const copy = raw ? raw.slice(0, sz) : new Uint8Array(0);
-            self.postMessage(
+    if (canFallbackMemfs) {
+        try {
+            const raw = qemuFS.readFile(host9pPath);
+            const copy = raw.slice();
+            postToHost(
                 {
                     type: "workspace_file",
                     bootEpoch: msg.bootEpoch,
@@ -1075,10 +2128,10 @@ async function handleReadWorkspaceFile(msg) {
                 [copy.buffer]
             );
             return;
-        }
+        } catch (_) {}
     }
 
-    self.postMessage({
+    postToHost({
         type: "workspace_file",
         bootEpoch: msg.bootEpoch,
         reqId: msg.reqId,
@@ -1087,95 +2140,38 @@ async function handleReadWorkspaceFile(msg) {
     });
 }
 
-async function handleWriteWorkspaceFile(msg) {
-    await opfsSyncQueue;
-    const wsName = String(msg.workspaceDir || activeWorkspaceName || "default");
-    const relPath = String(msg.relPath || "").replace(/^\/+/, "");
-    const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data || []);
-    const homeRel = parseGuestHomeRel(wsName);
-
-    if (homeRel !== null) {
-        const opfsRel = homeRel ? `${homeRel}/${relPath}` : relPath;
-        if (opfsLinuxHome) {
-            await persistOpfsFile(opfsLinuxHome, opfsRel, bytes);
-        }
-        if (emulator && emulator.fs9p) {
-            const guestFilePath = `${homeRel ? `/root/${homeRel}` : "/root"}/${relPath}`;
-            suppressOpfsMirror = true;
-            try {
-                write9pBinaryFile(emulator.fs9p, guestFilePath, bytes, 0o644);
-            } finally {
-                suppressOpfsMirror = false;
-            }
-        }
-    } else {
-        if (opfsWorkspacesRoot) {
-            const wsDir = await opfsWorkspacesRoot.getDirectoryHandle(wsName, { create: true });
-            await persistOpfsFile(wsDir, relPath, bytes);
-        }
-        if (emulator && emulator.fs9p && wsName === activeWorkspaceName) {
-            suppressOpfsMirror = true;
-            try {
-                write9pBinaryFile(emulator.fs9p, `/workspace/${relPath}`, bytes, 0o644);
-            } finally {
-                suppressOpfsMirror = false;
-            }
-        }
-    }
-    self.postMessage({
-        type: "workspace_file_written",
-        bootEpoch: msg.bootEpoch,
-        reqId: msg.reqId,
-        ok: true,
-    });
-}
-
 async function handleListHomeDirs(msg) {
     const reqId = msg.reqId;
     const parts = validateHomeRelSubpath(msg.relPath, false);
     if (parts === null) {
-        self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Invalid guest directory" });
+        postToHost({ type: "home_dirs", reqId, ok: false, error: "Invalid guest directory" });
         return;
     }
     try {
         await initOpfsHandles(msg.opfsRootDir);
         await opfsSyncQueue;
-        if (!emulator && !opfsLinuxHome) {
-            await workerCmdQueue;
-        }
-        if (emulator && emulator.fs9p) {
-            const fs = emulator.fs9p;
-            const targetPath = parts.length > 0 ? `/root/${parts.join("/")}` : "/root";
-            const found = fs.SearchPath(targetPath);
-            if (!found || found.id === -1) {
-                self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Directory not found" });
-                return;
-            }
-            const inode = fs.inodes[found.id];
-            if (!inode || (inode.mode & S_IFMT) !== S_IFDIR) {
-                self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Not a directory" });
-                return;
-            }
+        if (qemuFS) {
+            const targetPath = parts.length > 0 ? `/host9p/root/${parts.join("/")}` : "/host9p/root";
             const dirs = [];
-            if (inode.direntries instanceof Map) {
-                for (const [entryName, childId] of inode.direntries.entries()) {
-                    if (
-                        entryName === "." ||
-                        entryName === ".." ||
-                        entryName.includes("/") ||
-                        entryName.includes(":") ||
-                        entryName.includes("\0")
-                    ) {
-                        continue;
-                    }
-                    const child = fs.inodes[childId];
-                    if (child && (child.mode & S_IFMT) === S_IFDIR) {
+            for (const entryName of qemuFS.readdir(targetPath)) {
+                if (
+                    entryName === "." ||
+                    entryName === ".." ||
+                    entryName.includes("/") ||
+                    entryName.includes(":") ||
+                    entryName.includes("\0")
+                ) {
+                    continue;
+                }
+                try {
+                    const st = qemuFS.stat(`${targetPath}/${entryName}`);
+                    if ((st.mode & S_IFMT) === S_IFDIR) {
                         dirs.push(entryName);
                     }
-                }
+                } catch (_) {}
             }
             dirs.sort();
-            self.postMessage({ type: "home_dirs", reqId, ok: true, dirs });
+            postToHost({ type: "home_dirs", reqId, ok: true, dirs });
             return;
         }
         if (opfsLinuxHome) {
@@ -1199,12 +2195,17 @@ async function handleListHomeDirs(msg) {
                 }
             }
             dirs.sort();
-            self.postMessage({ type: "home_dirs", reqId, ok: true, dirs });
+            postToHost({ type: "home_dirs", reqId, ok: true, dirs });
             return;
         }
-        self.postMessage({ type: "home_dirs", reqId, ok: false, error: "Guest filesystem is unavailable" });
+        postToHost({
+            type: "home_dirs",
+            reqId,
+            ok: false,
+            error: "Guest filesystem is unavailable",
+        });
     } catch (err) {
-        self.postMessage({
+        postToHost({
             type: "home_dirs",
             reqId,
             ok: false,
@@ -1217,7 +2218,7 @@ async function handleCreateHomeDir(msg) {
     const reqId = msg.reqId;
     const parts = validateHomeRelSubpath(msg.relPath, true);
     if (parts === null) {
-        self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Invalid directory name" });
+        postToHost({ type: "home_dir_created", reqId, ok: false, error: "Invalid directory name" });
         return;
     }
     const leaf = parts[parts.length - 1];
@@ -1225,38 +2226,38 @@ async function handleCreateHomeDir(msg) {
     try {
         await initOpfsHandles(msg.opfsRootDir);
         await opfsSyncQueue;
-        if (!emulator && !opfsLinuxHome) {
-            await workerCmdQueue;
-        }
-        if (emulator && emulator.fs9p) {
-            const fs = emulator.fs9p;
-            const parentPath = parentParts.length > 0 ? `/root/${parentParts.join("/")}` : "/root";
-            const fullPath = `/root/${parts.join("/")}`;
-            const parentFound = fs.SearchPath(parentPath);
-            if (!parentFound || parentFound.id === -1) {
-                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Parent directory not found" });
+        if (qemuFS) {
+            const fullPath = `/host9p/root/${parts.join("/")}`;
+            const parentPath =
+                parentParts.length > 0 ? `/host9p/root/${parentParts.join("/")}` : "/host9p/root";
+            if (!qemuFS.analyzePath(parentPath).exists) {
+                postToHost({
+                    type: "home_dir_created",
+                    reqId,
+                    ok: false,
+                    error: "Parent directory not found",
+                });
                 return;
             }
-            const parentInode = fs.inodes[parentFound.id];
-            if (!parentInode || (parentInode.mode & S_IFMT) !== S_IFDIR) {
-                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Parent path is not a directory" });
-                return;
-            }
-            const existing = fs.SearchPath(fullPath);
-            if (existing && existing.id !== -1) {
-                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Directory already exists" });
+            if (qemuFS.analyzePath(fullPath).exists) {
+                postToHost({
+                    type: "home_dir_created",
+                    reqId,
+                    ok: false,
+                    error: "Directory already exists",
+                });
                 return;
             }
             suppressOpfsMirror = true;
             try {
-                fs.CreateDirectory(leaf, parentFound.id);
+                qemuFS.mkdir(fullPath, 0o755);
             } finally {
                 suppressOpfsMirror = false;
             }
             if (opfsLinuxHome) {
                 await persistOpfsDir(opfsLinuxHome, parts.join("/"));
             }
-            self.postMessage({ type: "home_dir_created", reqId, ok: true });
+            postToHost({ type: "home_dir_created", reqId, ok: true });
             return;
         }
         if (opfsLinuxHome) {
@@ -1276,16 +2277,26 @@ async function handleCreateHomeDir(msg) {
                 } catch (_) {}
             }
             if (exists) {
-                self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Directory already exists" });
+                postToHost({
+                    type: "home_dir_created",
+                    reqId,
+                    ok: false,
+                    error: "Directory already exists",
+                });
                 return;
             }
             await dir.getDirectoryHandle(leaf, { create: true });
-            self.postMessage({ type: "home_dir_created", reqId, ok: true });
+            postToHost({ type: "home_dir_created", reqId, ok: true });
             return;
         }
-        self.postMessage({ type: "home_dir_created", reqId, ok: false, error: "Guest filesystem is unavailable" });
+        postToHost({
+            type: "home_dir_created",
+            reqId,
+            ok: false,
+            error: "Guest filesystem is unavailable",
+        });
     } catch (err) {
-        self.postMessage({
+        postToHost({
             type: "home_dir_created",
             reqId,
             ok: false,
@@ -1295,67 +2306,61 @@ async function handleCreateHomeDir(msg) {
 }
 
 function handlePortOpen(msg) {
-    if (msg.bootEpoch !== currentBootEpoch || !emulator || !emulator.fs9p) return;
-    const fs = emulator.fs9p;
+    if (msg.bootEpoch !== currentBootEpoch || !qemuFS) return;
+    const FS = qemuFS;
     const token = String(msg.token);
-    const portBase = `/dl-port/${token}`;
+    const portBase = `/host9p/dl-port/${token}`;
     suppressOpfsMirror = true;
     try {
-        ensure9pDir(fs, portBase);
-        ensure9pDir(fs, `${portBase}/bin`);
-        const reqInodeId = write9pBinaryFile(fs, `${portBase}/requests`, new Uint8Array(0), 0o600);
-        const respInodeId = write9pBinaryFile(fs, `${portBase}/responses`, new Uint8Array(0), 0o600);
+        ensureMemfsDir(FS, portBase, 0o755);
+        ensureMemfsDir(FS, `${portBase}/bin`, 0o755);
+        writeMemfsFile(FS, `${portBase}/requests`, new Uint8Array(0), 0o600);
+        writeMemfsFile(FS, `${portBase}/responses`, new Uint8Array(0), 0o600);
         const commands = Array.isArray(msg.commands) ? msg.commands : [];
         for (const cmd of commands) {
             if (typeof cmd === "string" && cmd.length > 0 && !cmd.includes("/")) {
-                ensure9pSymlink(fs, `${portBase}/bin/${cmd}`, "/dl-bin/dl-bash");
+                const linkPath = `${portBase}/bin/${cmd}`;
+                if (!FS.analyzePath(linkPath).exists) {
+                    FS.symlink("/dl-bin/dl-bash", linkPath);
+                }
             }
         }
-        activeToolPorts.set(token, {
-            requestsOffset: 0,
-            reqInodeId,
-            respInodeId,
-        });
+        activeToolPorts.set(token, { requestsOffset: 0 });
     } finally {
         suppressOpfsMirror = false;
     }
 }
 
 function handlePortResponse(msg) {
-    if (msg.bootEpoch !== currentBootEpoch || !emulator || !emulator.fs9p) return;
-    const fs = emulator.fs9p;
+    if (msg.bootEpoch !== currentBootEpoch || !qemuFS) return;
+    const FS = qemuFS;
     const token = String(msg.token);
-    const state = activeToolPorts.get(token);
-    if (!state) return;
-
+    if (!activeToolPorts.has(token)) return;
+    const respPath = `/host9p/dl-port/${token}/responses`;
     const lineText = String(msg.line).endsWith("\n") ? String(msg.line) : `${msg.line}\n`;
     const encoded = textEncoder.encode(lineText);
-    const existing = fs.inodedata[state.respInodeId] || new Uint8Array(0);
-    const inode = fs.inodes[state.respInodeId];
-    const oldSize = inode ? inode.size : existing.byteLength;
-    const combined = new Uint8Array(oldSize + encoded.byteLength);
-    combined.set(existing.subarray(0, oldSize), 0);
-    combined.set(encoded, oldSize);
-    fs.inodedata[state.respInodeId] = combined;
-    if (inode) {
-        inode.size = combined.byteLength;
+    suppressOpfsMirror = true;
+    try {
+        let existing = new Uint8Array(0);
+        try {
+            existing = FS.readFile(respPath);
+        } catch (_) {}
+        const combined = new Uint8Array(existing.byteLength + encoded.byteLength);
+        combined.set(existing, 0);
+        combined.set(encoded, existing.byteLength);
+        FS.writeFile(respPath, combined, { mode: 0o600 });
+    } finally {
+        suppressOpfsMirror = false;
     }
 }
 
 function handlePortClose(msg) {
-    if (msg.bootEpoch !== currentBootEpoch || !emulator || !emulator.fs9p) return;
-    const fs = emulator.fs9p;
+    if (msg.bootEpoch !== currentBootEpoch || !qemuFS) return;
     const token = String(msg.token);
     activeToolPorts.delete(token);
     suppressOpfsMirror = true;
     try {
-        clear9pDirectoryChildren(fs, `/dl-port/${token}`);
-        const parent = fs.SearchPath("/dl-port");
-        if (parent && parent.id !== -1) {
-            try {
-                fs.Unlink(parent.id, token);
-            } catch (_) {}
-        }
+        removeMemfsEntry(qemuFS, `/host9p/dl-port/${token}`);
     } finally {
         suppressOpfsMirror = false;
     }
@@ -1363,11 +2368,9 @@ function handlePortClose(msg) {
 
 let workerCmdQueue = Promise.resolve();
 
-self.onmessage = (event) => {
-    const msg = event.data;
+function handleHostMessage(msg) {
     if (!msg || typeof msg.op !== "string") return;
 
-    // Folder browsing / creation run directly without blocking behind `boot` snapshot download.
     if (msg.op === "list_home_dirs") {
         void handleListHomeDirs(msg);
         return;
@@ -1377,9 +2380,6 @@ self.onmessage = (event) => {
         return;
     }
 
-    // Fast-path `port_response` and `guest_frame` still wait behind any pending
-    // `boot` or `switch_workspace` OPFS hydration in `workerCmdQueue` so `/workspace`
-    // and `/dl-port/<token>` are guaranteed populated before `TAG_SPAWN` executes.
     workerCmdQueue = workerCmdQueue.then(async () => {
         try {
             switch (msg.op) {
@@ -1392,13 +2392,13 @@ self.onmessage = (event) => {
                 case "read_workspace_file":
                     await handleReadWorkspaceFile(msg);
                     break;
-                case "write_workspace_file":
-                    await handleWriteWorkspaceFile(msg);
-                    break;
                 case "guest_frame":
                     if (msg.bootEpoch === currentBootEpoch && msg.frame) {
-                        const bytes = msg.frame instanceof Uint8Array ? msg.frame : new Uint8Array(msg.frame);
-                        sendSerialBytes(bytes);
+                        const bytes =
+                            msg.frame instanceof Uint8Array
+                                ? msg.frame
+                                : new Uint8Array(msg.frame);
+                        sendGuestSerialBytes(bytes);
                     }
                     break;
                 case "port_open":
@@ -1415,19 +2415,30 @@ self.onmessage = (event) => {
             }
         } catch (err) {
             const detail = err && err.message ? err.message : String(err);
-            if (msg.op === "boot") {
-                self.postMessage({
-                    type: "vm_boot_error",
-                    bootEpoch: msg.bootEpoch,
-                    error: detail,
-                });
-            } else {
-                self.postMessage({
-                    type: "vm_fault",
-                    bootEpoch: currentBootEpoch,
-                    error: detail,
-                });
-            }
+            console.error("[dl-vm-worker] Error handling op", msg.op, err);
+            postToHost({
+                type: msg.op === "boot" ? "vm_boot_error" : "vm_fault",
+                bootEpoch: msg.bootEpoch || currentBootEpoch,
+                error: detail,
+            });
         }
     });
-};
+}
+
+function attachHostPort(port) {
+    hostPort = port;
+    port.onmessage = (event) => handleHostMessage(event.data);
+    if (typeof port.start === "function") {
+        port.start();
+    }
+}
+
+if (typeof window !== "undefined") {
+    globalScope.__DL_ATTACH_HOST_PORT__ = attachHostPort;
+    if (typeof globalScope.__DL_TAKE_PENDING_PORT__ === "function") {
+        const pending = globalScope.__DL_TAKE_PENDING_PORT__();
+        if (pending) attachHostPort(pending);
+    }
+} else {
+    self.onmessage = (event) => handleHostMessage(event.data);
+}

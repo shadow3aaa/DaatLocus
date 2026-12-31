@@ -198,20 +198,51 @@ structure GuestAssumptions (probe : Bool)
     Web Worker with a mounted `/workspace` tree and PTY serial/virtio console. -/
 def wasmWorkspaceMount : String := "/workspace"
 
-def wasmGuestLaunch (workerBooted : Bool) : Bool :=
-  terminalReady workerBooted
+def wasmGuestArch : String := "x86_64"
+def wasmGuestCpuCores : Nat := 2
+def wasmGuestMemoryMiB : Nat := 512
+
+def wasmIsolationReady (crossOriginIsolated : Bool) : Bool :=
+  crossOriginIsolated
+
+def wasmGuestLaunch (crossOriginIsolated workerBooted : Bool) : Bool :=
+  terminalReady (wasmIsolationReady crossOriginIsolated && workerBooted)
 
 theorem wasmGuestLaunchReady (workerBooted : Bool) :
-    wasmGuestLaunch workerBooted = workerBooted := rfl
+    wasmGuestLaunch true workerBooted = workerBooted := by
+  simp [wasmGuestLaunch, wasmIsolationReady, terminalReady]
 
-/-- Explicit platform assumptions for the in-browser WASM Linux Worker VM:
-    snapshot or cold boot reaches a responsive shell prompt, `/workspace`
-    reflects and persists the Session workspace files across commands, and
-    PTY/serial I/O preserves ordered byte delivery and exit status framing. -/
-structure WasmGuestAssumptions (booted : Bool)
-    (snapshotRestored workspaceMounted shellResponsive exitFramed : Prop) : Prop where
+theorem wasmIsolationRequired (workerBooted : Bool) :
+    wasmGuestLaunch false workerBooted = false := rfl
+
+def selectWasmNetworkRelay (enabled : Bool) (customRelay defaultRelay : Option String) :
+    Option String :=
+  if !enabled then none
+  else match customRelay with
+    | some url => if url.isEmpty then defaultRelay else some url
+    | none => defaultRelay
+
+theorem disabledNoWasmRelay (customRelay defaultRelay : Option String) :
+    selectWasmNetworkRelay false customRelay defaultRelay = none := rfl
+
+theorem customOverridesDefaultWasmRelay (url : String) (defaultRelay : Option String)
+    (nonEmpty : url.isEmpty = false) :
+    selectWasmNetworkRelay true (some url) defaultRelay = some url := by
+  simp [selectWasmNetworkRelay, nonEmpty]
+
+theorem enabledUsesDefaultWasmRelay (defaultRelay : Option String) :
+    selectWasmNetworkRelay true none defaultRelay = defaultRelay := rfl
+
+/-- Explicit platform assumptions for the in-browser 64-bit x86_64 WASM Linux VM:
+    Cross-Origin Isolation enables `SharedArrayBuffer` pthreads, cold boot reaches
+    a responsive `x86_64` shell prompt, `/workspace` reflects and persists the
+    Session workspace files across commands, and PTY/serial I/O preserves ordered
+    byte delivery and exit status framing. -/
+structure WasmGuestAssumptions (isolated booted : Bool)
+    (arch64 workspaceMounted shellResponsive exitFramed : Prop) : Prop where
+  isolationWitness : booted = true → isolated = true
   bootWitness : booted = true →
-    snapshotRestored ∧ workspaceMounted ∧ shellResponsive ∧ exitFramed
+    arch64 ∧ workspaceMounted ∧ shellResponsive ∧ exitFramed
 
 structure ModeFeatures : Prop where
   defaultAutomatic : effectiveMode none = .automatic
@@ -391,6 +422,8 @@ structure FeatureSpec : Prop where
   sequentialArchivePage : ∀ last cursor, cursor ≤ last →
     readWindow 0 last cursor pageBytes = some (cursor, min last (cursor + pageBytes), 0)
   cursorReadOnly : ∀ id cursor, explicitRead id cursor true = false
+  wasmIsolationGate : ∀ booted, wasmGuestLaunch false booted = false
+  wasmRelayDisabled : ∀ custom fallback, selectWasmNetworkRelay false custom fallback = none
 
 inductive Stdio where | closed | pipe | terminal
   deriving DecidableEq
@@ -445,7 +478,8 @@ theorem verified (commands : CommandRuntime.FeatureSpec) : FeatureSpec := by
     exitIsObservation, failedSubmissionIsError,
     fun _ _ => rfl, fun _ _ _ _ => rfl, assignedWorkspaceStable,
     fun _ _ _ => archiveReadScoped, fun _ _ _ _ => ownerReadScoped,
-    fun _ _ => archivePageNoSkip, explicitReadNeverWrites⟩
+    fun _ _ => archivePageNoSkip, explicitReadNeverWrites,
+    wasmIsolationRequired, disabledNoWasmRelay⟩
   · intro host
     exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
   · intro who h yes

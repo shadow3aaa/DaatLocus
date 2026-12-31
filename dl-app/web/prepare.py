@@ -1,27 +1,26 @@
-"""Prepare x86 Linux guest binaries, Alpine rootfs, warm v86 snapshot, and WASM site for DaatLocus Web.
+"""Prepare 64-bit x86_64 Linux guest binaries, Alpine initramfs, QEMU-Wasm assets, and WASM site for DaatLocus Web.
 
 Symmetric counterpart to `dl-app/android/prepare.py`:
-1. Cross-compiles `dl-guestd.c` to static `i686-linux-musl` ELF32 (`EM_386 == 3`) via `zig cc`.
-2. Cross-compiles `daat-locus-bash` (`--bin dl-bash`) to static `i686-unknown-linux-musl` ELF32
+1. Cross-compiles `dl-guestd.c` to static `x86_64-linux-musl` ELF64 (`EM_X86_64 == 62`) via `zig cc`.
+2. Cross-compiles `daat-locus-bash` (`--bin dl-bash`) to static `x86_64-unknown-linux-musl` ELF64
    via `zig cc` + `cargo rustc`, providing all 96 verified `DL.CommandRuntime` applets and
    `tool_port` RPC client support.
-3. Fetches and SHA-256-verifies pinned `copy/v86` (BSD-2-Clause), `fzstd` (MIT), Alpine Linux
-   v3.24 `x86` minirootfs, and `linux-virt` kernel + `virtio-9p` modules, preserving third-party
-   license texts under `third-party/`.
-4. Emits a content-addressed `v86` flat `9p` filesystem (`rootfs.json` + `rootfs-flat/`) with
-   `/sbin/dl-guestd`, `/dl-bin/dl-bash` + 96 applet symlinks, and `/workspace`, `/root`, `/dl-port`,
-   plus a minimal `<1 MB` `initrd.img` that loads `netfs`/`9pnet`/`9pnet_virtio`/`9p` and switches
-   root onto `host9p`.
-5. Boots `v86` headlessly in Node.js until `dl-guestd` emits its `[0xD1, 0x4C, 0x80]` `TAG_READY`
-   frame on `/dev/ttyS0`, saves the warm VM memory image, and compresses it to `vmstate.bin.zst`.
-6. With `--build-wasm`, compiles `dl-app` for `wasm32-unknown-unknown`, runs `wasm-bindgen`
-   (and optional `wasm-opt`), writes `.nojekyll`, and verifies GitHub Pages size quotas.
+3. Fetches and SHA-256-verifies pinned `qemu-system-x86_64.wasm` + `qemu-x86_64.js` (GPL-2.0,
+   from `yu314-coder/Bootbox` build of `ktock/qemu-wasm`), PC-BIOS ROMs (`ktock/qemu-wasm`),
+   `fzstd` (MIT), Alpine Linux v3.24 `x86_64` minirootfs, and `linux-virt` kernel + `virtio-9p`
+   and `virtio-net` modules, preserving third-party license texts under `third-party/`.
+4. Strips optional PKCS#7 module signatures after APK SHA-256 verification so guest `insmod`
+   completes immediately under Wasm TCG, then packs the full Alpine `x86_64` minirootfs,
+   modules, `/sbin/dl-guestd`, `/dl-bin/dl-bash` + 96 applet symlinks, and `/init` into a
+   single Zstandard-compressed SVR4 `newc` CPIO image (`linux/initrd.img.zst`).
+5. With `--build-wasm`, compiles `dl-app` for `wasm32-unknown-unknown`, runs `wasm-bindgen`
+   (and optional `wasm-opt`), writes `.nojekyll`, stamps asset content hashes into `index.html`,
+   and verifies GitHub Pages size quotas.
 """
 
 import argparse
 import gzip
 from hashlib import sha256
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -40,27 +39,30 @@ WORKSPACE = HERE.parents[1]
 OUT = WORKSPACE / "target/web-runtime"
 SITE = OUT / "site"
 LINUX_DIR = SITE / "linux"
-FLAT_DIR = LINUX_DIR / "rootfs-flat"
 THIRD_PARTY = SITE / "third-party"
 GEN_WEB = WORKSPACE / "dl-app/gen/web"
 
 ALPINE_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
 ALPINE_VERSION = "3.24.4"
-ALPINE_MINIROOTFS_REL = f"releases/x86/alpine-minirootfs-{ALPINE_VERSION}-x86.tar.gz"
-ALPINE_MINIROOTFS_SHA256 = "df793865bf166c10acaad3a4d5d40498f9ee3f89fa405d39c7f540464fb3b0c1"
+ALPINE_MINIROOTFS_REL = f"releases/x86_64/alpine-minirootfs-{ALPINE_VERSION}-x86_64.tar.gz"
+ALPINE_MINIROOTFS_SHA256 = "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012"
 ALPINE_LINUX_VIRT_APK = "linux-virt-6.18.71-r0.apk"
-ALPINE_LINUX_VIRT_SHA256 = "1ab0feea21ab69993022b088164bde4c5b2c716ee3c1549ebc3d89f9daacab2b"
+ALPINE_LINUX_VIRT_SHA256 = "8101fae26b5d3e66a1975b09959fb578b6fccea2ef896d4adb757da70dd4b6b2"
 
-V86_NPM_VERSION = "0.5.553%2Bgd7a5364"
-V86_CDN_BASE = f"https://cdn.jsdelivr.net/npm/v86@{V86_NPM_VERSION}/build"
-V86_COMMIT = "d7a5364d4c760cd9f758a3b5fe6654180f3c1e80"
-V86_RAW_BASE = f"https://raw.githubusercontent.com/copy/v86/{V86_COMMIT}"
-V86_ASSETS = (
-    (f"{V86_CDN_BASE}/libv86.js", "libv86.js", "34e7f02ea9af93a08fc477b2841990f2188cd365ed79c521ea9b241df4b64b18", LINUX_DIR / "libv86.js"),
-    (f"{V86_CDN_BASE}/v86.wasm", "v86.wasm", "879a5039fde2798fc8c0709d77579e1fc73344ed42a95586098c99d2fd99a6dd", LINUX_DIR / "v86.wasm"),
-    (f"{V86_RAW_BASE}/bios/seabios.bin", "seabios.bin", "abbce549d75a0cfe9c2b920002c03a08ffa4de3a9cb76b8cd7704d29700b489b", LINUX_DIR / "seabios.bin"),
-    (f"{V86_RAW_BASE}/bios/vgabios.bin", "vgabios.bin", "0294200cc57bea6bcf6e5592394952561598205d726b70173c2d55c503fdaa30", LINUX_DIR / "vgabios.bin"),
-    (f"{V86_RAW_BASE}/LICENSE", "LICENSE", "3f61ba65e3215b09ef264ba8d777d73c19644309fbb705967634eb5147e500a0", THIRD_PARTY / "v86-LICENSE.txt"),
+BOOTBOX_COMMIT = "1b73309b4112f92fb259ee85f6fb742415b529f6"
+BOOTBOX_RAW_BASE = f"https://raw.githubusercontent.com/yu314-coder/Bootbox/{BOOTBOX_COMMIT}"
+QEMU_WASM_COMMIT = "8604ed49a3cde392890b014a8d5a959c8a2fe72a"
+QEMU_WASM_RAW_BASE = f"https://raw.githubusercontent.com/ktock/qemu-wasm/{QEMU_WASM_COMMIT}"
+
+QEMU_ASSETS = (
+    (f"{BOOTBOX_RAW_BASE}/public/qemu/out.js", "out.js", "b9d3f344ff4a8ca0758f2922bd78f3f884070a412f426fda0d31a3ade403dd85", LINUX_DIR / "qemu-x86_64.js"),
+    (f"{BOOTBOX_RAW_BASE}/public/qemu/qemu-system-x86_64.wasm", "qemu-system-x86_64.wasm", "cc2f99208a3fd29787e0bf88f83e21333049acc6fa15348321b157cddc9f2991", LINUX_DIR / "qemu-system-x86_64.wasm"),
+    (f"{QEMU_WASM_RAW_BASE}/pc-bios/bios-256k.bin", "bios-256k.bin", "f1d4f396011197eb989029659cde250751cc711c336b8fbbe6f77cfe0dc5dcd8", LINUX_DIR / "bios-256k.bin"),
+    (f"{QEMU_WASM_RAW_BASE}/pc-bios/vgabios-stdvga.bin", "vgabios-stdvga.bin", "651513519f9e0d5b99d3b051a8f5c68db69e987339b59a441d371068c34c146b", LINUX_DIR / "vgabios-stdvga.bin"),
+    (f"{QEMU_WASM_RAW_BASE}/pc-bios/kvmvapic.bin", "kvmvapic.bin", "cdf057a71b07e3b52b19cbe210bdefa59250d01a9810b960f7fe1f98eed95a27", LINUX_DIR / "kvmvapic.bin"),
+    (f"{QEMU_WASM_RAW_BASE}/pc-bios/linuxboot_dma.bin", "linuxboot_dma.bin", "9c49e255340c78fc12e54ed043462bca02fb7fca29b7cfab62ff88a5344b6950", LINUX_DIR / "linuxboot_dma.bin"),
+    (f"{QEMU_WASM_RAW_BASE}/pc-bios/efi-virtio.rom", "efi-virtio.rom", "26be36901db7f8181c306cc62bd74891d8646528965a78e40cceadba5dd7c8e7", LINUX_DIR / "efi-virtio.rom"),
+    (f"{QEMU_WASM_RAW_BASE}/COPYING", "COPYING", "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100", THIRD_PARTY / "qemu-LICENSE.txt"),
 )
 
 FZSTD_VERSION = "0.1.1"
@@ -69,11 +71,21 @@ FZSTD_SHA256 = "fbea1c25c4413b620ca3f59e6037d9f6c675c5c7f690e4d660143188f686461d
 FZSTD_LICENSE_URL = f"https://cdn.jsdelivr.net/npm/fzstd@{FZSTD_VERSION}/LICENSE"
 FZSTD_LICENSE_SHA256 = "62249119bb7df6e54300f37a37145c26a6d4420410aac8881a119c5b427cf751"
 
+V86_COMMIT = "d7a5364d4c760cd9f758a3b5fe6654180f3c1e80"
+V86_LICENSE_URL = f"https://raw.githubusercontent.com/copy/v86/{V86_COMMIT}/LICENSE"
+V86_LICENSE_SHA256 = "3f61ba65e3215b09ef264ba8d777d73c19644309fbb705967634eb5147e500a0"
+
+MODULE_SIG_MAGIC = b"~Module signature appended~\n"
+
 INITRD_MODULES = (
-    ("kernel/fs/netfs/netfs.ko", "modules/netfs.ko"),
-    ("kernel/net/9p/9pnet.ko", "modules/9pnet.ko"),
-    ("kernel/net/9p/9pnet_virtio.ko", "modules/9pnet_virtio.ko"),
-    ("kernel/fs/9p/9p.ko", "modules/9p.ko"),
+    ("kernel/fs/netfs/netfs.ko", "lib/modules/netfs.ko"),
+    ("kernel/net/9p/9pnet.ko", "lib/modules/9pnet.ko"),
+    ("kernel/net/9p/9pnet_virtio.ko", "lib/modules/9pnet_virtio.ko"),
+    ("kernel/fs/9p/9p.ko", "lib/modules/9p.ko"),
+    ("kernel/net/core/failover.ko", "lib/modules/failover.ko"),
+    ("kernel/drivers/net/net_failover.ko", "lib/modules/net_failover.ko"),
+    ("kernel/drivers/net/virtio_net.ko", "lib/modules/virtio_net.ko"),
+    ("kernel/net/packet/af_packet.ko", "lib/modules/af_packet.ko"),
 )
 
 PAGES_MAX_FILE_BYTES = 95 * 1024 * 1024
@@ -95,24 +107,14 @@ DL_COMMAND_CATALOG = (
     "whoami", "yes", "[",
 )
 
-# `v86` `fs2json` entry field indices & short SHA-256 prefix length
-IDX_NAME = 0
-IDX_SIZE = 1
-IDX_MTIME = 2
-IDX_MODE = 3
-IDX_UID = 4
-IDX_GID = 5
-IDX_TARGET = 6
-HASH_LENGTH = 10
-
 
 def fetch_url(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
     if dest.is_file():
         if expected_sha256 is None or sha256(dest.read_bytes()).hexdigest() == expected_sha256:
             return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "DaatLocus-WebPrepare/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    req = urllib.request.Request(url, headers={"User-Agent": "DaatLocus-WebPrepare/2.0"})
+    with urllib.request.urlopen(req, timeout=180) as resp:
         data = resp.read()
     if expected_sha256 is not None:
         actual = sha256(data).hexdigest()
@@ -124,15 +126,18 @@ def fetch_url(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
 
 def fetch_alpine_linux_virt(cache_dir: Path) -> Path:
     pinned_dest = cache_dir / ALPINE_LINUX_VIRT_APK
-    pinned_url = f"{ALPINE_BASE}/main/x86/{ALPINE_LINUX_VIRT_APK}"
+    pinned_url = f"{ALPINE_BASE}/main/x86_64/{ALPINE_LINUX_VIRT_APK}"
     try:
         return fetch_url(pinned_url, pinned_dest, ALPINE_LINUX_VIRT_SHA256)
     except urllib.error.HTTPError as err:
         if err.code != 404:
             raise
 
-    # Alpine rotates `main/x86/` to newer patch builds; fall back to `APKINDEX.tar.gz`.
-    index_path = fetch_url(f"{ALPINE_BASE}/main/x86/APKINDEX.tar.gz", cache_dir / "APKINDEX.tar.gz")
+    # Alpine rotates `main/x86_64/` to newer patch builds; fall back to `APKINDEX.tar.gz`.
+    index_path = fetch_url(
+        f"{ALPINE_BASE}/main/x86_64/APKINDEX.tar.gz",
+        cache_dir / "APKINDEX-x86_64.tar.gz",
+    )
     with tarfile.open(index_path, mode="r:gz") as tf:
         index_bytes = tf.extractfile("APKINDEX").read()
 
@@ -146,36 +151,61 @@ def fetch_alpine_linux_virt(cache_dir: Path) -> Path:
             version = fields["V"]
             break
     if not version:
-        raise RuntimeError("Could not locate P:linux-virt in Alpine main/x86 APKINDEX")
+        raise RuntimeError("Could not locate P:linux-virt in Alpine main/x86_64 APKINDEX")
 
     apk_name = f"linux-virt-{version}.apk"
-    dest = fetch_url(f"{ALPINE_BASE}/main/x86/{apk_name}", cache_dir / apk_name)
+    dest = fetch_url(f"{ALPINE_BASE}/main/x86_64/{apk_name}", cache_dir / apk_name)
     with tarfile.open(dest, mode="r:gz", ignore_zeros=True) as tf:
         if "boot/vmlinuz-virt" not in tf.getnames():
             raise RuntimeError(f"{apk_name} does not contain boot/vmlinuz-virt")
     return dest
 
 
-def verify_i386_static_elf(path: Path) -> None:
-    """Verify a static 32-bit little-endian x86 (`EM_386 == 3`) Linux ELF binary."""
+def verify_x86_64_static_elf(path: Path) -> None:
+    """Verify a static 64-bit little-endian x86_64 (`EM_X86_64 == 62`) Linux ELF binary."""
     data = path.read_bytes()
-    if len(data) < 52 or data[:6] != b"\x7fELF\x01\x01":
-        raise RuntimeError(f"Expected 32-bit little-endian ELF: {path}")
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        raise RuntimeError(f"Expected 64-bit little-endian ELF: {path}")
     e_machine = struct.unpack_from("<H", data, 18)[0]
-    if e_machine != 3:
-        raise RuntimeError(f"Expected EM_386 (3) ELF machine, got {e_machine}: {path}")
-    phoff = struct.unpack_from("<I", data, 28)[0]
-    phentsize, phnum = struct.unpack_from("<HH", data, 42)
+    if e_machine != 62:
+        raise RuntimeError(f"Expected EM_X86_64 (62) ELF machine, got {e_machine}: {path}")
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
     for i in range(phnum):
         p_type = struct.unpack_from("<I", data, phoff + phentsize * i)[0]
         if p_type == 3:  # PT_INTERP
             raise RuntimeError(f"Expected static musl ELF without PT_INTERP dynamic loader: {path}")
 
 
+def strip_module_signature(raw: bytes) -> bytes:
+    """Strip optional Linux PKCS#7 module signature trailer after APK SHA-256 verification.
+
+    Alpine's `linux-virt` config sets `CONFIG_MODULE_SIG=y` without
+    `CONFIG_MODULE_SIG_FORCE`, so unsigned modules load cleanly while skipping
+    expensive RSA-4096 PKCS#7 verification under Wasm TCG (~112s saved at boot).
+    """
+    if not raw.endswith(MODULE_SIG_MAGIC):
+        return raw
+    hdr_end = len(raw) - len(MODULE_SIG_MAGIC)
+    hdr_start = hdr_end - 12
+    if hdr_start < 64:
+        return raw
+    _algo, _hash_a, _id_type, signer_len, key_id_len, sig_len = struct.unpack(
+        ">BBBBBxxxI", raw[hdr_start:hdr_end]
+    )
+    total_trailer = len(MODULE_SIG_MAGIC) + 12 + signer_len + key_id_len + sig_len
+    if total_trailer >= len(raw) - 64:
+        return raw
+    stripped = raw[: len(raw) - total_trailer]
+    if stripped[:4] != b"\x7fELF":
+        return raw
+    return stripped
+
+
 def build_guestd(zig: str) -> Path:
     dest = OUT / "dl-guestd"
     cmd = [
-        zig, "cc", "-target", "x86-linux-musl",
+        zig, "cc", "-target", "x86_64-linux-musl",
         "-std=c11", "-O2", "-static",
         "-Wall", "-Wextra", "-Werror",
         "-Wl,--build-id=none,--strip-all",
@@ -183,7 +213,7 @@ def build_guestd(zig: str) -> Path:
         "-o", str(dest),
     ]
     subprocess.run(cmd, cwd=WORKSPACE, check=True)
-    verify_i386_static_elf(dest)
+    verify_x86_64_static_elf(dest)
     return dest
 
 
@@ -195,16 +225,16 @@ def build_dl_bash(zig: str) -> Path:
         text=True,
         check=False,
     )
-    if installed.returncode == 0 and "i686-unknown-linux-musl" not in installed.stdout.splitlines():
+    if installed.returncode == 0 and "x86_64-unknown-linux-musl" not in installed.stdout.splitlines():
         raise SystemExit(
-            "Missing Rust target `i686-unknown-linux-musl`. "
-            "Install it with: rustup target add i686-unknown-linux-musl"
+            "Missing Rust target `x86_64-unknown-linux-musl`. "
+            "Install it with: rustup target add x86_64-unknown-linux-musl"
         )
 
     env = os.environ.copy()
-    for tool, args in [("cc", "cc -target x86-linux-musl"), ("ar", "ar")]:
+    for tool, args in [("cc", "cc -target x86_64-linux-musl"), ("ar", "ar")]:
         if os.name == "nt":
-            wrapper = OUT / f"guest-x86-{tool}.cmd"
+            wrapper = OUT / f"guest-x86_64-{tool}.cmd"
             if tool == "cc":
                 wrapper.write_text(
                     "@echo off\n"
@@ -215,11 +245,11 @@ def build_dl_bash(zig: str) -> Path:
             else:
                 wrapper.write_text(f'@"{zig}" {args} %*\n', encoding="utf-8")
         else:
-            wrapper = OUT / f"guest-x86-{tool}"
+            wrapper = OUT / f"guest-x86_64-{tool}"
             if tool == "cc":
                 # Zig 0.15.2 (Clang 20) accepts -mavx512f/-mavx512vl without evex512 in flag
-                # probes, breaking blake3_avx512.c on i686. v86 has no AVX-512 anyway, so
-                # decline those flags and let blake3 cleanly select its NoAVX512 path.
+                # probes, breaking blake3_avx512.c. QEMU `qemu64` has no AVX-512 anyway, so
+                # decline those flags and let blake3 cleanly select its portable path.
                 wrapper.write_text(
                     "#!/bin/sh\n"
                     'for arg in "$@"; do\n'
@@ -233,10 +263,10 @@ def build_dl_bash(zig: str) -> Path:
             else:
                 wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(zig)} {args} "$@"\n', encoding="utf-8")
             wrapper.chmod(0o755)
-        env[f"{tool.upper()}_i686_unknown_linux_musl"] = str(wrapper)
+        env[f"{tool.upper()}_x86_64_unknown_linux_musl"] = str(wrapper)
 
     env["CRATE_CC_NO_DEFAULTS"] = "1"
-    env["CFLAGS_i686_unknown_linux_musl"] = "-O2 -fno-sanitize=all"
+    env["CFLAGS_x86_64_unknown_linux_musl"] = "-O2 -fPIC -fno-sanitize=all"
 
     subprocess.run(
         [
@@ -244,21 +274,21 @@ def build_dl_bash(zig: str) -> Path:
             "-p", "daat-locus-bash",
             "--bin", "dl-bash",
             "--release",
-            "--target", "i686-unknown-linux-musl",
+            "--target", "x86_64-unknown-linux-musl",
             "--target-dir", str(OUT / "guest"),
             "--",
             "-C", "target-feature=+crt-static",
             "-C", "linker=rust-lld",
             "-C", "linker-flavor=ld.lld",
+            "-C", "strip=symbols",
         ],
         cwd=WORKSPACE,
         env=env,
         check=True,
     )
-    image = OUT / "guest/i686-unknown-linux-musl/release/dl-bash"
-    verify_i386_static_elf(image)
-    LINUX_DIR.mkdir(parents=True, exist_ok=True)
-    staged = LINUX_DIR / "dl-bash"
+    image = OUT / "guest/x86_64-unknown-linux-musl/release/dl-bash"
+    verify_x86_64_static_elf(image)
+    staged = OUT / "dl-bash"
     shutil.copyfile(image, staged)
     return staged
 
@@ -267,26 +297,46 @@ def stage_web_shell_files() -> None:
     SITE.mkdir(parents=True, exist_ok=True)
     # Disable Jekyll on GitHub Pages so underscore-prefixed files are served verbatim.
     (SITE / ".nojekyll").write_bytes(b"")
-    for filename in ("index.html", "opfs-sync-worker.js", "dl-vm-worker.js"):
+    for filename in (
+        "index.html",
+        "coi-sw.js",
+        "dl-vm-host.html",
+        "opfs-sync-worker.js",
+        "dl-vm-worker.js",
+    ):
         shutil.copyfile(HERE / filename, SITE / filename)
+    # Remove stale legacy v86 and duplicate artifacts if reusing target/web-runtime/site.
+    for stale in (
+        LINUX_DIR / "libv86.js",
+        LINUX_DIR / "v86.wasm",
+        LINUX_DIR / "seabios.bin",
+        LINUX_DIR / "vgabios.bin",
+        LINUX_DIR / "vmstate.bin.zst",
+        LINUX_DIR / "initrd.img",
+        LINUX_DIR / "rootfs.json",
+        LINUX_DIR / "dl-bash",
+    ):
+        if stale.exists():
+            stale.unlink()
+    stale_flat = LINUX_DIR / "rootfs-flat"
+    if stale_flat.exists():
+        shutil.rmtree(stale_flat)
 
 
-def fetch_v86_and_decoders() -> None:
+def fetch_qemu_and_decoders() -> None:
     LINUX_DIR.mkdir(parents=True, exist_ok=True)
     THIRD_PARTY.mkdir(parents=True, exist_ok=True)
 
-    local_v86 = os.environ.get("V86_DIR")
-    if local_v86:
-        src = Path(local_v86).resolve()
-        shutil.copyfile(src / "build/libv86.js", LINUX_DIR / "libv86.js")
-        shutil.copyfile(src / "build/v86.wasm", LINUX_DIR / "v86.wasm")
-        shutil.copyfile(src / "bios/seabios.bin", LINUX_DIR / "seabios.bin")
-        shutil.copyfile(src / "bios/vgabios.bin", LINUX_DIR / "vgabios.bin")
-        shutil.copyfile(src / "LICENSE", THIRD_PARTY / "v86-LICENSE.txt")
-    else:
-        cache = OUT / "cache/v86"
-        for url, cache_name, digest, target in V86_ASSETS:
-            shutil.copyfile(fetch_url(url, cache / cache_name, digest), target)
+    cache = OUT / "cache/qemu"
+    for url, cache_name, digest, target in QEMU_ASSETS:
+        shutil.copyfile(fetch_url(url, cache / cache_name, digest), target)
+
+    (THIRD_PARTY / "qemu-source.txt").write_text(
+        f"QEMU Wasm PC-BIOS and COPYING (GPL-2.0): https://github.com/ktock/qemu-wasm/tree/{QEMU_WASM_COMMIT}\n"
+        f"Compiled qemu-system-x86_64.wasm and out.js (GPL-2.0, engine/qemu-wasm): "
+        f"https://github.com/yu314-coder/Bootbox/tree/{BOOTBOX_COMMIT}\n",
+        encoding="utf-8",
+    )
 
     cache_fzstd = OUT / "cache/fzstd"
     shutil.copyfile(fetch_url(FZSTD_URL, cache_fzstd / "fzstd.js", FZSTD_SHA256), LINUX_DIR / "fzstd.js")
@@ -294,121 +344,20 @@ def fetch_v86_and_decoders() -> None:
         fetch_url(FZSTD_LICENSE_URL, cache_fzstd / "LICENSE", FZSTD_LICENSE_SHA256),
         THIRD_PARTY / "fzstd-LICENSE.txt",
     )
-
-
-class Flat9pBuilder:
-    """Builds `v86`'s content-addressed `fs2json` manifest and `rootfs-flat/` chunks."""
-
-    def __init__(self, flat_dir: Path) -> None:
-        self.flat_dir = flat_dir
-        self.flat_dir.mkdir(parents=True, exist_ok=True)
-        self.zstd_bin = shutil.which("zstd")
-        self.total_size = 0
-        self.tree: dict[str, dict] = {
-            "": {"type": "dir", "mode": stat.S_IFDIR | 0o755, "children": {}}
-        }
-
-    def ensure_dir(self, posix_path: str, mode: int = 0o755) -> dict:
-        clean = posix_path.strip("/")
-        if not clean:
-            return self.tree[""]
-        cur = self.tree[""]
-        for part in clean.split("/"):
-            children = cur["children"]
-            if part not in children or children[part]["type"] != "dir":
-                children[part] = {
-                    "type": "dir",
-                    "mode": stat.S_IFDIR | (mode & 0o7777),
-                    "children": {},
-                }
-            cur = children[part]
-        return cur
-
-    def add_file(self, posix_path: str, payload: bytes, mode: int = 0o644) -> None:
-        clean = posix_path.strip("/")
-        parts = clean.split("/")
-        leaf = parts.pop()
-        parent = self.ensure_dir("/".join(parts))
-        digest = sha256(payload).hexdigest()[:HASH_LENGTH]
-        if self.zstd_bin and len(payload) >= 4096:
-            chunk_name = f"{digest}.bin.zst"
-            chunk_path = self.flat_dir / chunk_name
-            if not chunk_path.is_file():
-                raw_tmp = self.flat_dir / f"{digest}.tmp"
-                try:
-                    raw_tmp.write_bytes(payload)
-                    subprocess.run(
-                        [
-                            self.zstd_bin,
-                            "-9",
-                            "-T0",
-                            "-q",
-                            "-f",
-                            str(raw_tmp),
-                            "-o",
-                            str(chunk_path),
-                        ],
-                        cwd=WORKSPACE,
-                        check=True,
-                    )
-                finally:
-                    if raw_tmp.exists():
-                        raw_tmp.unlink()
-        else:
-            chunk_name = f"{digest}.bin"
-            chunk_path = self.flat_dir / chunk_name
-            if not chunk_path.is_file():
-                chunk_path.write_bytes(payload)
-        self.total_size += len(payload)
-        parent["children"][leaf] = {
-            "type": "file",
-            "size": len(payload),
-            "mode": stat.S_IFREG | (mode & 0o7777),
-            "sha": chunk_name,
-        }
-
-    def add_symlink(self, posix_path: str, target: str) -> None:
-        clean = posix_path.strip("/")
-        parts = clean.split("/")
-        leaf = parts.pop()
-        parent = self.ensure_dir("/".join(parts))
-        parent["children"][leaf] = {
-            "type": "symlink",
-            "size": len(target.encode("utf-8")),
-            "mode": stat.S_IFLNK | 0o777,
-            "target": target,
-        }
-
-    def _serialize_node(self, name: str, node: dict) -> list:
-        if node["type"] == "dir":
-            children = [
-                self._serialize_node(child_name, child)
-                for child_name, child in sorted(node["children"].items())
-            ]
-            return [name, 0, 0, node["mode"], 0, 0, children]
-        if node["type"] == "symlink":
-            return [name, node["size"], 0, node["mode"], 0, 0, node["target"]]
-        return [name, node["size"], 0, node["mode"], 0, 0, node["sha"]]
-
-    def write_manifest(self, manifest_path: Path) -> None:
-        root_children = [
-            self._serialize_node(name, child)
-            for name, child in sorted(self.tree[""]["children"].items())
-        ]
-        manifest = {
-            "fsroot": root_children,
-            "version": 3,
-            "size": self.total_size,
-        }
-        manifest_path.write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+    cache_v86 = OUT / "cache/v86"
+    shutil.copyfile(
+        fetch_url(V86_LICENSE_URL, cache_v86 / "LICENSE", V86_LICENSE_SHA256),
+        THIRD_PARTY / "v86-LICENSE.txt",
+    )
 
 
 class CpioNewcBuilder:
-    """Deterministic SVR4 `newc` (`070701`) cpio builder for the tiny `virtio-9p` initramfs."""
+    """Deterministic SVR4 `newc` (`070701`) cpio builder for the x86_64 initramfs."""
 
     def __init__(self) -> None:
         self._buf = bytearray()
         self._next_ino = 1
+        self._dirs: set[str] = set()
 
     def _append_entry(self, name: str, mode: int, data: bytes, nlink: int = 1) -> None:
         name_bytes = name.encode("utf-8") + b"\x00"
@@ -428,48 +377,46 @@ class CpioNewcBuilder:
         if data_pad:
             self._buf.extend(b"\x00" * data_pad)
 
-    def add_dir(self, path: str, mode: int = 0o755) -> None:
-        self._append_entry(path.strip("/"), stat.S_IFDIR | (mode & 0o7777), b"", nlink=2)
+    def ensure_dir(self, path: str, mode: int = 0o755) -> None:
+        clean = path.strip("/")
+        if not clean:
+            return
+        cur = ""
+        for seg in clean.split("/"):
+            cur = f"{cur}/{seg}" if cur else seg
+            if cur not in self._dirs:
+                self._dirs.add(cur)
+                self._append_entry(cur, stat.S_IFDIR | (mode & 0o7777), b"", nlink=2)
 
     def add_file(self, path: str, data: bytes, mode: int = 0o644) -> None:
-        self._append_entry(path.strip("/"), stat.S_IFREG | (mode & 0o7777), data, nlink=1)
+        clean = path.strip("/")
+        if "/" in clean:
+            self.ensure_dir(clean.rsplit("/", 1)[0], 0o755)
+        self._append_entry(clean, stat.S_IFREG | (mode & 0o7777), data, nlink=1)
 
     def add_symlink(self, path: str, target: str) -> None:
-        self._append_entry(path.strip("/"), stat.S_IFLNK | 0o777, target.encode("utf-8"), nlink=1)
+        clean = path.strip("/")
+        if "/" in clean:
+            self.ensure_dir(clean.rsplit("/", 1)[0], 0o755)
+        self._append_entry(clean, stat.S_IFLNK | 0o777, target.encode("utf-8"), nlink=1)
 
-    def write_gzip(self, dest: Path) -> None:
+    def write_zstd(self, dest: Path) -> None:
         self._append_entry("TRAILER!!!", 0, b"", nlink=1)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with dest.open("wb") as raw_f, gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, mtime=0) as gz_f:
-            gz_f.write(self._buf)
-
-
-def build_initrd(dest: Path, busybox_bytes: bytes, musl_bytes: bytes, modules: dict[str, bytes]) -> None:
-    cpio = CpioNewcBuilder()
-    for d in ("bin", "sbin", "lib", "dev", "proc", "sys", "modules", "newroot"):
-        cpio.add_dir(d, 0o755)
-    cpio.add_file("bin/busybox", busybox_bytes, 0o755)
-    cpio.add_file("lib/ld-musl-i386.so.1", musl_bytes, 0o755)
-    cpio.add_symlink("lib/libc.musl-x86.so.1", "ld-musl-i386.so.1")
-    for link_path in ("bin/sh", "bin/mount", "bin/umount", "sbin/insmod", "sbin/switch_root"):
-        cpio.add_symlink(link_path, "/bin/busybox")
-    for _, dest_path in INITRD_MODULES:
-        cpio.add_file(dest_path, modules[dest_path], 0o644)
-    init_script = (
-        "#!/bin/sh\n"
-        "/bin/mount -t proc proc /proc\n"
-        "/bin/mount -t sysfs sysfs /sys\n"
-        "/bin/mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n"
-        "/sbin/insmod /modules/netfs.ko\n"
-        "/sbin/insmod /modules/9pnet.ko\n"
-        "/sbin/insmod /modules/9pnet_virtio.ko\n"
-        "/sbin/insmod /modules/9p.ko\n"
-        "/bin/mount -t 9p -o trans=virtio,version=9p2000.L,cache=none,msize=65536,rw host9p /newroot\n"
-        "/bin/umount /dev /sys /proc 2>/dev/null || true\n"
-        "exec /sbin/switch_root /newroot /sbin/dl-guestd\n"
-    ).encode("utf-8")
-    cpio.add_file("init", init_script, 0o755)
-    cpio.write_gzip(dest)
+        zstd_bin = shutil.which("zstd")
+        if not zstd_bin:
+            raise SystemExit("`zstd` CLI is required to compress initrd.img.zst")
+        raw_tmp = dest.with_suffix(".cpio.tmp")
+        try:
+            raw_tmp.write_bytes(self._buf)
+            subprocess.run(
+                [zstd_bin, "-19", "-T0", "-q", "-f", str(raw_tmp), "-o", str(dest)],
+                cwd=WORKSPACE,
+                check=True,
+            )
+        finally:
+            if raw_tmp.exists():
+                raw_tmp.unlink()
 
 
 def extract_kernel_and_modules(linux_virt_apk: Path) -> tuple[bytes, dict[str, bytes]]:
@@ -492,16 +439,16 @@ def extract_kernel_and_modules(linux_virt_apk: Path) -> tuple[bytes, dict[str, b
                     raw = extracted.read()
                     if norm.endswith(".gz"):
                         raw = gzip.decompress(raw)
-                    modules[dest_path] = raw
+                    modules[dest_path] = strip_module_signature(raw)
     if bzimage is None:
         raise RuntimeError(f"Missing boot/vmlinuz-virt in {linux_virt_apk}")
     missing = [dest_path for _, dest_path in INITRD_MODULES if dest_path not in modules]
     if missing:
-        raise RuntimeError(f"Missing required 9p kernel modules in {linux_virt_apk}: {missing}")
+        raise RuntimeError(f"Missing required kernel modules in {linux_virt_apk}: {missing}")
     return bzimage, modules
 
 
-def build_rootfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
+def build_initramfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
     cache = OUT / "cache/alpine"
     minirootfs = fetch_url(
         f"{ALPINE_BASE}/{ALPINE_MINIROOTFS_REL}",
@@ -512,17 +459,14 @@ def build_rootfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
     bzimage, modules = extract_kernel_and_modules(linux_virt_apk)
     (LINUX_DIR / "bzImage").write_bytes(bzimage)
     (THIRD_PARTY / "alpine-source.txt").write_text(
-        f"Alpine Linux {ALPINE_VERSION} x86: {ALPINE_BASE}/releases/x86/\n"
-        f"Kernel package: {ALPINE_BASE}/main/x86/{linux_virt_apk.name}\n",
+        f"Alpine Linux {ALPINE_VERSION} x86_64: {ALPINE_BASE}/releases/x86_64/\n"
+        f"Kernel package: {ALPINE_BASE}/main/x86_64/{linux_virt_apk.name}\n",
         encoding="utf-8",
     )
 
-    if FLAT_DIR.exists():
-        shutil.rmtree(FLAT_DIR)
-    builder = Flat9pBuilder(FLAT_DIR)
+    cpio = CpioNewcBuilder()
     extracted_files: dict[str, bytes] = {}
-    busybox_bytes = None
-    musl_bytes = None
+    written_paths: set[str] = set()
 
     with tarfile.open(minirootfs, mode="r:gz") as archive:
         for member in archive:
@@ -535,9 +479,11 @@ def build_rootfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
             if not clean:
                 continue
             if member.isdir():
-                builder.ensure_dir(clean, member.mode & 0o777)
+                cpio.ensure_dir(clean, member.mode & 0o7777)
             elif member.issym():
-                builder.add_symlink(clean, member.linkname)
+                if clean not in written_paths:
+                    written_paths.add(clean)
+                    cpio.add_symlink(clean, member.linkname)
             elif member.isfile() or member.islnk():
                 if member.islnk():
                     target_clean = member.linkname.lstrip("./")
@@ -549,200 +495,38 @@ def build_rootfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
                     extracted = archive.extractfile(member)
                     data = extracted.read() if extracted is not None else b""
                 extracted_files[clean] = data
-                builder.add_file(clean, data, member.mode & 0o7777)
-                if clean == "bin/busybox":
-                    busybox_bytes = data
-                elif clean == "lib/ld-musl-i386.so.1":
-                    musl_bytes = data
+                if clean not in written_paths:
+                    written_paths.add(clean)
+                    cpio.add_file(clean, data, member.mode & 0o7777)
 
-    if busybox_bytes is None or musl_bytes is None:
-        raise RuntimeError("Alpine minirootfs missing bin/busybox or lib/ld-musl-i386.so.1")
-
-    build_initrd(LINUX_DIR / "initrd.img", busybox_bytes, musl_bytes, modules)
-
-    for mount_dir, mode in (
-        ("workspace", 0o755),
-        ("root", 0o700),
-        ("dl-bin", 0o755),
-        ("dl-port", 0o755),
+    for d, mode in (
         ("dev", 0o755),
+        ("dev/pts", 0o755),
         ("proc", 0o555),
         ("sys", 0o555),
         ("tmp", 0o1777),
+        ("mnt/host9p", 0o755),
+        ("root", 0o700),
+        ("dl-bin", 0o755),
+        ("dl-port", 0o755),
+        ("lib/modules", 0o755),
     ):
-        builder.ensure_dir(mount_dir, mode)
+        cpio.ensure_dir(d, mode)
 
-    builder.add_file("sbin/dl-guestd", guestd_bin.read_bytes(), 0o755)
-    builder.add_file("dl-bin/dl-bash", dl_bash_bin.read_bytes(), 0o755)
+    for _, dest_path in INITRD_MODULES:
+        cpio.add_file(dest_path, modules[dest_path], 0o644)
+
+    cpio.add_file("sbin/dl-guestd", guestd_bin.read_bytes(), 0o755)
+    cpio.add_file("dl-bin/dl-bash", dl_bash_bin.read_bytes(), 0o755)
     for applet in DL_COMMAND_CATALOG:
         if applet != "dl-bash":
-            builder.add_symlink(f"dl-bin/{applet}", "/dl-bin/dl-bash")
+            cpio.add_symlink(f"dl-bin/{applet}", "/dl-bin/dl-bash")
 
-    builder.write_manifest(LINUX_DIR / "rootfs.json")
-
-
-def build_warm_snapshot() -> None:
-    node = shutil.which("node")
-    if not node:
-        raise SystemExit("Node.js (`node`) is required to capture the warm v86 VM snapshot")
-
-    raw_state = OUT / "vmstate.bin"
-    snap_script = OUT / "capture-snapshot.mjs"
-    snap_script.write_text(
-        """
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-
-const linuxDir = process.argv[2];
-const outFile = process.argv[3];
-const require = createRequire(import.meta.url);
-const { V86 } = require(path.join(linuxDir, "libv86.js"));
-
-const emulator = new V86({
-    wasm_path: path.join(linuxDir, "v86.wasm"),
-    memory_size: 512 * 1024 * 1024,
-    vga_memory_size: 2 * 1024 * 1024,
-    bios: { url: path.join(linuxDir, "seabios.bin") },
-    vga_bios: { url: path.join(linuxDir, "vgabios.bin") },
-    bzimage: { url: path.join(linuxDir, "bzImage") },
-    initrd: { url: path.join(linuxDir, "initrd.img") },
-    filesystem: {
-        basefs: path.join(linuxDir, "rootfs.json"),
-        baseurl: path.join(linuxDir, "rootfs-flat") + path.sep,
-    },
-    cmdline:
-        "rw root=host9p rootfstype=9p rootflags=trans=virtio,version=9p2000.L,cache=none,msize=65536 " +
-        "console=ttyS1 tsc=reliable mitigations=off random.trust_cpu=on init=/sbin/dl-guestd",
-    autostart: true,
-    uart1: true,
-    uart2: true,
-});
-
-const rx = [];
-const consoleLog = [];
-let phase = "wait_ready";
-
-function encodeWarmupSpawn() {
-    const argv = ["/dl-bin/bash", "--dl-command-bundle", "true && /dl-bin/cat /dev/null"];
-    const env = ["PATH=/dl-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TMPDIR=/tmp"];
-    const cwd = Buffer.from("/tmp", "utf8");
-    const parts = [];
-    const head = Buffer.alloc(7);
-    head[0] = 0; // non-tty
-    head.writeUInt16LE(80, 1);
-    head.writeUInt16LE(24, 3);
-    head.writeUInt16LE(cwd.length, 5);
-    parts.push(head, cwd);
-    const argc = Buffer.alloc(2);
-    argc.writeUInt16LE(argv.length, 0);
-    parts.push(argc);
-    for (const arg of argv) {
-        const b = Buffer.from(arg, "utf8");
-        const len = Buffer.alloc(4);
-        len.writeUInt32LE(b.length, 0);
-        parts.push(len, b);
-    }
-    const envc = Buffer.alloc(2);
-    envc.writeUInt16LE(env.length, 0);
-    parts.push(envc);
-    for (const item of env) {
-        const b = Buffer.from(item, "utf8");
-        const len = Buffer.alloc(4);
-        len.writeUInt32LE(b.length, 0);
-        parts.push(len, b);
-    }
-    const payload = Buffer.concat(parts);
-    const hdr = Buffer.alloc(11);
-    hdr[0] = 0xd1;
-    hdr[1] = 0x4c;
-    hdr[2] = 0x01; // TAG_SPAWN
-    hdr.writeUInt32LE(1, 3); // handle_id = 1
-    hdr.writeUInt32LE(payload.length, 7);
-    return Buffer.concat([hdr, payload]);
-}
-
-function sendSerial(buf) {
-    if (typeof emulator.serial_send_bytes === "function") {
-        emulator.serial_send_bytes(0, new Uint8Array(buf));
-    } else {
-        for (let i = 0; i < buf.length; i++) {
-            emulator.bus.send("serial0-input", buf[i]);
-        }
-    }
-}
-
-emulator.add_listener("serial1-output-byte", (byte) => {
-    consoleLog.push(byte & 0xff);
-});
-
-const timeout = setTimeout(() => {
-    console.error(`Timed out in snapshot phase '${phase}' waiting on /dev/ttyS0`);
-    if (consoleLog.length > 0) {
-        console.error("--- kernel ttyS1 console ---");
-        console.error(Buffer.from(consoleLog).toString("utf8"));
-    }
-    process.exit(1);
-}, 120000);
-
-let busy = false;
-emulator.add_listener("serial0-output-byte", async (byte) => {
-    if (phase === "done") return;
-    rx.push(byte & 0xff);
-    if (busy) return;
-    busy = true;
-    try {
-        while (rx.length >= 11) {
-            if (rx[0] !== 0xd1 || rx[1] !== 0x4c) {
-                rx.shift();
-                continue;
-            }
-            const tag = rx[2];
-            const handleId = (rx[3] | (rx[4] << 8) | (rx[5] << 16) | (rx[6] << 24)) >>> 0;
-            const len = (rx[7] | (rx[8] << 8) | (rx[9] << 16) | (rx[10] << 24)) >>> 0;
-            if (rx.length < 11 + len) break;
-            const payload = Buffer.from(rx.slice(11, 11 + len));
-            rx.splice(0, 11 + len);
-
-            if (phase === "wait_ready" && tag === 0x80) {
-                phase = "wait_warmup_exit";
-                sendSerial(encodeWarmupSpawn());
-            } else if (phase === "wait_warmup_exit" && tag === 0x84 && handleId === 1) {
-                const signaled = payload[0];
-                const exitCode = payload.readInt32LE(1);
-                if (signaled !== 0 || exitCode !== 0) {
-                    console.error(`Warmup dl-bash exited abnormally: signaled=${signaled} code=${exitCode}`);
-                    process.exit(1);
-                }
-                phase = "done";
-                clearTimeout(timeout);
-                const state = await emulator.save_state();
-                fs.writeFileSync(outFile, Buffer.from(state));
-                await emulator.destroy();
-                process.exit(0);
-            }
-        }
-    } finally {
-        busy = false;
-    }
-});
-""".lstrip(),
-        encoding="utf-8",
-    )
-
-    subprocess.run([node, str(snap_script), str(LINUX_DIR), str(raw_state)], cwd=WORKSPACE, check=True)
-
-    dest_zst = LINUX_DIR / "vmstate.bin.zst"
-    zstd_bin = shutil.which("zstd")
-    if zstd_bin:
-        subprocess.run(
-            [zstd_bin, "-19", "-T0", "-f", str(raw_state), "-o", str(dest_zst)],
-            cwd=WORKSPACE,
-            check=True,
-        )
-    else:
-        with raw_state.open("rb") as src_f, gzip.open(dest_zst, "wb", compresslevel=9) as gz_f:
-            shutil.copyfileobj(src_f, gz_f)
+    cpio.add_file("etc/resolv.conf", b"nameserver 192.168.86.1\n", 0o644)
+    cpio.add_file("etc/hosts", b"127.0.0.1 localhost\n::1 localhost\n", 0o644)
+    cpio.add_file("etc/hostname", b"daat-locus\n", 0o644)
+    cpio.add_symlink("init", "/sbin/dl-guestd")
+    cpio.write_zstd(LINUX_DIR / "initrd.img.zst")
 
 
 def wasm_opt_supports_externref(wasm_opt: str) -> bool:
@@ -849,24 +633,25 @@ def build_wasm_bundle() -> None:
             print(f"WARNING: wasm-opt failed (keeping unoptimized wasm): {res.stderr.strip()}")
 
 
-def verify_pages_bundle(require_wasm: bool, require_snapshot: bool) -> None:
+def verify_pages_bundle(require_wasm: bool) -> None:
     required = [
         SITE / ".nojekyll",
         SITE / "index.html",
+        SITE / "coi-sw.js",
+        SITE / "dl-vm-host.html",
         SITE / "opfs-sync-worker.js",
         SITE / "dl-vm-worker.js",
-        LINUX_DIR / "libv86.js",
-        LINUX_DIR / "v86.wasm",
-        LINUX_DIR / "seabios.bin",
-        LINUX_DIR / "vgabios.bin",
+        LINUX_DIR / "qemu-x86_64.js",
+        LINUX_DIR / "qemu-system-x86_64.wasm",
         LINUX_DIR / "fzstd.js",
+        LINUX_DIR / "bios-256k.bin",
+        LINUX_DIR / "vgabios-stdvga.bin",
+        LINUX_DIR / "kvmvapic.bin",
+        LINUX_DIR / "linuxboot_dma.bin",
+        LINUX_DIR / "efi-virtio.rom",
         LINUX_DIR / "bzImage",
-        LINUX_DIR / "initrd.img",
-        LINUX_DIR / "rootfs.json",
-        LINUX_DIR / "dl-bash",
+        LINUX_DIR / "initrd.img.zst",
     ]
-    if require_snapshot:
-        required.append(LINUX_DIR / "vmstate.bin.zst")
     if require_wasm:
         required.extend([SITE / "pkg/dl_app_lib.js", SITE / "pkg/dl_app_lib_bg.wasm"])
 
@@ -909,20 +694,22 @@ def verify_pages_bundle(require_wasm: bool, require_snapshot: bool) -> None:
 
 ASSET_VERSION_PLACEHOLDER = "/*__DL_ASSET_VERSIONS__*/ {}"
 VERSIONED_SITE_ASSETS = (
+    "coi-sw.js",
+    "dl-vm-host.html",
     "opfs-sync-worker.js",
     "dl-vm-worker.js",
     "pkg/dl_app_lib.js",
     "pkg/dl_app_lib_bg.wasm",
-    "linux/libv86.js",
-    "linux/v86.wasm",
+    "linux/qemu-x86_64.js",
+    "linux/qemu-system-x86_64.wasm",
     "linux/fzstd.js",
-    "linux/seabios.bin",
-    "linux/vgabios.bin",
-    "linux/vmstate.bin.zst",
+    "linux/bios-256k.bin",
+    "linux/vgabios-stdvga.bin",
+    "linux/kvmvapic.bin",
+    "linux/linuxboot_dma.bin",
+    "linux/efi-virtio.rom",
     "linux/bzImage",
-    "linux/initrd.img",
-    "linux/rootfs.json",
-    "linux/dl-bash",
+    "linux/initrd.img.zst",
 )
 
 
@@ -962,12 +749,7 @@ def main() -> None:
     parser.add_argument(
         "--only-guest-bins",
         action="store_true",
-        help="Only cross-compile and ELF-verify dl-guestd and dl-bash (`i686-unknown-linux-musl`).",
-    )
-    parser.add_argument(
-        "--skip-snapshot",
-        action="store_true",
-        help="Prepare binaries and flat 9p Alpine rootfs without running headless Node snapshot.",
+        help="Only cross-compile and ELF-verify dl-guestd and dl-bash (`x86_64-unknown-linux-musl`).",
     )
     parser.add_argument(
         "--build-wasm",
@@ -992,17 +774,15 @@ def main() -> None:
     dl_bash = build_dl_bash(zig)
 
     if not args.only_guest_bins:
-        fetch_v86_and_decoders()
-        build_rootfs(guestd, dl_bash)
-        if not args.skip_snapshot:
-            build_warm_snapshot()
+        fetch_qemu_and_decoders()
+        build_initramfs(guestd, dl_bash)
 
     if args.build_wasm:
         build_wasm_bundle()
 
     if not args.only_guest_bins:
         stamp_asset_versions()
-        verify_pages_bundle(require_wasm=args.build_wasm, require_snapshot=not args.skip_snapshot)
+        verify_pages_bundle(require_wasm=args.build_wasm)
 
     if args.sync_gen or GEN_WEB.is_dir():
         sync_to_tessera_gen()

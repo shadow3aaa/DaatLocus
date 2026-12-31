@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>DaatLocus VM Host</title>
+</head>
+<body>
+    <script>
+        (function () {
+            "use strict";
+            // Buffer `__dl_bind_port__` until `dl-vm-worker.js` finishes loading so
+            // `MessagePort` handoff from Rust (`wasm_linux.rs`) is race-free.
+            var pendingBind = null;
+            function onInitialMessage(event) {
+                if (event.origin !== window.location.origin) return;
+                var data = event.data;
+                if (data && data.type === "__dl_bind_port__" && event.ports && event.ports[0]) {
+                    if (typeof window.__DL_ATTACH_HOST_PORT__ === "function") {
+                        window.__DL_ATTACH_HOST_PORT__(event.ports[0]);
+                    } else {
+                        pendingBind = event.ports[0];
+                    }
+                }
+            }
+            window.addEventListener("message", onInitialMessage);
+            window.__DL_TAKE_PENDING_PORT__ = function () {
+                var p = pendingBind;
+                pendingBind = null;
+                return p;
+            };
+
+            var params = new URLSearchParams(window.location.search);
+            var scriptParam = params.get("script") || "./dl-vm-worker.js";
+            var scriptUrl;
+            try {
+                var parsed = new URL(scriptParam, window.location.href);
+                if (parsed.origin !== window.location.origin) {
+                    throw new Error("Cross-origin VM script blocked");
+                }
+                scriptUrl = parsed.toString();
+            } catch (_) {
+                scriptUrl = new URL("./dl-vm-worker.js", window.location.href).toString();
+            }
+            var s = document.createElement("script");
+            s.src = scriptUrl;
+            s.async = false;
+            document.body.appendChild(s);
+        })();
+    </script>
+</body>
+</html>

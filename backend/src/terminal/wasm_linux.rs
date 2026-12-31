@@ -1,25 +1,28 @@
-//! Web Worker `v86` WASM Linux terminal runtime (`DL.Terminal` `HostPlatform.wasm`).
+//! Hidden-iframe / Web Worker `qemu-system-x86_64.wasm` Linux terminal runtime (`DL.Terminal` `HostPlatform.wasm`).
 //!
 //! Formal contract mapping (`backend/lean/DL/Terminal.lean`):
+//! - `wasmGuestArch` (`"x86_64"`), `wasmGuestCpuCores` (`2`), `wasmGuestMemoryMiB` (`512`).
 //! - `wasmWorkspaceMount` (`"/workspace"`): active Session OPFS directory mounted
-//!   into the guest via `virtio-9p` (`cache=none`).
+//!   into the guest via `virtio-9p` (`cache=none`, symlinked from `/mnt/host9p/workspace`).
 //! - `guestHome` (`"/root"`) and `guestRootId` (`0`): persistent guest home in OPFS
 //!   `linux-home/`, verified for virtual UID/GID `0` before enabling launches.
-//! - `wasmGuestLaunch` & `WasmGuestAssumptions` (`bootWitness`): `worker_booted`
-//!   becomes `true` if and only if the startup probe establishes all four conjuncts:
-//!   `snapshot_restored && workspace_mounted && shell_responsive && exit_framed`.
-//!   If WebAssembly dynamic JIT compilation is disabled (e.g., Lockdown Mode or CSP)
-//!   or any probe conjunct fails, `wasm_guest_launch(false) == false` withholds the
-//!   terminal tool truthfully (`modesVerified.unavailableDisables`).
-//! - `PlatformAssumptions`: 16-handle multiplexed binary framing over raw `/dev/ttyS0`
+//! - `wasmIsolationReady`, `wasmGuestLaunch`, and `WasmGuestAssumptions` (`isolationWitness`,
+//!   `bootWitness`): `worker_booted` becomes `true` if and only if Cross-Origin Isolation
+//!   is active (`SharedArrayBuffer` available) and the startup probe establishes all four
+//!   conjuncts: `arch_x86_64 && workspace_mounted && shell_responsive && exit_framed`.
+//! - `selectWasmNetworkRelay`: bridges guest `virtio-net-pci` via WISP v1 relay when
+//!   enabled (defaulting to `DEFAULT_WASM_NETWORK_RELAY_URL`) and disables outbound relay
+//!   when `network_enabled == false`.
+//! - `PlatformAssumptions`: 16-handle multiplexed binary framing over `/dev/ttyS0`
 //!   (`dl-guestd`) providing independent anonymous pipes (`tty = false`) and real
 //!   Linux kernel Unix98 PTYs (`tty = true`), immediate `TAG_OUTPUT` relay, cooked
 //!   `n_tty` input acknowledgement, and EOF-before-`TAG_EXIT` draining.
 //! - `ArchiveAssumptions` (`noChildAccess`): captured output streams reside strictly
 //!   in host WASM memory (`HostMemorySpool`), unreachable from the guest VM.
 //! - `(generation, core, actor, boot_epoch)` fencing: revoking a handle or rebooting
-//!   the Worker sends `TAG_KILL` (`kill(-pgid, SIGKILL)`), tears down any launch-scoped
-//!   `/dl-port/<token>`, and drops late frames from superseded epochs.
+//!   the coordinator sends `TAG_KILL` (`kill(-pgid, SIGKILL)`), tears down any launch-scoped
+//!   `/dl-port/<token>`, removes the hidden iframe to terminate all `em-pthread` workers,
+//!   and drops late frames from superseded epochs.
 
 #![cfg(target_family = "wasm")]
 
@@ -36,6 +39,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
+use std::rc::Rc;
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -46,10 +50,18 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 
 /// `DL.Terminal.wasmWorkspaceMount`
 pub const WASM_WORKSPACE_MOUNT: &str = "/workspace";
+/// `DL.Terminal.wasmGuestArch`
+pub const WASM_GUEST_ARCH: &str = "x86_64";
+/// `DL.Terminal.wasmGuestCpuCores`
+pub const WASM_GUEST_CPU_CORES: usize = 2;
+/// `DL.Terminal.wasmGuestMemoryMiB`
+pub const WASM_GUEST_MEMORY_MIB: usize = 512;
 /// `DL.Terminal.guestHome`
 pub const GUEST_HOME: &str = "/root";
 /// `DL.Terminal.guestRootId`
 pub const GUEST_ROOT_ID: u32 = 0;
+/// Default stateless WISP v1 WebSocket relay for outbound guest TCP/DNS.
+pub const DEFAULT_WASM_NETWORK_RELAY_URL: &str = "wss://dl-gateway.shadow3.work/_dl_wisp";
 
 pub const MAX_HANDLES: usize = 16;
 /// `DL.Terminal.pageBytes`
@@ -61,8 +73,8 @@ pub const DEFAULT_WAIT_MS: u64 = 1000;
 /// `DL.Terminal.maxWaitMillis`
 pub const MAX_WAIT_MS: u64 = 5000;
 
-const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
-const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
+const VM_BOOT_TIMEOUT: Duration = Duration::from_secs(240);
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(180);
 const PROBE_WORKSPACE_NAME: &str = "__dl_startup_probe__";
 const PROBE_WIRE_HANDLE: u32 = 1;
 const FIRST_USER_WIRE_HANDLE: u32 = 2;
@@ -85,15 +97,43 @@ const TAG_OUTPUT: u8 = 0x83;
 const TAG_EXIT: u8 = 0x84;
 const TAG_SYNC_ACK: u8 = 0x85;
 
+/// `DL.Terminal.wasmIsolationReady`
+pub const fn wasm_isolation_ready(cross_origin_isolated: bool) -> bool {
+    cross_origin_isolated
+}
+
 /// `DL.Terminal.wasmGuestLaunch`
-pub const fn wasm_guest_launch(worker_booted: bool) -> bool {
-    worker_booted
+pub const fn wasm_guest_launch(cross_origin_isolated: bool, worker_booted: bool) -> bool {
+    wasm_isolation_ready(cross_origin_isolated) && worker_booted
+}
+
+/// `DL.Terminal.selectWasmNetworkRelay`
+pub fn select_wasm_network_relay(
+    enabled: bool,
+    custom_relay: Option<&str>,
+    default_relay: Option<&str>,
+) -> Option<String> {
+    if !enabled {
+        None
+    } else {
+        match custom_relay {
+            Some(url) if !url.is_empty() => Some(url.to_owned()),
+            _ => default_relay.map(str::to_owned),
+        }
+    }
+}
+
+fn browser_cross_origin_isolated() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("crossOriginIsolated"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
 }
 
 /// Concrete runtime witness for `DL.Terminal.WasmGuestAssumptions`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WasmGuestWitness {
-    pub snapshot_restored: bool,
+    pub arch_x86_64: bool,
     pub workspace_mounted: bool,
     pub shell_responsive: bool,
     pub exit_framed: bool,
@@ -103,10 +143,7 @@ impl WasmGuestWitness {
     /// `WasmGuestAssumptions.bootWitness`: all 4 conjuncts must hold before
     /// `worker_booted` may claim `true`.
     pub const fn verified(&self) -> bool {
-        self.snapshot_restored
-            && self.workspace_mounted
-            && self.shell_responsive
-            && self.exit_framed
+        self.arch_x86_64 && self.workspace_mounted && self.shell_responsive && self.exit_framed
     }
 }
 
@@ -117,23 +154,23 @@ pub enum GuestExit {
     Signal(i32),
 }
 
-/// Configuration for the Dedicated Web Worker `v86` WASM Linux VM.
+/// Configuration for the 64-bit `x86_64` `qemu-system-x86_64.wasm` Linux VM.
 #[derive(Clone, Debug)]
 pub struct WasmTerminalOptions {
+    pub vm_host_html_url: String,
     pub worker_script_url: String,
-    pub v86_js_url: String,
-    pub v86_wasm_url: String,
+    pub qemu_js_url: String,
+    pub qemu_wasm_url: String,
     pub fzstd_js_url: Option<String>,
     pub bios_url: Option<String>,
     pub vga_bios_url: Option<String>,
-    pub vmstate_url: Option<String>,
+    pub kvm_vapic_url: Option<String>,
+    pub linuxboot_dma_url: Option<String>,
+    pub efi_virtio_url: Option<String>,
     pub bzimage_url: Option<String>,
     pub initrd_url: Option<String>,
-    pub rootfs_json_url: Option<String>,
-    pub rootfs_flat_url: Option<String>,
     pub dl_bash_url: Option<String>,
-    /// Disabled (`None`) by default so zero third-party network traffic occurs
-    /// unless explicitly configured by the user.
+    pub network_enabled: bool,
     pub network_relay_url: Option<String>,
     pub opfs_root_dir: String,
 }
@@ -141,25 +178,27 @@ pub struct WasmTerminalOptions {
 impl Default for WasmTerminalOptions {
     fn default() -> Self {
         Self {
+            vm_host_html_url: "./dl-vm-host.html".into(),
             worker_script_url: "./dl-vm-worker.js".into(),
-            v86_js_url: "./linux/libv86.js".into(),
-            v86_wasm_url: "./linux/v86.wasm".into(),
+            qemu_js_url: "./linux/qemu-x86_64.js".into(),
+            qemu_wasm_url: "./linux/qemu-system-x86_64.wasm".into(),
             fzstd_js_url: Some("./linux/fzstd.js".into()),
-            bios_url: Some("./linux/seabios.bin".into()),
-            vga_bios_url: Some("./linux/vgabios.bin".into()),
-            vmstate_url: Some("./linux/vmstate.bin.zst".into()),
+            bios_url: Some("./linux/bios-256k.bin".into()),
+            vga_bios_url: Some("./linux/vgabios-stdvga.bin".into()),
+            kvm_vapic_url: Some("./linux/kvmvapic.bin".into()),
+            linuxboot_dma_url: Some("./linux/linuxboot_dma.bin".into()),
+            efi_virtio_url: Some("./linux/efi-virtio.rom".into()),
             bzimage_url: Some("./linux/bzImage".into()),
-            initrd_url: Some("./linux/initrd.img".into()),
-            rootfs_json_url: Some("./linux/rootfs.json".into()),
-            rootfs_flat_url: Some("./linux/rootfs-flat/".into()),
-            dl_bash_url: Some("./linux/dl-bash".into()),
-            network_relay_url: None,
+            initrd_url: Some("./linux/initrd.img.zst".into()),
+            dl_bash_url: None,
+            network_enabled: true,
+            network_relay_url: Some(DEFAULT_WASM_NETWORK_RELAY_URL.into()),
             opfs_root_dir: "daat-locus-v1".into(),
         }
     }
 }
 
-/// Observable lifecycle state of the embedded `v86` Linux Worker VM.
+/// Observable lifecycle state of the embedded 64-bit `x86_64` Linux VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WasmGuestState {
     Booting,
@@ -581,18 +620,15 @@ enum ProbePhase {
     AwaitingPingAck {
         deadline: Instant,
         ping_nonce: u32,
-        snapshot_restored: bool,
     },
     SwitchingProbeWorkspace {
         deadline: Instant,
         req_id: u64,
         probe_nonce: String,
-        snapshot_restored: bool,
     },
     RunningProbeCommand {
         deadline: Instant,
         probe_nonce: String,
-        snapshot_restored: bool,
         output_buf: Vec<u8>,
         spawn_acked: bool,
     },
@@ -681,14 +717,26 @@ struct SharedVmState {
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-struct JsVmWorker {
-    worker: web_sys::Worker,
+enum JsVmHostTransport {
+    Iframe {
+        iframe: web_sys::HtmlIFrameElement,
+        port1: web_sys::MessagePort,
+        _on_load: Closure<dyn FnMut(web_sys::Event)>,
+        _on_error: Closure<dyn FnMut(web_sys::Event)>,
+    },
+    Worker {
+        worker: web_sys::Worker,
+        _on_error: Closure<dyn FnMut(web_sys::Event)>,
+    },
+}
+
+struct JsVmHost {
+    transport: JsVmHostTransport,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
-    _on_error: Closure<dyn FnMut(web_sys::Event)>,
 }
 
 thread_local! {
-    static JS_WORKERS: RefCell<BTreeMap<u64, JsVmWorker>> = const { RefCell::new(BTreeMap::new()) };
+    static JS_HOSTS: RefCell<BTreeMap<u64, JsVmHost>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
@@ -814,21 +862,40 @@ pub struct Guest {
 }
 
 impl Guest {
-    /// Start the Dedicated Web Worker `v86` VM and initiate the asynchronous
-    /// `WasmGuestAssumptions` startup verification probe.
+    /// Start the hidden same-origin QEMU coordinator and initiate the asynchronous
+    /// `WasmGuestAssumptions` startup verification probe when Cross-Origin Isolation
+    /// (`SharedArrayBuffer`) is active.
     pub fn start(options: WasmTerminalOptions) -> Result<Self> {
         let runtime_id = NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed);
         let boot_epoch = 1_u64;
         let deadline = Instant::now() + VM_BOOT_TIMEOUT;
         let ready_flag = Arc::new(AtomicBool::new(false));
+        let isolated = browser_cross_origin_isolated();
+
+        let (initial_state, initial_probe, dirty) = if isolated {
+            (
+                WasmGuestState::Booting,
+                ProbePhase::AwaitingVmLoad { deadline },
+                false,
+            )
+        } else {
+            (
+                WasmGuestState::Unavailable(
+                    "64-bit x86_64 Linux VM requires Cross-Origin Isolation (SharedArrayBuffer)"
+                        .into(),
+                ),
+                ProbePhase::Settled,
+                true,
+            )
+        };
 
         let mut shared_state = SharedVmState {
             options: options.clone(),
             boot_epoch,
             ready_flag: Arc::clone(&ready_flag),
-            state: WasmGuestState::Booting,
-            probe: ProbePhase::AwaitingVmLoad { deadline },
-            state_dirty: false,
+            state: initial_state,
+            probe: initial_probe,
+            state_dirty: dirty,
             next_req_id: 1,
             next_wire_handle: FIRST_USER_WIRE_HANDLE,
             next_serial: 0,
@@ -844,13 +911,20 @@ impl Guest {
             outbound: VecDeque::new(),
             wake: None,
         };
-        shared_state.outbound.push_back(OutboundWorkerMsg::Boot {
-            boot_epoch,
-            options: options.clone(),
-        });
+        if isolated {
+            shared_state.outbound.push_back(OutboundWorkerMsg::Boot {
+                boot_epoch,
+                options: options.clone(),
+            });
+        }
 
         let shared = Arc::new(Mutex::new(shared_state));
-        spawn_js_worker(runtime_id, &options.worker_script_url, Arc::clone(&shared))?;
+        spawn_js_vm_host(
+            runtime_id,
+            &options.vm_host_html_url,
+            &options.worker_script_url,
+            Arc::clone(&shared),
+        )?;
         flush_outbound(runtime_id, &shared);
 
         Ok(Self {
@@ -860,19 +934,17 @@ impl Guest {
         })
     }
 
-    /// List subdirectories under `/root/<rel_path>` inside the `v86` Linux VM (or OPFS `linux-home/`).
+    /// List subdirectories under `/root/<rel_path>` inside the Linux VM (or OPFS `linux-home/`).
     pub fn list_home_dirs(&self, rel_path: &str) -> WasmReplyFuture<Vec<String>> {
         let Ok(clean) = normalize_home_subpath(rel_path, false) else {
             return WasmReplyFuture::failed(anyhow::anyhow!("Invalid guest directory"));
         };
+        if !JS_HOSTS.with(|map| map.borrow().contains_key(&self.runtime_id)) {
+            return WasmReplyFuture::failed(anyhow::anyhow!("WASM Linux VM host is unavailable"));
+        }
         let (future, waiter) = WasmReplyFuture::pending();
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(guard.state, WasmGuestState::Unavailable(_)) {
-                return WasmReplyFuture::failed(anyhow::anyhow!(
-                    "WASM Linux VM Worker is unavailable"
-                ));
-            }
             guard.next_req_id += 1;
             let req_id = guard.next_req_id;
             let opfs_root_dir = guard.options.opfs_root_dir.clone();
@@ -887,19 +959,17 @@ impl Guest {
         future
     }
 
-    /// Create a directory at `/root/<rel_path>` inside the `v86` Linux VM (and persist to OPFS `linux-home/`).
+    /// Create a directory at `/root/<rel_path>` inside the Linux VM (and persist to OPFS `linux-home/`).
     pub fn create_home_dir(&self, rel_path: &str) -> WasmReplyFuture<()> {
         let Ok(clean) = normalize_home_subpath(rel_path, true) else {
             return WasmReplyFuture::failed(anyhow::anyhow!("Invalid directory name"));
         };
+        if !JS_HOSTS.with(|map| map.borrow().contains_key(&self.runtime_id)) {
+            return WasmReplyFuture::failed(anyhow::anyhow!("WASM Linux VM host is unavailable"));
+        }
         let (future, waiter) = WasmReplyFuture::pending();
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(guard.state, WasmGuestState::Unavailable(_)) {
-                return WasmReplyFuture::failed(anyhow::anyhow!(
-                    "WASM Linux VM Worker is unavailable"
-                ));
-            }
             guard.next_req_id += 1;
             let req_id = guard.next_req_id;
             let opfs_root_dir = guard.options.opfs_root_dir.clone();
@@ -915,19 +985,20 @@ impl Guest {
     }
 
     /// Register a host wake callback fired whenever guest output, exit status,
-    /// tool-port requests, or startup probe transitions arrive from the Worker.
+    /// tool-port requests, or startup probe transitions arrive from the coordinator.
     #[allow(dead_code)]
     pub fn set_wake_callback(&self, callback: Arc<dyn Fn() + Send + Sync>) {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.wake = Some(callback);
     }
 
-    /// `DL.Terminal.wasmGuestLaunch`: returns `true` iff the Worker VM booted and
-    /// passed all four `WasmGuestAssumptions` startup probe checks.
-    /// Lock-free (`AtomicBool`) so predicates invoked during `Backend::pump()` or
-    /// `Guest::fence()` never contend on or recursively acquire `SharedVmState`.
+    /// `DL.Terminal.wasmGuestLaunch`: returns `true` iff Cross-Origin Isolation is active
+    /// and the VM booted and passed all four `WasmGuestAssumptions` startup probe checks.
     pub fn ready(&self) -> bool {
-        wasm_guest_launch(self.ready_flag.load(Ordering::Acquire))
+        wasm_guest_launch(
+            browser_cross_origin_isolated(),
+            self.ready_flag.load(Ordering::Acquire),
+        )
     }
 
     pub fn probe_pending(&self) -> bool {
@@ -1855,12 +1926,12 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
 
         match msg_type.as_str() {
             "vm_loaded" => {
-                let snapshot_restored =
-                    js_sys::Reflect::get(data, &JsValue::from_str("snapshotRestored"))
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
                 if matches!(guard.probe, ProbePhase::AwaitingVmLoad { .. }) {
+                    let snapshot_restored =
+                        js_sys::Reflect::get(data, &JsValue::from_str("snapshotRestored"))
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                     let probe_deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
                     let ping_nonce = random_u32_nonzero();
                     guard.state = WasmGuestState::Probing;
@@ -1868,13 +1939,14 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                     guard.probe = ProbePhase::AwaitingPingAck {
                         deadline: probe_deadline,
                         ping_nonce,
-                        snapshot_restored,
                     };
-                    let epoch = guard.boot_epoch;
-                    guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
-                        boot_epoch: epoch,
-                        frame: encode_ping_frame(ping_nonce),
-                    });
+                    if snapshot_restored {
+                        let epoch = guard.boot_epoch;
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame: encode_ping_frame(ping_nonce),
+                        });
+                    }
                 }
             }
             "vm_boot_error" | "vm_fault" => {
@@ -1899,7 +1971,6 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                     deadline,
                     req_id: expected_req,
                     ref probe_nonce,
-                    snapshot_restored,
                 } = guard.probe
                     && req_id == expected_req
                 {
@@ -1913,6 +1984,7 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                         let script = format!(
                             "test \"$(/bin/busybox id -u 2>/dev/null || id -u)\" = 0 && \
                              test \"$(/bin/busybox id -g 2>/dev/null || id -g)\" = 0 && \
+                             test \"$(/dl-bin/uname -m)\" = '{WASM_GUEST_ARCH}' && \
                              test -x /dl-bin/dl-bash && \
                              printf '%s' '{nonce}' > /workspace/.dl-probe && \
                              printf '%s' '{nonce}' > /root/.dl-probe-home && \
@@ -1940,7 +2012,6 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                                 guard.probe = ProbePhase::RunningProbeCommand {
                                     deadline,
                                     probe_nonce: nonce,
-                                    snapshot_restored,
                                     output_buf: Vec::new(),
                                     spawn_acked: false,
                                 };
@@ -2063,7 +2134,6 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
             if let ProbePhase::AwaitingPingAck {
                 deadline,
                 ping_nonce,
-                snapshot_restored,
             } = guard.probe
                 && (nonce == ping_nonce || nonce == 0)
             {
@@ -2075,7 +2145,13 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                     return;
                 }
                 if nonce == 0 {
-                    // Cold boot initial announcement; wait for our explicit ping echo.
+                    // Cold boot initial announcement: `dl-guestd` now owns `/dev/ttyS0` in raw
+                    // mode, so send our explicit `TAG_PING` challenge and await its echo.
+                    let epoch = guard.boot_epoch;
+                    guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                        boot_epoch: epoch,
+                        frame: encode_ping_frame(ping_nonce),
+                    });
                     return;
                 }
                 let Ok(probe_nonce) = random_hex_128() else {
@@ -2090,7 +2166,6 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                     deadline,
                     req_id,
                     probe_nonce,
-                    snapshot_restored,
                 };
                 guard
                     .outbound
@@ -2111,7 +2186,6 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
             ProbePhase::RunningProbeCommand {
                 deadline,
                 probe_nonce,
-                snapshot_restored,
                 output_buf,
                 spawn_acked,
             } => match tag {
@@ -2146,7 +2220,7 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                         let deadline_copy = *deadline;
                         let nonce_copy = probe_nonce.clone();
                         let witness = WasmGuestWitness {
-                            snapshot_restored: *snapshot_restored || true,
+                            arch_x86_64: true,
                             workspace_mounted: false,
                             shell_responsive: true,
                             exit_framed: true,
@@ -2287,19 +2361,23 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
     }
 }
 
-fn spawn_js_worker(
+fn host_post_message(host: &JsVmHost, msg: &JsValue) {
+    match &host.transport {
+        JsVmHostTransport::Iframe { port1, .. } => {
+            let _ = port1.post_message(msg);
+        }
+        JsVmHostTransport::Worker { worker, .. } => {
+            let _ = worker.post_message(msg);
+        }
+    }
+}
+
+fn spawn_js_vm_host(
     runtime_id: u64,
+    host_html_url: &str,
     worker_url: &str,
     shared: Arc<Mutex<SharedVmState>>,
 ) -> Result<()> {
-    let opts = web_sys::WorkerOptions::new();
-    opts.set_name("dl-vm-worker");
-    opts.set_type(web_sys::WorkerType::Classic);
-    let worker = web_sys::Worker::new_with_options(worker_url, &opts).map_err(|err| {
-        let detail = err.as_string().unwrap_or_else(|| format!("{err:?}"));
-        anyhow::anyhow!("Could not spawn WASM Linux VM Worker: {detail}")
-    })?;
-
     let shared_msg = Arc::clone(&shared);
     let on_message =
         Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
@@ -2311,7 +2389,7 @@ fn spawn_js_worker(
     let on_error = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
         let (wake, wakers) = {
             let mut guard = shared_err.lock().unwrap_or_else(|e| e.into_inner());
-            fail_guest_locked(&mut guard, "WASM Linux VM Worker crashed or failed to load");
+            fail_guest_locked(&mut guard, "WASM Linux VM host crashed or failed to load");
             (
                 guard.wake.clone(),
                 std::mem::take(&mut guard.deferred_wakers),
@@ -2326,16 +2404,94 @@ fn spawn_js_worker(
         }
     });
 
-    worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-    worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    let transport = if let Some(body) = web_sys::window()
+        .and_then(|win| win.document())
+        .and_then(|doc| doc.body())
+    {
+        let doc = web_sys::window()
+            .and_then(|win| win.document())
+            .context("Document unavailable for WASM Linux VM host iframe")?;
+        let channel = web_sys::MessageChannel::new()
+            .map_err(|err| anyhow::anyhow!("Could not create VM MessageChannel: {err:?}"))?;
+        let port1 = channel.port1();
+        let port2 = channel.port2();
+        port1.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        port1.start();
 
-    JS_WORKERS.with(|map| {
+        let iframe: web_sys::HtmlIFrameElement = doc
+            .create_element("iframe")
+            .map_err(|err| anyhow::anyhow!("Could not create VM host iframe: {err:?}"))?
+            .dyn_into()
+            .map_err(|_| anyhow::anyhow!("Created VM host element is not an iframe"))?;
+        let _ = iframe.set_attribute("style", "display:none;width:0;height:0;border:0");
+        let _ = iframe.set_attribute("aria-hidden", "true");
+        let _ = iframe.set_attribute("tabindex", "-1");
+
+        let pending_port2 = Rc::new(RefCell::new(Some(port2)));
+        let iframe_for_load = iframe.clone();
+        let on_load = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+            let Some(content_win) = iframe_for_load.content_window() else {
+                return;
+            };
+            if content_win
+                .location()
+                .href()
+                .ok()
+                .is_some_and(|href| href == "about:blank")
+            {
+                return;
+            }
+            let Some(port) = pending_port2.borrow_mut().take() else {
+                return;
+            };
+            let bind_msg = js_sys::Object::new();
+            set_str(&bind_msg, "type", "__dl_bind_port__");
+            let transfer = js_sys::Array::of1(&port);
+            let _ = content_win.post_message_with_transfer(&bind_msg, "*", &transfer);
+        });
+        iframe.set_onload(Some(on_load.as_ref().unchecked_ref()));
+        iframe.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+        let sep = if host_html_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        let encoded_script = String::from(js_sys::encode_uri_component(worker_url));
+        let src_url = format!("{host_html_url}{sep}script={encoded_script}");
+        iframe.set_src(&src_url);
+        let node: &web_sys::Node = iframe.as_ref();
+        body.append_child(node)
+            .map_err(|err| anyhow::anyhow!("Could not attach VM host iframe: {err:?}"))?;
+
+        JsVmHostTransport::Iframe {
+            iframe,
+            port1,
+            _on_load: on_load,
+            _on_error: on_error,
+        }
+    } else {
+        let opts = web_sys::WorkerOptions::new();
+        opts.set_name("dl-vm-worker");
+        opts.set_type(web_sys::WorkerType::Classic);
+        let worker = web_sys::Worker::new_with_options(worker_url, &opts).map_err(|err| {
+            let detail = err.as_string().unwrap_or_else(|| format!("{err:?}"));
+            anyhow::anyhow!("Could not spawn WASM Linux VM Worker: {detail}")
+        })?;
+        worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+        worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        JsVmHostTransport::Worker {
+            worker,
+            _on_error: on_error,
+        }
+    };
+
+    JS_HOSTS.with(|map| {
         map.borrow_mut().insert(
             runtime_id,
-            JsVmWorker {
-                worker,
+            JsVmHost {
+                transport,
                 _on_message: on_message,
-                _on_error: on_error,
             },
         );
     });
@@ -2351,15 +2507,30 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
         return;
     }
 
-    JS_WORKERS.with(|map| {
-        let mut workers = map.borrow_mut();
+    JS_HOSTS.with(|map| {
+        let mut hosts = map.borrow_mut();
         for item in messages {
             match item {
                 OutboundWorkerMsg::Terminate => {
-                    if let Some(js) = workers.remove(&runtime_id) {
-                        js.worker.set_onmessage(None);
-                        js.worker.set_onerror(None);
-                        js.worker.terminate();
+                    if let Some(js) = hosts.remove(&runtime_id) {
+                        match js.transport {
+                            JsVmHostTransport::Iframe { iframe, port1, .. } => {
+                                port1.set_onmessage(None);
+                                port1.close();
+                                iframe.set_onload(None);
+                                iframe.set_onerror(None);
+                                // Blank & detach the iframe so the browser immediately
+                                // destroys all child `em-pthread` Workers and frees
+                                // `SharedArrayBuffer` memory.
+                                iframe.set_src("about:blank");
+                                iframe.remove();
+                            }
+                            JsVmHostTransport::Worker { worker, .. } => {
+                                worker.set_onmessage(None);
+                                worker.set_onerror(None);
+                                worker.terminate();
+                            }
+                        }
                     }
                     break;
                 }
@@ -2367,40 +2538,47 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     boot_epoch,
                     options,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
+                    let relay = select_wasm_network_relay(
+                        options.network_enabled,
+                        options.network_relay_url.as_deref(),
+                        Some(DEFAULT_WASM_NETWORK_RELAY_URL),
+                    );
                     let cfg = js_sys::Object::new();
-                    set_str(&cfg, "v86JsUrl", &options.v86_js_url);
-                    set_str(&cfg, "v86WasmUrl", &options.v86_wasm_url);
+                    set_str(&cfg, "qemuJsUrl", &options.qemu_js_url);
+                    set_str(&cfg, "qemuWasmUrl", &options.qemu_wasm_url);
                     set_opt_str(&cfg, "fzstdUrl", options.fzstd_js_url.as_deref());
                     set_opt_str(&cfg, "biosUrl", options.bios_url.as_deref());
                     set_opt_str(&cfg, "vgaBiosUrl", options.vga_bios_url.as_deref());
-                    set_opt_str(&cfg, "vmstateUrl", options.vmstate_url.as_deref());
-                    set_opt_str(&cfg, "bzimageUrl", options.bzimage_url.as_deref());
-                    set_opt_str(&cfg, "initrdUrl", options.initrd_url.as_deref());
-                    set_opt_str(&cfg, "rootfsJsonUrl", options.rootfs_json_url.as_deref());
-                    set_opt_str(&cfg, "rootfsFlatUrl", options.rootfs_flat_url.as_deref());
-                    set_opt_str(&cfg, "dlBashUrl", options.dl_bash_url.as_deref());
+                    set_opt_str(&cfg, "kvmVapicUrl", options.kvm_vapic_url.as_deref());
                     set_opt_str(
                         &cfg,
-                        "networkRelayUrl",
-                        options.network_relay_url.as_deref(),
+                        "linuxbootDmaUrl",
+                        options.linuxboot_dma_url.as_deref(),
                     );
+                    set_opt_str(&cfg, "efiVirtioUrl", options.efi_virtio_url.as_deref());
+                    set_opt_str(&cfg, "bzimageUrl", options.bzimage_url.as_deref());
+                    set_opt_str(&cfg, "initrdUrl", options.initrd_url.as_deref());
+                    set_opt_str(&cfg, "dlBashUrl", options.dl_bash_url.as_deref());
+                    set_opt_str(&cfg, "networkRelayUrl", relay.as_deref());
+                    set_u64(&cfg, "cpuCores", WASM_GUEST_CPU_CORES as u64);
+                    set_u64(&cfg, "memoryMiB", WASM_GUEST_MEMORY_MIB as u64);
                     set_str(&cfg, "opfsRootDir", &options.opfs_root_dir);
 
                     let msg = js_sys::Object::new();
                     set_str(&msg, "op", "boot");
                     set_u64(&msg, "bootEpoch", boot_epoch);
                     let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("config"), &cfg);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::SwitchWorkspace {
                     boot_epoch,
                     req_id,
                     workspace_dir,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2408,7 +2586,7 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "bootEpoch", boot_epoch);
                     set_u64(&msg, "reqId", req_id);
                     set_str(&msg, "workspaceDir", &workspace_dir);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::ReadWorkspaceFile {
                     boot_epoch,
@@ -2416,7 +2594,7 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     workspace_dir,
                     rel_path,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2425,14 +2603,14 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "reqId", req_id);
                     set_str(&msg, "workspaceDir", &workspace_dir);
                     set_str(&msg, "relPath", &rel_path);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::ListHomeDirs {
                     req_id,
                     rel_path,
                     opfs_root_dir,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2440,14 +2618,14 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "reqId", req_id);
                     set_str(&msg, "relPath", &rel_path);
                     set_str(&msg, "opfsRootDir", &opfs_root_dir);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::CreateHomeDir {
                     req_id,
                     rel_path,
                     opfs_root_dir,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2455,10 +2633,10 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "reqId", req_id);
                     set_str(&msg, "relPath", &rel_path);
                     set_str(&msg, "opfsRootDir", &opfs_root_dir);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::GuestFrame { boot_epoch, frame } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2466,14 +2644,14 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "bootEpoch", boot_epoch);
                     let arr = js_sys::Uint8Array::from(frame.as_slice());
                     let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("frame"), &arr);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::PortOpen {
                     boot_epoch,
                     token,
                     commands,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2485,14 +2663,14 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                         arr.push(&JsValue::from_str(&cmd));
                     }
                     let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("commands"), &arr);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::PortResponse {
                     boot_epoch,
                     token,
                     line,
                 } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
@@ -2500,17 +2678,17 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_u64(&msg, "bootEpoch", boot_epoch);
                     set_str(&msg, "token", &token);
                     set_str(&msg, "line", &line);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::PortClose { boot_epoch, token } => {
-                    let Some(js) = workers.get(&runtime_id) else {
+                    let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
                     set_str(&msg, "op", "port_close");
                     set_u64(&msg, "bootEpoch", boot_epoch);
                     set_str(&msg, "token", &token);
-                    let _ = js.worker.post_message(&msg);
+                    host_post_message(js, &msg);
                 }
             }
         }

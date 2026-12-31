@@ -181,14 +181,17 @@ structure TerminalContract (d : Device) : Prop where
     Terminal.GuestAssumptions true reexec workspace home uid gid apk tty →
     Terminal.guestLaunch true = true ∧ reexec ∧ workspace ∧ home ∧
       uid = Terminal.guestRootId ∧ gid = Terminal.guestRootId ∧ apk
-  wasmGuestReady : ∀ {snap ws sh ex},
-    Terminal.WasmGuestAssumptions true snap ws sh ex →
-    Terminal.wasmGuestLaunch true = true ∧ snap ∧ ws ∧ sh ∧ ex
+  wasmGuestReady : ∀ {isolated arch64 ws sh ex},
+    Terminal.WasmGuestAssumptions isolated true arch64 ws sh ex →
+    Terminal.wasmGuestLaunch isolated true = true ∧ arch64 ∧ ws ∧ sh ∧ ex
 
 theorem terminalContract (d : Device) : TerminalContract d :=
   ⟨terminalVerified, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,
    fun h => ⟨Terminal.guestLaunchReady true, h.probeWitness rfl⟩,
-   fun h => ⟨Terminal.wasmGuestLaunchReady true, h.bootWitness rfl⟩⟩
+   fun h => by
+     have hi := h.isolationWitness rfl
+     subst hi
+     exact ⟨Terminal.wasmGuestLaunchReady true, h.bootWitness rfl⟩⟩
 
 theorem verified (d : Device) (platform : Native.PlatformAssumptions) : FeatureSpec (model d) ∧ ReactivationSpec d ∧ PerfSpec d ∧ AppSpec d ∧ Storage.Contract d ∧ Storage.FirstOpenSpec d ∧ SessionModel.Contract ∧ ActiveSession.Contract d ∧ Native.Contract platform ∧ Adapter.Contract d ∧ Editing.Contract d ∧ Fork.Contract d ∧ CrossDeviceFork.Contract d ∧ DeviceFederation.Contract ∧ FrontendSettings.Contract ∧ UserProfile.Contract ∧ HeaderTemplate.Contract ∧ ProviderAuth.Contract ∧ ProviderProbe.Contract ∧ ModelDiscovery.Contract ∧ ProviderNetwork.Contract ∧ ProviderModels.Contract ∧ CommandRuntime.FeatureSpec ∧ TerminalContract d ∧ Thread.Contract ∧ SuperAgent.Contract ∧ AgentMcp.Configuration.Contract ∧ ActorBoundary.Contract ∧ AgentCompletion.Contract ∧ AgentWorkerLifecycle.Contract ∧ AgentSkills.Contract :=
    ⟨features d,reactivation d,perf d,appVerified d,Storage.verified d,Storage.firstOpenVerified d,SessionModel.verified,ActiveSession.verified d,Native.verified platform,Adapter.verified d,Editing.verified d,Fork.verified d,CrossDeviceFork.verified d,DeviceFederation.verified,FrontendSettings.verified,UserProfile.verified,HeaderTemplate.verified,ProviderAuth.verified,ProviderProbe.verified,ModelDiscovery.verified,ProviderNetwork.verified,ProviderModels.verified,commandRuntimeVerified,terminalContract d,Thread.verified,SuperAgent.verified,AgentMcp.Configuration.verified,ActorBoundary.verified,AgentCompletion.verified,AgentWorkerLifecycle.verified,AgentSkills.verified⟩

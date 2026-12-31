@@ -1,8 +1,8 @@
 /*
  * DaatLocus In-Browser Linux Guest Supervisor (`dl-guestd.c`).
  *
- * Cross-compiled to static `i686-unknown-linux-musl` by `dl-app/web/prepare.py`
- * and executed inside the `v86` WASM Linux VM on raw `/dev/ttyS0`.
+ * Cross-compiled to static `x86_64-unknown-linux-musl` by `dl-app/web/prepare.py`
+ * and executed inside the 64-bit `qemu-system-x86_64.wasm` Linux VM on `/dev/ttyS0`.
  *
  * Formal contract guarantees (`backend/lean/DL/Terminal.lean`):
  * - Multiplexes up to 16 concurrent handles (`MAX_SLOTS = 16`).
@@ -34,7 +34,9 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -848,6 +850,10 @@ static void ensure_dir(const char *path, mode_t mode) {
 }
 
 static void stage_dl_bin_tmpfs(void) {
+    struct statfs sfs;
+    if (statfs("/dl-bin", &sfs) == 0 && (unsigned long)sfs.f_type != 0x01021997UL) {
+        return;
+    }
     int src_fd = open("/dl-bin/dl-bash", O_RDONLY | O_CLOEXEC);
     if (src_fd < 0) {
         return;
@@ -948,6 +954,13 @@ static void stage_dl_bin_tmpfs(void) {
     close(src_fd);
 }
 
+static void load_ko(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)syscall(SYS_finit_module, fd, "", 0);
+    close(fd);
+}
+
 static void bootstrap_guest_init(void) {
     umask(0022);
     ensure_dir("/proc", 0555);
@@ -962,6 +975,21 @@ static void bootstrap_guest_init(void) {
     (void)mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "gid=5,mode=620,ptmxmode=666");
     (void)mount("tmpfs", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
     (void)mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+
+    /* Load virtio-9p and virtio-net modules directly without shell/insmod forks */
+    static const char *const kmods[] = {
+        "/lib/modules/netfs.ko",
+        "/lib/modules/9pnet.ko",
+        "/lib/modules/9pnet_virtio.ko",
+        "/lib/modules/9p.ko",
+        "/lib/modules/failover.ko",
+        "/lib/modules/net_failover.ko",
+        "/lib/modules/virtio_net.ko",
+        "/lib/modules/af_packet.ko",
+    };
+    for (size_t i = 0; i < sizeof(kmods) / sizeof(kmods[0]); i++) {
+        load_ko(kmods[i]);
+    }
 
     /* Permit dl-bash thread stack reservation without ENOMEM */
     int oc = open("/proc/sys/vm/overcommit_memory", O_WRONLY | O_CLOEXEC);
@@ -979,28 +1007,61 @@ static void bootstrap_guest_init(void) {
     ensure_dir("/dl-port", 0755);
 
     /*
-     * Mount `host9p` (`virtio-9p`) with `cache=none` so host `/workspace`
-     * edits and `/dl-port/<token>/responses` RPC replies are immediately
-     * coherent across guest reads without stale guest page-cache entries.
+     * Always mount `host9p` (`virtio-9p`) with `cache=none` so host `/workspace`,
+     * `/root`, and `/dl-port/<token>` RPC replies stay coherent even when
+     * `/dl-bin/dl-bash` is pre-staged directly in `initramfs` `tmpfs`.
+     * Expose `/workspace` as a symlink to `/mnt/host9p/workspace` so host-side
+     * switches between a general directory and a `/root/<project>` symlink
+     * take effect immediately without a pinned Linux `MS_BIND` dentry.
      */
-    struct stat st;
-    if (stat("/dl-bin/dl-bash", &st) != 0) {
-        ensure_dir("/mnt", 0755);
-        ensure_dir("/mnt/host9p", 0755);
-        if (mount("host9p", "/mnt/host9p", "9p", 0,
-                  "trans=virtio,version=9p2000.L,cache=none,msize=65536,access=any") == 0) {
-            ensure_dir("/mnt/host9p/workspace", 0755);
-            ensure_dir("/mnt/host9p/root", 0700);
-            ensure_dir("/mnt/host9p/dl-bin", 0755);
-            ensure_dir("/mnt/host9p/dl-port", 0755);
-            (void)mount("/mnt/host9p/workspace", "/workspace", NULL, MS_BIND, NULL);
-            (void)mount("/mnt/host9p/root", "/root", NULL, MS_BIND, NULL);
-            (void)mount("/mnt/host9p/dl-bin", "/dl-bin", NULL, MS_BIND, NULL);
-            (void)mount("/mnt/host9p/dl-port", "/dl-port", NULL, MS_BIND, NULL);
+    ensure_dir("/mnt", 0755);
+    ensure_dir("/mnt/host9p", 0755);
+    if (mount("host9p", "/mnt/host9p", "9p", 0,
+              "trans=virtio,version=9p2000.L,cache=none,msize=65536,access=any") == 0
+        || errno == EBUSY) {
+        ensure_dir("/mnt/host9p/workspace", 0755);
+        ensure_dir("/mnt/host9p/root", 0700);
+        ensure_dir("/mnt/host9p/dl-port", 0755);
+        ensure_dir("/root", 0700);
+        ensure_dir("/dl-port", 0755);
+        (void)mount("/mnt/host9p/root", "/root", NULL, MS_BIND, NULL);
+        (void)mount("/mnt/host9p/dl-port", "/dl-port", NULL, MS_BIND, NULL);
+        struct stat ws_st;
+        if (lstat("/workspace", &ws_st) == 0 && !S_ISLNK(ws_st.st_mode)) {
+            if (S_ISDIR(ws_st.st_mode)) {
+                (void)rmdir("/workspace");
+            } else {
+                (void)unlink("/workspace");
+            }
         }
+        (void)symlink("/mnt/host9p/workspace", "/workspace");
+    }
+
+    struct stat st;
+    if (stat("/dl-bin/dl-bash", &st) != 0 && stat("/mnt/host9p/dl-bin/dl-bash", &st) == 0) {
+        ensure_dir("/dl-bin", 0755);
+        (void)mount("/mnt/host9p/dl-bin", "/dl-bin", NULL, MS_BIND, NULL);
     }
 
     stage_dl_bin_tmpfs();
+
+    /* Bring up loopback and virtio-net eth0 via a single shell invocation */
+    pid_t net_pid = fork();
+    if (net_pid == 0) {
+        char *const args[] = {
+            "/bin/sh",
+            "-c",
+            "/bin/busybox ip link set lo up 2>/dev/null || true; "
+            "/bin/busybox ip addr add 192.168.86.100/24 dev eth0 2>/dev/null || true; "
+            "/bin/busybox ip link set eth0 up 2>/dev/null || true; "
+            "/bin/busybox ip route add default via 192.168.86.1 2>/dev/null || true",
+            NULL,
+        };
+        execv("/bin/sh", args);
+        _exit(127);
+    } else if (net_pid > 0) {
+        while (waitpid(net_pid, NULL, 0) < 0 && errno == EINTR) {}
+    }
 }
 
 static int open_raw_serial(const char *device) {
