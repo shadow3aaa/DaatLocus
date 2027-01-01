@@ -209,7 +209,7 @@ def build_ssd_seed(dest: Path) -> None:
             check=True,
         )
         extents: list[tuple[int, bytes]] = []
-        with open(img, "rb") as f:
+        with open(img, "rb", buffering=0) as f:
             fd = f.fileno()
             pos = 0
             while pos < SSD_DISK_BYTES:
@@ -224,8 +224,7 @@ def build_ssd_seed(dest: Path) -> None:
                 cur = data_pos
                 while cur < hole_pos:
                     take = min(hole_pos - cur, SSD_CHUNK_BYTES)
-                    os.lseek(fd, cur, os.SEEK_SET)
-                    payload = f.read(take)
+                    payload = os.pread(fd, take, cur)
                     if payload and any(payload):
                         extents.append((cur, payload))
                     cur += take
