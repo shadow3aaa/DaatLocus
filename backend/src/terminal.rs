@@ -11,6 +11,55 @@ pub(crate) mod wasm_linux;
 
 pub use crate::command_review::TerminalMode;
 
+/// `DL.Terminal.WasmBootStage`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmBootStage {
+    PreparingStorage,
+    DownloadingAssets,
+    DecompressingImage,
+    StartingVm,
+    BootingKernel,
+    VerifyingRuntime,
+}
+
+/// `DL.Terminal.wasmBootStageRange`
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub const fn wasm_boot_stage_range(stage: WasmBootStage) -> (u8, u8) {
+    match stage {
+        WasmBootStage::PreparingStorage => (2, 10),
+        WasmBootStage::DownloadingAssets => (10, 55),
+        WasmBootStage::DecompressingImage => (55, 65),
+        WasmBootStage::StartingVm => (65, 75),
+        WasmBootStage::BootingKernel => (75, 90),
+        WasmBootStage::VerifyingRuntime => (90, 99),
+    }
+}
+
+/// `DL.Terminal.wasmBootPercent`
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub const fn wasm_boot_percent(stage: WasmBootStage, done: u64, total: u64) -> u8 {
+    let (lo, hi) = wasm_boot_stage_range(stage);
+    if total == 0 {
+        return lo;
+    }
+    let clamped = if done < total { done } else { total };
+    let span = (hi - lo) as u128;
+    let pct = (lo as u128) + ((clamped as u128) * span) / (total as u128);
+    if pct > 99 { 99 } else { pct as u8 }
+}
+
+/// Observable startup progress for the embedded 64-bit WASM Linux VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WasmBootProgress {
+    pub stage: WasmBootStage,
+    pub percent: u8,
+    pub loaded_bytes: u64,
+    pub total_bytes: u64,
+    pub memory_mib: u32,
+    pub oom_retry: bool,
+    pub first_boot_unpack: bool,
+}
+
 use crate::agent_tool::{self, Field, Shape};
 use crate::kernel::{Actor, Call, Kernel, Outcome, Request, SessionBinding, SessionStatus};
 #[cfg(not(target_family = "wasm"))]

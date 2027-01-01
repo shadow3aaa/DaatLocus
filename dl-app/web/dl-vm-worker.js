@@ -49,6 +49,7 @@ function postToHost(msg, transfer) {
 }
 
 let currentBootEpoch = 0;
+let bootGuestReadySeen = false;
 let qemuInstance = null;
 let qemuFS = null;
 let activeConfig = null;
@@ -272,7 +273,22 @@ function waitForDiskWorkerMessage(worker, expectedTypes) {
     });
 }
 
-async function initDiskWorkerAndSab(cfg) {
+function postBootProgress(bootEpoch, stage, done, total, extra) {
+    if (bootEpoch !== currentBootEpoch) return;
+    const msg = {
+        type: "boot_progress",
+        bootEpoch,
+        stage,
+        done,
+        total,
+        loadedBytes: (extra && extra.loadedBytes) || 0,
+        totalBytes: (extra && extra.totalBytes) || 0,
+        memoryMiB: (extra && extra.memoryMiB) || 0,
+    };
+    postToHost(msg);
+}
+
+async function initDiskWorkerAndSab(cfg, bootEpoch) {
     if (diskWorker) {
         try {
             diskWorker.terminate();
@@ -284,15 +300,22 @@ async function initDiskWorkerAndSab(cfg) {
         // Requires Dedicated Worker context so `Atomics.wait` never runs on UI main thread.
         return { ready: false, hasLegacyData: false };
     }
+    postBootProgress(bootEpoch, "preparing_storage", 10, 100);
     const worker = new Worker(workerUrl, { type: "classic", name: "dl-opfs-disk-worker" });
     diskWorker = worker;
 
+    const forceReseed = Boolean(cfg.forceReseed);
     const seedCheckPromise = waitForDiskWorkerMessage(worker, ["seed_check"]);
-    worker.postMessage({ op: "needs_seed", opfsRootDir: cfg.opfsRootDir || "daat-locus-v1" });
+    worker.postMessage({
+        op: "needs_seed",
+        opfsRootDir: cfg.opfsRootDir || "daat-locus-v1",
+        forceReseed,
+    });
     const seedCheck = await seedCheckPromise;
 
     let ssdSeedBuffer = null;
     if (seedCheck.needsSeed) {
+        postBootProgress(bootEpoch, "preparing_storage", 45, 100);
         if (!cfg.ssdSeedUrl) {
             throw new Error("Missing linux/ssd-seed.bin.zst URL for first-boot SSD setup");
         }
@@ -315,10 +338,12 @@ async function initDiskWorkerAndSab(cfg) {
             opfsRootDir: cfg.opfsRootDir || "daat-locus-v1",
             sab: diskSab,
             ssdSeedBuffer,
+            forceReseed,
         },
         transfer
     );
     await readyPromise;
+    postBootProgress(bootEpoch, "preparing_storage", 100, 100);
     return { ready: true, hasLegacyData: Boolean(seedCheck.hasLegacyData) };
 }
 
@@ -710,6 +735,10 @@ function appendRxByte(byte) {
         rxBuffer.copyWithin(0, totalLen, rxLen);
         rxLen -= totalLen;
 
+        if (tag === 0x80) {
+            bootGuestReadySeen = true;
+        }
+
         postToHost(
             {
                 type: "guest_frame",
@@ -742,6 +771,54 @@ async function fetchBinaryAsset(url) {
         throw new Error(`HTTP ${resp.status} loading ${url}`);
     }
     return await resp.arrayBuffer();
+}
+
+async function fetchBinaryAssetWithProgress(url, fallbackBytes, onProgress) {
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} loading ${url}`);
+    }
+    const hasEncoding = Boolean(resp.headers.get("content-encoding"));
+    const headerLen = Number(resp.headers.get("content-length") || 0);
+    const expected =
+        !hasEncoding && headerLen > 0
+            ? headerLen
+            : fallbackBytes > 0
+            ? fallbackBytes
+            : headerLen > 0
+            ? headerLen
+            : 0;
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+        const buf = await resp.arrayBuffer();
+        if (typeof onProgress === "function") {
+            onProgress(buf.byteLength, buf.byteLength);
+        }
+        return buf;
+    }
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+            chunks.push(value);
+            loaded += value.byteLength;
+            if (typeof onProgress === "function") {
+                onProgress(loaded, Math.max(expected, loaded));
+            }
+        }
+    }
+    const out = new Uint8Array(loaded);
+    let off = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, off);
+        off += chunk.byteLength;
+    }
+    if (typeof onProgress === "function") {
+        onProgress(loaded, loaded);
+    }
+    return out.buffer;
 }
 
 function loadClassicScript(url) {
@@ -915,19 +992,30 @@ async function removeOpfsEntry(baseHandle, relPath) {
     } catch (_) {}
 }
 
-async function snapshotOpfsTree(dirHandle, prefix = "") {
+async function snapshotOpfsTree(
+    dirHandle,
+    prefix = "",
+    budget = { remaining: 32 * 1024 * 1024, maxFile: 16 * 1024 * 1024 }
+) {
     const entries = [];
-    if (!dirHandle || typeof dirHandle.entries !== "function") return entries;
+    if (!dirHandle || typeof dirHandle.entries !== "function" || budget.remaining <= 0) {
+        return entries;
+    }
     for await (const [name, handle] of dirHandle.entries()) {
-        if (!name || name === "." || name === "..") continue;
+        if (!name || name === "." || name === ".." || budget.remaining <= 0) continue;
         const rel = prefix ? `${prefix}/${name}` : name;
         if (handle.kind === "directory") {
             entries.push({ kind: "dir", rel });
-            const sub = await snapshotOpfsTree(handle, rel);
+            const sub = await snapshotOpfsTree(handle, rel, budget);
             entries.push(...sub);
         } else if (handle.kind === "file") {
             try {
-                const bytes = await readOpfsFileBytes(handle);
+                const file = await handle.getFile();
+                if (file.size > budget.maxFile || file.size > budget.remaining) {
+                    continue;
+                }
+                budget.remaining -= file.size;
+                const bytes = new Uint8Array(await file.arrayBuffer());
                 entries.push({ kind: "file", rel, bytes });
             } catch (_) {}
         }
@@ -2164,6 +2252,7 @@ async function handleBoot(msg) {
     const bootEpoch = msg.bootEpoch;
     const cfg = msg.config || {};
     currentBootEpoch = bootEpoch;
+    bootGuestReadySeen = false;
     activeConfig = cfg;
     if (idleTrimTimer !== null) {
         clearTimeout(idleTrimTimer);
@@ -2180,16 +2269,17 @@ async function handleBoot(msg) {
         );
     }
 
-    const diskInit = await initDiskWorkerAndSab(cfg);
+    const diskInit = await initDiskWorkerAndSab(cfg, bootEpoch);
     let legacyRootSnap = [];
     let legacyWsSnap = [];
     if (diskInit.hasLegacyData) {
         await initOpfsHandles(cfg.opfsRootDir);
+        const legacyBudget = { remaining: 32 * 1024 * 1024, maxFile: 16 * 1024 * 1024 };
         if (opfsLinuxHome) {
-            legacyRootSnap = await snapshotOpfsTree(opfsLinuxHome);
+            legacyRootSnap = await snapshotOpfsTree(opfsLinuxHome, "", legacyBudget);
         }
         if (opfsWorkspacesRoot) {
-            legacyWsSnap = await snapshotOpfsTree(opfsWorkspacesRoot);
+            legacyWsSnap = await snapshotOpfsTree(opfsWorkspacesRoot, "", legacyBudget);
         }
     }
 
@@ -2197,12 +2287,13 @@ async function handleBoot(msg) {
         throw new Error("Missing required QEMU x86_64 asset URLs in WasmTerminalOptions");
     }
 
+    const cfgSizes = (cfg.assetSizes && typeof cfg.assetSizes === "object") ? cfg.assetSizes : {};
     const romEntries = [
-        ["bios-256k.bin", cfg.biosUrl],
-        ["vgabios-stdvga.bin", cfg.vgaBiosUrl],
-        ["kvmvapic.bin", cfg.kvmVapicUrl],
-        ["linuxboot_dma.bin", cfg.linuxbootDmaUrl],
-        ["efi-virtio.rom", cfg.efiVirtioUrl],
+        ["bios-256k.bin", cfg.biosUrl, Number(cfgSizes.bios) || 262144],
+        ["vgabios-stdvga.bin", cfg.vgaBiosUrl, Number(cfgSizes.vgaBios) || 39424],
+        ["kvmvapic.bin", cfg.kvmVapicUrl, Number(cfgSizes.kvmVapic) || 9216],
+        ["linuxboot_dma.bin", cfg.linuxbootDmaUrl, Number(cfgSizes.linuxbootDma) || 1536],
+        ["efi-virtio.rom", cfg.efiVirtioUrl, Number(cfgSizes.efiVirtio) || 160768],
     ];
     for (const [name, url] of romEntries) {
         if (!url) {
@@ -2210,16 +2301,71 @@ async function handleBoot(msg) {
         }
     }
 
-    const [romBuffers, bzImageBuf, initrdCompressed, dlBashRaw] = await Promise.all([
-        Promise.all(romEntries.map(async ([name, url]) => [name, await fetchBinaryAsset(url)])),
-        fetchBinaryAsset(cfg.bzimageUrl),
-        fetchBinaryAsset(cfg.initrdUrl),
-        cfg.dlBashUrl ? fetchBinaryAsset(cfg.dlBashUrl) : Promise.resolve(null),
+    const trackedFetches = new Map();
+    let lastProgressAt = 0;
+    const registerFetch = (id, fallbackBytes) => {
+        trackedFetches.set(id, { loaded: 0, total: Math.max(0, fallbackBytes || 0) });
+    };
+    const emitAggregateDownload = (force) => {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (!force && now - lastProgressAt < 100) return;
+        lastProgressAt = now;
+        let loadedBytes = 0;
+        let totalBytes = 0;
+        for (const item of trackedFetches.values()) {
+            loadedBytes += item.loaded;
+            totalBytes += Math.max(item.total, item.loaded);
+        }
+        postBootProgress(bootEpoch, "downloading_assets", loadedBytes, totalBytes, {
+            loadedBytes,
+            totalBytes,
+        });
+    };
+    const trackedFetch = (id, url, fallbackBytes) => {
+        registerFetch(id, fallbackBytes);
+        return fetchBinaryAssetWithProgress(url, fallbackBytes, (loaded, total) => {
+            trackedFetches.set(id, { loaded, total });
+            emitAggregateDownload(false);
+        });
+    };
+
+    const bzImageFallback = Number(cfgSizes.bzimage) || 4805632;
+    const initrdFallback = Number(cfgSizes.initrd) || 12749496;
+    const qemuWasmFallback = Number(cfgSizes.qemuWasm) || 11646858;
+    const dlBashFallback = Number(cfgSizes.dlBash) || 0;
+
+    for (const [name, , sz] of romEntries) registerFetch(name, sz);
+    registerFetch("bzImage", bzImageFallback);
+    registerFetch("initrd", initrdFallback);
+    registerFetch("qemuWasm", qemuWasmFallback);
+    if (cfg.dlBashUrl) registerFetch("dlBash", dlBashFallback);
+    emitAggregateDownload(true);
+
+    const [romBuffers, bzImageBuf, initrdCompressed, qemuWasmBuf, dlBashRaw] = await Promise.all([
+        Promise.all(
+            romEntries.map(async ([name, url, sz]) => [name, await trackedFetch(name, url, sz)])
+        ),
+        trackedFetch("bzImage", cfg.bzimageUrl, bzImageFallback),
+        trackedFetch("initrd", cfg.initrdUrl, initrdFallback),
+        trackedFetch("qemuWasm", cfg.qemuWasmUrl, qemuWasmFallback),
+        cfg.dlBashUrl
+            ? trackedFetch("dlBash", cfg.dlBashUrl, dlBashFallback)
+            : Promise.resolve(null),
     ]);
+    emitAggregateDownload(true);
+
+    postBootProgress(bootEpoch, "decompressing_image", 10, 100);
     const [initrdBuf, dlBashBuf] = await Promise.all([
         decompressIfNeeded(initrdCompressed, cfg.fzstdUrl),
         dlBashRaw ? decompressIfNeeded(dlBashRaw, cfg.fzstdUrl) : Promise.resolve(null),
     ]);
+    postBootProgress(bootEpoch, "decompressing_image", 100, 100);
+
+    const requestedMem = Math.min(
+        2047,
+        Number.isInteger(cfg.memoryMiB) && cfg.memoryMiB > 0 ? cfg.memoryMiB : 2047
+    );
+    postBootProgress(bootEpoch, "starting_vm", 15, 100, { memoryMiB: requestedMem });
 
     if (networkBridge) {
         networkBridge.close();
@@ -2235,14 +2381,6 @@ async function handleBoot(msg) {
         throw new Error("QEMU WASM loader module did not export a default initializer");
     }
 
-    const requestedMem = Math.min(
-        2047,
-        Number.isInteger(cfg.memoryMiB) && cfg.memoryMiB > 0 ? cfg.memoryMiB : 2047
-    );
-    const memTiers = [];
-    for (const m of [requestedMem, 1024, 512]) {
-        if (m <= requestedMem && !memTiers.includes(m)) memTiers.push(m);
-    }
     const smpArg = String(Number.isInteger(cfg.cpuCores) && cfg.cpuCores > 0 ? cfg.cpuCores : 2);
     const cpuModelArg =
         typeof cfg.cpuFlags === "string" && cfg.cpuFlags.length > 0
@@ -2274,132 +2412,184 @@ async function handleBoot(msg) {
         : defaultTuneLines;
     const tuneText = tuneLines.join("\n") + "\n";
 
-    let instance = null;
-    let chosenMem = memTiers[memTiers.length - 1];
-    let lastBootErr = null;
-    for (const memMiB of memTiers) {
-        const qemuArgs = [
-            "-object",
-            "main-loop,id=mainloop0,thread-pool-max=4",
-            "-nographic",
-            "-cpu",
-            cpuModelArg,
-            "-m",
-            `${memMiB}M`,
-            "-accel",
-            "tcg,tb-size=256,thread=multi",
-            "-smp",
-            smpArg,
-            "-L",
-            "/pack/",
-            "-kernel",
-            "/pack/bzImage",
-            "-initrd",
-            "/pack/initrd.img",
-            "-append",
-            "quiet loglevel=3 console=ttyS0,115200n8 lpj=1000000 nohz=on preempt=none tsc=reliable no_timer_check random.trust_cpu=on rdinit=/init",
-            "-virtfs",
-            "local,path=/host9p,mount_tag=host9p,security_model=passthrough,id=host9p",
-            "-netdev",
-            "socket,id=vmnic,connect=127.0.0.1:7002",
+    const qemuArgs = [
+        "-object",
+        "main-loop,id=mainloop0,thread-pool-max=4",
+        "-nographic",
+        "-cpu",
+        cpuModelArg,
+        "-m",
+        `${requestedMem}M`,
+        "-accel",
+        "tcg,tb-size=256,thread=multi",
+        "-smp",
+        smpArg,
+        "-L",
+        "/pack/",
+        "-kernel",
+        "/pack/bzImage",
+        "-initrd",
+        "/pack/initrd.img",
+        "-append",
+        "quiet loglevel=3 console=ttyS0,115200n8 lpj=1000000 nohz=on preempt=none tsc=reliable no_timer_check random.trust_cpu=on rdinit=/init",
+        "-virtfs",
+        "local,path=/host9p,mount_tag=host9p,security_model=passthrough,id=host9p",
+        "-netdev",
+        "socket,id=vmnic,connect=127.0.0.1:7002",
+        "-device",
+        "virtio-net-pci,netdev=vmnic,mac=02:00:00:00:00:01,romfile=",
+    ];
+    if (diskInit.ready) {
+        qemuArgs.push(
+            "-drive",
+            "file=/disks/ssd.img,format=raw,if=none,id=vd0,cache=writeback",
             "-device",
-            "virtio-net-pci,netdev=vmnic,mac=02:00:00:00:00:01,romfile=",
-        ];
-        if (diskInit.ready) {
-            qemuArgs.push(
-                "-drive",
-                "file=/disks/ssd.img,format=raw,if=none,id=vd0,cache=writeback",
-                "-device",
-                "virtio-blk-pci,drive=vd0,romfile=",
-                "-drive",
-                "file=/disks/swap.img,format=raw,if=none,id=vd1,cache=writeback",
-                "-device",
-                "virtio-blk-pci,drive=vd1,romfile="
-            );
-        }
+            "virtio-blk-pci,drive=vd0,romfile=",
+            "-drive",
+            "file=/disks/swap.img,format=raw,if=none,id=vd1,cache=writeback",
+            "-device",
+            "virtio-blk-pci,drive=vd1,romfile="
+        );
+    }
 
-        const modArg = {
-            mainScriptUrlOrBlob: qemuJsUrlWithNoGc,
-            locateFile(path) {
-                if (path.endsWith(".wasm")) {
-                    return globalScope.location
-                        ? new URL(cfg.qemuWasmUrl, globalScope.location.href).toString()
-                        : cfg.qemuWasmUrl;
-                }
-                return new URL(path, qemuJsUrlWithNoGc).toString();
-            },
-            pty: customPty,
-            print(text) {
-                console.log("[qemu]", text);
-            },
-            printErr(text) {
-                console.warn("[qemu:err]", text);
-            },
-            preRun: [
-                function (mod) {
-                    const FS = mod.FS;
-                    qemuFS = FS;
-                    writeMemfsFile(FS, "/bootbox-tune", textEncoder.encode(tuneText), 0o644);
-                    ensureMemfsDir(FS, "/pack", 0o755);
-                    for (const [name, buf] of romBuffers) {
-                        writeMemfsFile(FS, `/pack/${name}`, new Uint8Array(buf), 0o644);
-                    }
-                    writeMemfsFile(FS, "/pack/bzImage", new Uint8Array(bzImageBuf), 0o644);
-                    writeMemfsFile(FS, "/pack/initrd.img", new Uint8Array(initrdBuf), 0o644);
+    const OOM_RE = /out of memory|cannot allocate|cannot set up guest memory|could not allocate|WebAssembly\.Memory|Aborted\(OOM\)|enomem/i;
+    let lastQemuErrLine = "";
+    let oomDetected = false;
+    let terminalErrorNotified = false;
 
-                    if (diskInit.ready) {
-                        mountOpfsBlockDevices(FS);
-                    }
+    const notifyOomRetry = (detail) => {
+        if (bootEpoch !== currentBootEpoch || terminalErrorNotified) return;
+        oomDetected = true;
+        terminalErrorNotified = true;
+        postToHost({
+            type: "vm_oom_retry",
+            bootEpoch,
+            failedMemoryMiB: requestedMem,
+            detail: String(detail || "Out of memory"),
+        });
+    };
 
-                    ensureMemfsDir(FS, "/host9p", 0o755);
-                    ensureMemfsDir(FS, "/host9p/dl-port", 0o755);
-                    if (dlBashBuf) {
-                        ensureMemfsDir(FS, "/host9p/dl-bin", 0o755);
-                        writeMemfsFile(FS, "/host9p/dl-bin/dl-bash", new Uint8Array(dlBashBuf), 0o755);
-                    }
-                    if (legacyRootSnap.length > 0 || legacyWsSnap.length > 0) {
-                        ensureMemfsDir(FS, "/host9p/legacy-migrate", 0o755);
-                        if (legacyRootSnap.length > 0) {
-                            populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/root", legacyRootSnap);
-                        }
-                        if (legacyWsSnap.length > 0) {
-                            populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/workspaces", legacyWsSnap);
-                        }
-                    }
-                    installMemfsHooks(FS);
-                    installTtyPollOverride(mod);
-                },
-            ],
-            arguments: qemuArgs,
-        };
-
-        try {
-            instance = await initQemu(modArg);
-            chosenMem = memMiB;
-            break;
-        } catch (err) {
-            lastBootErr = err;
-            const text = err && err.message ? err.message : String(err);
-            const isOom =
-                err instanceof RangeError ||
-                /out of memory|could not allocate|WebAssembly\.Memory|Aborted\(OOM\)/i.test(text);
-            if (!isOom || memMiB === memTiers[memTiers.length - 1]) {
-                throw err;
+    const modArg = {
+        mainScriptUrlOrBlob: qemuJsUrlWithNoGc,
+        wasmBinary: new Uint8Array(qemuWasmBuf),
+        locateFile(path) {
+            if (path.endsWith(".wasm")) {
+                return globalScope.location
+                    ? new URL(cfg.qemuWasmUrl, globalScope.location.href).toString()
+                    : cfg.qemuWasmUrl;
             }
-            console.warn(`[dl-vm-worker] ${memMiB} MiB allocation failed (${text}); retrying lower tier`);
+            return new URL(path, qemuJsUrlWithNoGc).toString();
+        },
+        pty: customPty,
+        print(text) {
+            console.log("[qemu]", text);
+        },
+        printErr(text) {
+            console.warn("[qemu:err]", text);
+            lastQemuErrLine = String(text || "");
+            if (
+                bootEpoch === currentBootEpoch &&
+                !bootGuestReadySeen &&
+                !terminalErrorNotified &&
+                OOM_RE.test(lastQemuErrLine)
+            ) {
+                notifyOomRetry(lastQemuErrLine);
+            }
+        },
+        onAbort(what) {
+            const txt = String(what || lastQemuErrLine || "QEMU aborted");
+            if (bootEpoch !== currentBootEpoch || terminalErrorNotified) return;
+            if (!bootGuestReadySeen && (oomDetected || OOM_RE.test(txt))) {
+                notifyOomRetry(txt);
+            } else {
+                terminalErrorNotified = true;
+                postToHost({
+                    type: bootGuestReadySeen ? "vm_fault" : "vm_boot_error",
+                    bootEpoch,
+                    error: txt,
+                });
+            }
+        },
+        onExit(code) {
+            if (code === 0 || bootEpoch !== currentBootEpoch || terminalErrorNotified) return;
+            const txt = lastQemuErrLine || `QEMU exited with code ${code}`;
+            if (!bootGuestReadySeen && (oomDetected || OOM_RE.test(txt))) {
+                notifyOomRetry(txt);
+            } else {
+                terminalErrorNotified = true;
+                postToHost({
+                    type: bootGuestReadySeen ? "vm_fault" : "vm_boot_error",
+                    bootEpoch,
+                    error: txt,
+                });
+            }
+        },
+        preRun: [
+            function (mod) {
+                const FS = mod.FS;
+                qemuFS = FS;
+                postBootProgress(bootEpoch, "starting_vm", 60, 100, { memoryMiB: requestedMem });
+                writeMemfsFile(FS, "/bootbox-tune", textEncoder.encode(tuneText), 0o644);
+                ensureMemfsDir(FS, "/pack", 0o755);
+                for (const [name, buf] of romBuffers) {
+                    writeMemfsFile(FS, `/pack/${name}`, new Uint8Array(buf), 0o644);
+                }
+                writeMemfsFile(FS, "/pack/bzImage", new Uint8Array(bzImageBuf), 0o644);
+                writeMemfsFile(FS, "/pack/initrd.img", new Uint8Array(initrdBuf), 0o644);
+
+                if (diskInit.ready) {
+                    mountOpfsBlockDevices(FS);
+                }
+
+                ensureMemfsDir(FS, "/host9p", 0o755);
+                ensureMemfsDir(FS, "/host9p/dl-port", 0o755);
+                if (dlBashBuf) {
+                    ensureMemfsDir(FS, "/host9p/dl-bin", 0o755);
+                    writeMemfsFile(FS, "/host9p/dl-bin/dl-bash", new Uint8Array(dlBashBuf), 0o755);
+                }
+                if (legacyRootSnap.length > 0 || legacyWsSnap.length > 0) {
+                    ensureMemfsDir(FS, "/host9p/legacy-migrate", 0o755);
+                    if (legacyRootSnap.length > 0) {
+                        populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/root", legacyRootSnap);
+                    }
+                    if (legacyWsSnap.length > 0) {
+                        populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/workspaces", legacyWsSnap);
+                    }
+                }
+                installMemfsHooks(FS);
+                installTtyPollOverride(mod);
+            },
+        ],
+        arguments: qemuArgs,
+    };
+
+    let instance = null;
+    try {
+        instance = await initQemu(modArg);
+    } catch (err) {
+        const text = err && err.message ? err.message : String(err);
+        if (err instanceof RangeError || OOM_RE.test(text)) {
+            notifyOomRetry(text);
+            return;
         }
-    }
-    if (!instance) {
-        throw lastBootErr || new Error("Failed to initialize QEMU instance");
+        if (terminalErrorNotified) {
+            return;
+        }
+        throw err;
     }
 
-    actualBootMemoryMiB = chosenMem;
+    if (terminalErrorNotified || bootEpoch !== currentBootEpoch) {
+        return;
+    }
+
+    actualBootMemoryMiB = requestedMem;
     qemuInstance = instance;
     if (instance.FS && !qemuFS) {
         qemuFS = instance.FS;
     }
     installTtyPollOverride(instance);
 
+    postBootProgress(bootEpoch, "starting_vm", 100, 100, { memoryMiB: requestedMem });
     postToHost({
         type: "vm_loaded",
         bootEpoch,
@@ -2804,6 +2994,13 @@ function handleHostMessage(msg) {
 
     if (msg.op === "get_storage_stats") {
         postStorageStats();
+        return;
+    }
+
+    if (msg.op === "mark_ssd_verified") {
+        if (diskWorker && msg.bootEpoch === currentBootEpoch) {
+            diskWorker.postMessage({ op: "mark_verified" });
+        }
         return;
     }
 

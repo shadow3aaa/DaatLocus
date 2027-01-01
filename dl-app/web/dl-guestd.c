@@ -93,6 +93,8 @@
 #define TAG_DIRS_ACK         0x88u
 #define TAG_MKDIR_ACK        0x89u
 #define TAG_FILE_ACK         0x8Au
+#define TAG_BOOT_STAGE       0x8Bu
+#define BOOT_STAGE_EXT4_MOUNT_FAILED 0xFFu
 
 #ifndef SWAP_FLAG_DISCARD
 #define SWAP_FLAG_DISCARD 0x10000
@@ -1465,6 +1467,40 @@ static void setup_ssd_swap(const char *dev_path) {
     }
 }
 
+static void emit_boot_stage(const char *serial_dev, uint8_t sub_pct, uint8_t unpacking) {
+    int fd = open(serial_dev, O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct termios tio;
+    if (tcgetattr(fd, &tio) == 0) {
+        cfmakeraw(&tio);
+        cfsetispeed(&tio, B115200);
+        cfsetospeed(&tio, B115200);
+        tio.c_cflag |= (CLOCAL | CREAD | CS8);
+        (void)tcsetattr(fd, TCSANOW, &tio);
+    }
+    uint8_t frame[13];
+    frame[0] = MAGIC_0;
+    frame[1] = MAGIC_1;
+    frame[2] = TAG_BOOT_STAGE;
+    frame[3] = 0;
+    frame[4] = 0;
+    frame[5] = 0;
+    frame[6] = 0;
+    frame[7] = 2;
+    frame[8] = 0;
+    frame[9] = 0;
+    frame[10] = 0;
+    frame[11] = sub_pct;
+    frame[12] = unpacking;
+    size_t off = 0;
+    while (off < sizeof(frame)) {
+        ssize_t n = write(fd, frame + off, sizeof(frame) - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+}
+
 static void maybe_pivot_to_ssd_rootfs(const char *serial_dev) {
     struct stat st;
     if (stat("/dev/vda", &st) != 0) {
@@ -1487,15 +1523,19 @@ static void maybe_pivot_to_ssd_rootfs(const char *serial_dev) {
 
     ensure_dir("/mnt/ssd", 0755);
     if (mount("/dev/vda", "/mnt/ssd", "ext4", MS_NOATIME, "commit=15,data=ordered") != 0) {
+        emit_boot_stage(serial_dev, BOOT_STAGE_EXT4_MOUNT_FAILED, 0);
         return;
     }
+    emit_boot_stage(serial_dev, 35, 0);
 
     if (stat("/mnt/ssd/bin/busybox", &st) != 0) {
         /* First boot on newly seeded 32 GiB ext4: populate Alpine base userspace. */
         static const char *const base_entries[] = {
             "bin", "etc", "lib", "lib64", "sbin", "usr", "var", "opt", "home"
         };
-        for (size_t i = 0; i < sizeof(base_entries) / sizeof(base_entries[0]); i++) {
+        const size_t n_entries = sizeof(base_entries) / sizeof(base_entries[0]);
+        for (size_t i = 0; i < n_entries; i++) {
+            emit_boot_stage(serial_dev, (uint8_t)(40u + (i * 40u) / n_entries), 1);
             char src[64], dst[128];
             snprintf(src, sizeof(src), "/%s", base_entries[i]);
             snprintf(dst, sizeof(dst), "/mnt/ssd/%s", base_entries[i]);
@@ -1503,6 +1543,7 @@ static void maybe_pivot_to_ssd_rootfs(const char *serial_dev) {
                 copy_tree_recursive(src, dst, 0);
             }
         }
+        emit_boot_stage(serial_dev, 80, 1);
     }
 
     ensure_dir("/mnt/ssd/sbin", 0755);
@@ -1547,6 +1588,7 @@ static void maybe_pivot_to_ssd_rootfs(const char *serial_dev) {
         }
     }
 
+    emit_boot_stage(serial_dev, 85, 0);
     /* Always keep /dl-bin/dl-bash + 96 symlinks in fast RAM tmpfs matching this web build. */
     stage_dl_bin_tmpfs_at("/mnt/ssd/dl-bin");
 
@@ -1564,6 +1606,7 @@ static void maybe_pivot_to_ssd_rootfs(const char *serial_dev) {
         && mount(".", "/", NULL, MS_MOVE, NULL) == 0
         && chroot(".") == 0
         && chdir("/") == 0) {
+        emit_boot_stage(serial_dev, 95, 0);
         char *const args[] = {
             "/sbin/dl-guestd",
             "--post-switch",
@@ -1583,6 +1626,7 @@ static void bootstrap_guest_init(const char *serial_dev) {
     (void)mount("proc", "/proc", "proc", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
     (void)mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NOEXEC | MS_NODEV, NULL);
     (void)mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID, "mode=0755");
+    emit_boot_stage(serial_dev, 15, 0);
     ensure_dir("/dev/pts", 0755);
     ensure_dir("/dev/shm", 01777);
     ensure_dir("/tmp", 01777);

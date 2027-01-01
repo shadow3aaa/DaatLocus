@@ -5,19 +5,21 @@ use crate::{
     res::I18N,
     settings::default_models,
 };
-use dl_backend::{Actor, Body, FrontendSettings, TerminalMode};
+use dl_backend::{Actor, Body, FrontendSettings, TerminalMode, WasmBootProgress, WasmBootStage};
 use std::collections::BTreeMap;
 use tessera_components::{
-    alignment::{Alignment, CrossAxisAlignment},
+    alignment::{Alignment, CrossAxisAlignment, MainAxisAlignment},
     boxed::boxed,
     column::column,
     md3::{
         bottom_sheet::BottomSheetController,
         chip::chip,
+        divider::horizontal_divider,
         icon_button::icon_button,
         lazy_list::lazy_row,
         material_icons::filled,
         menus::{MenuController, MenuPlacement, menu_anchor, menu_item},
+        progress::{circular_progress_indicator, linear_progress_indicator},
         surface::surface,
         text::text,
         text_field::{TextFieldDefaults, TextFieldLineLimit, text_field},
@@ -25,6 +27,7 @@ use tessera_components::{
     },
     painter::Painter,
     row::row,
+    spacer::spacer,
 };
 use tessera_foundation::modifier::ModifierExt as _;
 use tessera_ui::modifier::{FocusModifierExt as _, ModifierCapabilityExt as _};
@@ -603,8 +606,92 @@ pub(crate) fn composer(
 enum TerminalUiState {
     Ready,
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    Starting,
+    Starting(WasmBootProgress),
     Unavailable(Option<String>),
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) fn boot_stage_text(progress: &WasmBootProgress) -> String {
+    match progress.stage {
+        WasmBootStage::PreparingStorage => I18N.text("terminal-boot-preparing-storage"),
+        WasmBootStage::DownloadingAssets => {
+            if progress.total_bytes > 0 {
+                let loaded = format!("{:.1}", progress.loaded_bytes as f64 / (1024.0 * 1024.0));
+                let total = format!("{:.1}", progress.total_bytes as f64 / (1024.0 * 1024.0));
+                I18N.format(
+                    "terminal-boot-downloading-bytes",
+                    [("loaded", loaded.into()), ("total", total.into())],
+                )
+            } else {
+                I18N.text("terminal-boot-downloading")
+            }
+        }
+        WasmBootStage::DecompressingImage => I18N.text("terminal-boot-decompressing"),
+        WasmBootStage::StartingVm => {
+            if progress.oom_retry {
+                I18N.format(
+                    "terminal-boot-retrying-memory",
+                    [("memory", progress.memory_mib.into())],
+                )
+            } else {
+                I18N.format(
+                    "terminal-boot-starting-vm",
+                    [("memory", progress.memory_mib.into())],
+                )
+            }
+        }
+        WasmBootStage::BootingKernel => {
+            if progress.first_boot_unpack {
+                I18N.text("terminal-boot-first-unpack")
+            } else {
+                I18N.text("terminal-boot-kernel")
+            }
+        }
+        WasmBootStage::VerifyingRuntime => I18N.text("terminal-boot-verifying"),
+    }
+}
+
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+#[tessera]
+pub(crate) fn terminal_boot_progress_header(progress: WasmBootProgress) {
+    let theme = use_context::<MaterialTheme>().unwrap().get();
+    let stage_text = boot_stage_text(&progress);
+    let title = I18N.text("terminal-mode-starting-title");
+    let fraction = (f32::from(progress.percent) / 100.0).clamp(0.02, 0.99);
+    let pct_text = format!("{}%", progress.percent);
+    column()
+        .modifier(
+            Modifier::new()
+                .fill_max_width()
+                .padding_symmetric(Dp(16.0), Dp(10.0)),
+        )
+        .children(move || {
+            let title_row = title.clone();
+            let pct_row = pct_text.clone();
+            row()
+                .modifier(Modifier::new().fill_max_width())
+                .main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                .cross_axis_alignment(CrossAxisAlignment::Center)
+                .children(move || {
+                    text(title_row.clone())
+                        .style(theme.typography.label_large)
+                        .color(theme.color_scheme.on_surface);
+                    text(pct_row.clone())
+                        .style(theme.typography.label_medium)
+                        .color(theme.color_scheme.primary);
+                });
+            spacer().modifier(Modifier::new().height(Dp(6.0)));
+            linear_progress_indicator()
+                .progress(fraction)
+                .modifier(Modifier::new().fill_max_width().height(Dp(4.0)))
+                .draw_stop_indicator(false)
+                .accessibility_label(title.clone())
+                .accessibility_description(stage_text.clone());
+            spacer().modifier(Modifier::new().height(Dp(6.0)));
+            text(stage_text.clone())
+                .style(theme.typography.body_small)
+                .color(theme.color_scheme.on_surface_variant);
+        });
 }
 
 /// Select the terminal command-review mode for this session.
@@ -634,14 +721,19 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
             }
         }
     });
+    let theme = use_context::<MaterialTheme>().unwrap().get();
     let menu = remember(MenuController::new);
     let anchor = remember(LayoutCoordinates::default);
     let (active, ui_state) = status.get();
     let available = matches!(ui_state, TerminalUiState::Ready);
-    let starting = matches!(ui_state, TerminalUiState::Starting);
+    let starting_progress = match ui_state {
+        TerminalUiState::Starting(progress) => Some(progress),
+        TerminalUiState::Ready | TerminalUiState::Unavailable(_) => None,
+    };
+    let starting = starting_progress.is_some();
     let unavailable_reason = match ui_state {
         TerminalUiState::Unavailable(reason) => reason,
-        TerminalUiState::Ready | TerminalUiState::Starting => None,
+        TerminalUiState::Ready | TerminalUiState::Starting(_) => None,
     };
     let choose =
         CallbackWith::new(
@@ -658,37 +750,47 @@ fn permission_menu(model: Model<ComposerModel>, core: Actor) {
         .window_anchor(anchor)
         .placement(MenuPlacement::AboveStart)
         .anchor_content(move || {
-            icon_button()
-                .standard()
-                .round()
-                .icon(if available || starting {
-                    terminal_mode_icon(active)
-                } else {
-                    tessera_components::md3::material_icons::outlined::WARNING_SVG.into()
-                })
-                .modifier(Modifier::new().on_layout_coordinates(move |c| {
-                    anchor.set_if_changed(c);
-                }))
-                .accessibility_label(I18N.text("terminal-mode-title"))
-                .accessibility_description(I18N.text(if starting {
-                    "terminal-mode-starting"
-                } else if !available {
-                    "terminal-mode-disabled"
-                } else {
-                    match active {
-                        TerminalMode::Automatic => "terminal-mode-auto",
-                        TerminalMode::Confirm => "terminal-mode-confirm",
-                        TerminalMode::FullAccess => "terminal-mode-full",
-                    }
-                }))
-                .on_click(move || menu.with_mut(MenuController::toggle));
+            boxed().alignment(Alignment::Center).children(move || {
+                if let Some(progress) = starting_progress {
+                    let fraction = (f32::from(progress.percent) / 100.0).clamp(0.02, 0.99);
+                    circular_progress_indicator()
+                        .progress(fraction)
+                        .diameter(Dp(40.0))
+                        .stroke_width(Dp(2.5))
+                        .color(theme.color_scheme.primary)
+                        .track_color(theme.color_scheme.surface_container_highest)
+                        .accessibility_label(I18N.text("terminal-mode-starting-title"));
+                }
+                icon_button()
+                    .standard()
+                    .round()
+                    .icon(if available || starting {
+                        terminal_mode_icon(active)
+                    } else {
+                        tessera_components::md3::material_icons::outlined::WARNING_SVG.into()
+                    })
+                    .modifier(Modifier::new().on_layout_coordinates(move |c| {
+                        anchor.set_if_changed(c);
+                    }))
+                    .accessibility_label(I18N.text("terminal-mode-title"))
+                    .accessibility_description(if let Some(progress) = starting_progress {
+                        format!("{} ({}%)", boot_stage_text(&progress), progress.percent)
+                    } else if !available {
+                        I18N.text("terminal-mode-disabled")
+                    } else {
+                        I18N.text(match active {
+                            TerminalMode::Automatic => "terminal-mode-auto",
+                            TerminalMode::Confirm => "terminal-mode-confirm",
+                            TerminalMode::FullAccess => "terminal-mode-full",
+                        })
+                    })
+                    .on_click(move || menu.with_mut(MenuController::toggle));
+            });
         })
         .menu_content(move |scope| {
-            if starting {
-                menu_item()
-                    .menu(scope)
-                    .label(I18N.text("terminal-mode-starting"))
-                    .enabled(false);
+            if let Some(progress) = starting_progress {
+                terminal_boot_progress_header(progress);
+                horizontal_divider();
             } else if !available {
                 menu_item()
                     .menu(scope)
@@ -759,9 +861,9 @@ fn terminal_ui_state(backend: &dl_backend::Backend) -> TerminalUiState {
     #[cfg(target_family = "wasm")]
     {
         match backend.wasm_terminal_state() {
-            Some(dl_backend::WasmGuestState::Booting | dl_backend::WasmGuestState::Probing) => {
-                TerminalUiState::Starting
-            }
+            Some(
+                dl_backend::WasmGuestState::Booting(p) | dl_backend::WasmGuestState::Probing(p),
+            ) => TerminalUiState::Starting(p),
             Some(dl_backend::WasmGuestState::Unavailable(reason)) => {
                 TerminalUiState::Unavailable((!reason.is_empty()).then_some(reason))
             }
@@ -787,5 +889,111 @@ fn restart_terminal() -> anyhow::Result<()> {
     #[cfg(not(target_family = "wasm"))]
     {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(stage: WasmBootStage) -> WasmBootProgress {
+        WasmBootProgress {
+            stage,
+            percent: 42,
+            loaded_bytes: 12 * 1024 * 1024,
+            total_bytes: 30 * 1024 * 1024,
+            memory_mib: 2047,
+            oom_retry: false,
+            first_boot_unpack: false,
+        }
+    }
+
+    #[test]
+    fn boot_stage_text_covers_all_stages() {
+        let prep = boot_stage_text(&sample(WasmBootStage::PreparingStorage));
+        let dl = boot_stage_text(&sample(WasmBootStage::DownloadingAssets));
+        let dl_unknown = boot_stage_text(&WasmBootProgress {
+            total_bytes: 0,
+            ..sample(WasmBootStage::DownloadingAssets)
+        });
+        let decomp = boot_stage_text(&sample(WasmBootStage::DecompressingImage));
+        let vm = boot_stage_text(&sample(WasmBootStage::StartingVm));
+        let vm_retry = boot_stage_text(&WasmBootProgress {
+            memory_mib: 1024,
+            oom_retry: true,
+            ..sample(WasmBootStage::StartingVm)
+        });
+        let kernel = boot_stage_text(&sample(WasmBootStage::BootingKernel));
+        let unpack = boot_stage_text(&WasmBootProgress {
+            first_boot_unpack: true,
+            ..sample(WasmBootStage::BootingKernel)
+        });
+        let verify = boot_stage_text(&sample(WasmBootStage::VerifyingRuntime));
+
+        for s in [
+            &prep,
+            &dl,
+            &dl_unknown,
+            &decomp,
+            &vm,
+            &vm_retry,
+            &kernel,
+            &unpack,
+            &verify,
+        ] {
+            assert!(!s.is_empty());
+        }
+        assert!(
+            dl.contains("12.0") && dl.contains("30.0"),
+            "unexpected: {dl}"
+        );
+        assert_ne!(dl, dl_unknown);
+        assert!(vm.contains("2047"), "unexpected: {vm}");
+        assert!(vm_retry.contains("1024"), "unexpected: {vm_retry}");
+        assert_ne!(vm, vm_retry);
+        assert_ne!(kernel, unpack);
+        assert_ne!(prep, decomp);
+        assert_ne!(decomp, verify);
+    }
+
+    #[cfg(feature = "headless")]
+    mod headless_tests {
+        use super::*;
+        use tessera_components::ComponentsPackage;
+        use tessera_ui::{EntryPoint, headless::HeadlessConfig};
+
+        #[tessera_ui::entry]
+        fn boot_progress_header_entry() -> EntryPoint {
+            EntryPoint::new(|| {
+                tessera_components::md3::theme::material_theme().child(|| {
+                    terminal_boot_progress_header(sample(WasmBootStage::DownloadingAssets));
+                });
+            })
+            .package(ComponentsPackage)
+        }
+
+        #[test]
+        #[ignore = "requires a headless GPU adapter"]
+        fn terminal_boot_progress_header_renders_indicator() {
+            fn progress_indicators(node: &serde_json::Value) -> usize {
+                usize::from(node["accessibility"]["role"] == "ProgressIndicator")
+                    + node["children"]
+                        .as_array()
+                        .map(|children| children.iter().map(progress_indicators).sum::<usize>())
+                        .unwrap_or_default()
+            }
+
+            let mut renderer = boot_progress_header_entry()
+                .into_headless(HeadlessConfig {
+                    width: 420,
+                    height: 160,
+                    scale_factor: 1.0,
+                    ..Default::default()
+                })
+                .unwrap();
+            renderer.render_frames(4);
+            let snapshot = renderer.snapshot();
+            assert_eq!(progress_indicators(&snapshot["root"]), 1);
+        }
     }
 }

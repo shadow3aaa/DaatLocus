@@ -125,6 +125,22 @@ fn wasm_terminal_options() -> dl_backend::WasmTerminalOptions {
             if let Some(s) = get_str(&linux, "dlBashUrl") {
                 opts.dl_bash_url = Some(s);
             }
+            if let Ok(sizes) =
+                js_sys::Reflect::get(&linux, &wasm_bindgen::JsValue::from_str("sizes"))
+                && !sizes.is_null()
+                && !sizes.is_undefined()
+            {
+                for key in js_sys::Object::keys(&js_sys::Object::from(sizes.clone())).iter() {
+                    if let Some(k) = key.as_string()
+                        && let Ok(val) = js_sys::Reflect::get(&sizes, &key)
+                        && let Some(n) = val.as_f64()
+                        && n >= 0.0
+                        && n.is_finite()
+                    {
+                        opts.asset_sizes.insert(k, n as u64);
+                    }
+                }
+            }
         }
     }
     opts

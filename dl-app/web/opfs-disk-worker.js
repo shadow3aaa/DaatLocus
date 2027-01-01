@@ -14,6 +14,7 @@
 "use strict";
 
 const MAGIC_SEED = "DLSD0001";
+const SSD_SCHEMA_VERSION = 2;
 const CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB
 const CHUNK_SHIFT = 21;
 const CHUNK_MASK = CHUNK_BYTES - 1;
@@ -669,6 +670,22 @@ async function runSabLoop() {
 
 let wakeResolver = null;
 
+async function hasAnyLegacyEntry(dirHandle) {
+    if (!dirHandle || typeof dirHandle.entries !== "function") return false;
+    for await (const [name, handle] of dirHandle.entries()) {
+        if (!name || name === "." || name === "..") continue;
+        if (handle.kind === "file") {
+            try {
+                const file = await handle.getFile();
+                if (file.size <= 32 * 1024 * 1024) return true;
+            } catch (_) {}
+        } else if (handle.kind === "directory") {
+            if (await hasAnyLegacyEntry(handle)) return true;
+        }
+    }
+    return false;
+}
+
 self.onmessage = async (event) => {
     const msg = event.data;
     if (!msg || typeof msg.op !== "string") return;
@@ -689,28 +706,31 @@ self.onmessage = async (event) => {
             const disksDir = await rootDir.getDirectoryHandle("disks", { create: true });
             const candidateSsd = await disksDir.getDirectoryHandle("ssd-v1", { create: true });
             const meta = await readMetaJson(candidateSsd);
-            const hasLegacyHome = await (async () => {
+            const isValidExisting = Boolean(
+                meta &&
+                meta.version === SSD_SCHEMA_VERSION &&
+                meta.capacityBytes === SSD_CAPACITY_BYTES &&
+                meta.verified === true
+            );
+            const needsSeed = Boolean(msg.forceReseed) || !isValidExisting;
+            const shouldCheckLegacy = needsSeed || !(meta && meta.legacyMigrated === true);
+            let hasLegacyData = false;
+            if (shouldCheckLegacy) {
                 try {
                     const lh = await rootDir.getDirectoryHandle("linux-home", { create: false });
-                    const entries = await readLegacyTree(lh);
-                    return entries.length > 0;
-                } catch (_) {
-                    return false;
+                    hasLegacyData = await hasAnyLegacyEntry(lh);
+                } catch (_) {}
+                if (!hasLegacyData) {
+                    try {
+                        const ws = await rootDir.getDirectoryHandle("workspaces", { create: false });
+                        hasLegacyData = await hasAnyLegacyEntry(ws);
+                    } catch (_) {}
                 }
-            })();
-            const hasLegacyWs = await (async () => {
-                try {
-                    const ws = await rootDir.getDirectoryHandle("workspaces", { create: false });
-                    const entries = await readLegacyTree(ws);
-                    return entries.length > 0;
-                } catch (_) {
-                    return false;
-                }
-            })();
+            }
             self.postMessage({
                 type: "seed_check",
-                needsSeed: !(meta && meta.version === 1 && meta.capacityBytes === SSD_CAPACITY_BYTES),
-                hasLegacyData: hasLegacyHome || hasLegacyWs,
+                needsSeed,
+                hasLegacyData,
             });
         } catch (err) {
             self.postMessage({
@@ -746,7 +766,13 @@ self.onmessage = async (event) => {
             swapAllocCount = 0;
 
             const meta = await readMetaJson(ssdDir);
-            if (!(meta && meta.version === 1 && meta.capacityBytes === SSD_CAPACITY_BYTES)) {
+            const isValidExisting = Boolean(
+                meta &&
+                meta.version === SSD_SCHEMA_VERSION &&
+                meta.capacityBytes === SSD_CAPACITY_BYTES &&
+                meta.verified === true
+            );
+            if (msg.forceReseed || !isValidExisting) {
                 if (!msg.ssdSeedBuffer) {
                     throw new Error("Missing SSD seed image for first-time initialization");
                 }
@@ -756,9 +782,11 @@ self.onmessage = async (event) => {
                 ssdAllocCount = 0;
                 await applySsdSeed(new Uint8Array(msg.ssdSeedBuffer));
                 await writeMetaJson(ssdDir, {
-                    version: 1,
+                    version: SSD_SCHEMA_VERSION,
                     capacityBytes: SSD_CAPACITY_BYTES,
                     chunkBytes: CHUNK_BYTES,
+                    verified: false,
+                    legacyMigrated: false,
                 });
             } else {
                 await scanAllocatedChunks(0);
@@ -785,6 +813,28 @@ self.onmessage = async (event) => {
         } catch (err) {
             self.postMessage({
                 type: "init_error",
+                error: err && err.message ? err.message : String(err),
+            });
+        }
+        return;
+    }
+
+    if (msg.op === "mark_verified") {
+        try {
+            if (ssdDir) {
+                await writeMetaJson(ssdDir, {
+                    version: SSD_SCHEMA_VERSION,
+                    capacityBytes: SSD_CAPACITY_BYTES,
+                    chunkBytes: CHUNK_BYTES,
+                    verified: true,
+                    legacyMigrated: true,
+                });
+            }
+            self.postMessage({ type: "verified_ack", ok: true });
+        } catch (err) {
+            self.postMessage({
+                type: "verified_ack",
+                ok: false,
                 error: err && err.message ? err.message : String(err),
             });
         }

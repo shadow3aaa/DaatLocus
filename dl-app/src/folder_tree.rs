@@ -79,6 +79,19 @@ fn rel_posix(path: &Path) -> String {
         .join("/")
 }
 
+#[cfg(target_family = "wasm")]
+fn wasm_boot_progress(backend: &dl_backend::Backend) -> Option<dl_backend::WasmBootProgress> {
+    if backend.terminal_available() {
+        return None;
+    }
+    match backend.wasm_terminal_state() {
+        Some(dl_backend::WasmGuestState::Booting(p) | dl_backend::WasmGuestState::Probing(p)) => {
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
 #[tessera]
 pub(crate) fn folder_tree(
     close: Callback,
@@ -142,6 +155,12 @@ fn folder_level(
     let error = remember(|| None::<&'static str>);
     #[cfg(target_family = "wasm")]
     let creating = remember(|| false);
+    #[cfg(target_family = "wasm")]
+    let boot_progress = remember(|| {
+        crate::host::with_backend(|b| Ok(wasm_boot_progress(b)))
+            .ok()
+            .flatten()
+    });
     let parent = path.parent().map(Path::to_path_buf);
     #[cfg(target_os = "android")]
     let guest_path = Path::new("/root").join(&path).display().to_string();
@@ -170,6 +189,27 @@ fn folder_level(
     }
     #[cfg(target_family = "wasm")]
     {
+        let updates = remember(crate::host::conversation_updates);
+        launch_once(async move {
+            let Some((backend, mut updates)) = updates.get() else {
+                return;
+            };
+            loop {
+                let _ = *updates.borrow_and_update();
+                if listing.with(|r| r.is_some()) {
+                    boot_progress.set_if_changed(None);
+                    break;
+                }
+                if let Some(backend) = backend.upgrade()
+                    && let Ok(backend) = backend.lock()
+                {
+                    boot_progress.set_if_changed(wasm_boot_progress(&backend));
+                }
+                if updates.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
         let rel = rel_posix(&path);
         launch_once(async move {
             let future = crate::host::with_backend(|b| b.wasm_list_home_dirs(&rel));
@@ -212,11 +252,28 @@ fn folder_level(
             let list = lazy_column().modifier(Modifier::new().weight(1.0).fill_max_width());
             match listing.get() {
                 None => {
-                    list.item(|| {
-                        linear_progress_indicator()
-                            .modifier(Modifier::new().fill_max_width())
-                            .accessibility_label(I18N.text("drawer-loading"));
-                    });
+                    #[cfg(target_family = "wasm")]
+                    {
+                        if let Some(progress) = boot_progress.get() {
+                            list.item(move || {
+                                crate::composer::terminal_boot_progress_header(progress);
+                            });
+                        } else {
+                            list.item(|| {
+                                linear_progress_indicator()
+                                    .modifier(Modifier::new().fill_max_width())
+                                    .accessibility_label(I18N.text("drawer-loading"));
+                            });
+                        }
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        list.item(|| {
+                            linear_progress_indicator()
+                                .modifier(Modifier::new().fill_max_width())
+                                .accessibility_label(I18N.text("drawer-loading"));
+                        });
+                    }
                 }
                 Some(Ok(dirs)) if dirs.is_empty() => {
                     list.item(|| text(I18N.text("folder-tree-empty")));

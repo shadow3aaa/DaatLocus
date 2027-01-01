@@ -35,7 +35,10 @@
 
 #![cfg(target_family = "wasm")]
 
-use super::{Owner, TerminalOutput, TerminalOutputPage, TerminalStatus};
+use super::{
+    Owner, TerminalOutput, TerminalOutputPage, TerminalStatus, WasmBootProgress, WasmBootStage,
+    wasm_boot_percent,
+};
 use crate::kernel::{Actor, Outcome, Request};
 use crate::time_port::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
@@ -131,6 +134,18 @@ const TAG_WORKSPACE_ACK: u8 = 0x87;
 const TAG_DIRS_ACK: u8 = 0x88;
 const TAG_MKDIR_ACK: u8 = 0x89;
 const TAG_FILE_ACK: u8 = 0x8A;
+const TAG_BOOT_STAGE: u8 = 0x8B;
+
+/// `DL.Terminal.wasmMemoryFallbackTier`
+pub const fn wasm_memory_fallback_tier(current_mib: usize) -> Option<usize> {
+    if current_mib > 1024 {
+        Some(1024)
+    } else if current_mib > WASM_GUEST_MIN_MEMORY_MIB {
+        Some(WASM_GUEST_MIN_MEMORY_MIB)
+    } else {
+        None
+    }
+}
 
 /// `DL.Terminal.wasmAutoTrimDue`
 pub const fn wasm_auto_trim_due(
@@ -232,6 +247,7 @@ pub struct WasmTerminalOptions {
     pub network_enabled: bool,
     pub network_relay_url: Option<String>,
     pub opfs_root_dir: String,
+    pub asset_sizes: BTreeMap<String, u64>,
 }
 
 impl Default for WasmTerminalOptions {
@@ -255,6 +271,7 @@ impl Default for WasmTerminalOptions {
             network_enabled: true,
             network_relay_url: Some(DEFAULT_WASM_NETWORK_RELAY_URL.into()),
             opfs_root_dir: "daat-locus-v1".into(),
+            asset_sizes: BTreeMap::new(),
         }
     }
 }
@@ -262,8 +279,8 @@ impl Default for WasmTerminalOptions {
 /// Observable lifecycle state of the embedded 64-bit `x86_64` Linux VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WasmGuestState {
-    Booting,
-    Probing,
+    Booting(WasmBootProgress),
+    Probing(WasmBootProgress),
     Ready(WasmGuestWitness),
     Unavailable(String),
 }
@@ -701,6 +718,17 @@ enum OutboundWorkerMsg {
     Boot {
         boot_epoch: u64,
         options: WasmTerminalOptions,
+        memory_mib: usize,
+        force_reseed: bool,
+    },
+    RespawnWorker {
+        boot_epoch: u64,
+        options: WasmTerminalOptions,
+        memory_mib: usize,
+        force_reseed: bool,
+    },
+    MarkSsdVerified {
+        boot_epoch: u64,
     },
     GuestFrame {
         boot_epoch: u64,
@@ -820,6 +848,11 @@ struct ArchivedEntry {
 type ReplyWaiter<T> = Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>;
 
 struct SharedVmState {
+    options: WasmTerminalOptions,
+    target_memory_mib: usize,
+    oom_retried: bool,
+    ssd_reseed_attempted: bool,
+    boot_progress: WasmBootProgress,
     boot_epoch: u64,
     ready_flag: Arc<AtomicBool>,
     state: WasmGuestState,
@@ -1013,9 +1046,18 @@ impl Guest {
         let ready_flag = Arc::new(AtomicBool::new(false));
         let isolated = browser_cross_origin_isolated();
 
+        let initial_progress = WasmBootProgress {
+            stage: WasmBootStage::PreparingStorage,
+            percent: wasm_boot_percent(WasmBootStage::PreparingStorage, 0, 100),
+            loaded_bytes: 0,
+            total_bytes: 0,
+            memory_mib: WASM_GUEST_MEMORY_MIB as u32,
+            oom_retry: false,
+            first_boot_unpack: false,
+        };
         let (initial_state, initial_probe, dirty) = if isolated {
             (
-                WasmGuestState::Booting,
+                WasmGuestState::Booting(initial_progress),
                 ProbePhase::AwaitingVmLoad { deadline },
                 false,
             )
@@ -1032,6 +1074,11 @@ impl Guest {
 
         let now = Instant::now();
         let mut shared_state = SharedVmState {
+            options: options.clone(),
+            target_memory_mib: WASM_GUEST_MEMORY_MIB,
+            oom_retried: false,
+            ssd_reseed_attempted: false,
+            boot_progress: initial_progress,
             boot_epoch,
             ready_flag: Arc::clone(&ready_flag),
             state: initial_state,
@@ -1065,6 +1112,8 @@ impl Guest {
             shared_state.outbound.push_back(OutboundWorkerMsg::Boot {
                 boot_epoch,
                 options: options.clone(),
+                memory_mib: WASM_GUEST_MEMORY_MIB,
+                force_reseed: false,
             });
         }
 
@@ -1214,7 +1263,7 @@ impl Guest {
         guard.state_dirty
             || matches!(
                 guard.state,
-                WasmGuestState::Booting | WasmGuestState::Probing
+                WasmGuestState::Booting(_) | WasmGuestState::Probing(_)
             )
     }
 
@@ -2189,6 +2238,45 @@ fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
 // Incoming Worker Event Processing & `WasmGuestAssumptions` Startup Probe
 // ============================================================================
 
+fn update_boot_progress_locked(
+    guard: &mut SharedVmState,
+    probing: bool,
+    mut next: WasmBootProgress,
+) {
+    if !guard.oom_retried
+        && matches!(
+            guard.state,
+            WasmGuestState::Booting(_) | WasmGuestState::Probing(_)
+        )
+        && next.percent < guard.boot_progress.percent
+        && next.stage == guard.boot_progress.stage
+    {
+        next.percent = guard.boot_progress.percent;
+    }
+    let next_state = if probing {
+        WasmGuestState::Probing(next)
+    } else {
+        WasmGuestState::Booting(next)
+    };
+    if guard.state != next_state {
+        guard.boot_progress = next;
+        guard.state = next_state;
+        guard.state_dirty = true;
+    }
+}
+
+fn parse_boot_stage(name: &str) -> Option<WasmBootStage> {
+    match name {
+        "preparing_storage" => Some(WasmBootStage::PreparingStorage),
+        "downloading_assets" => Some(WasmBootStage::DownloadingAssets),
+        "decompressing_image" => Some(WasmBootStage::DecompressingImage),
+        "starting_vm" => Some(WasmBootStage::StartingVm),
+        "booting_kernel" => Some(WasmBootStage::BootingKernel),
+        "verifying_runtime" => Some(WasmBootStage::VerifyingRuntime),
+        _ => None,
+    }
+}
+
 fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, data: &JsValue) {
     let msg_type = js_sys::Reflect::get(data, &JsValue::from_str("type"))
         .ok()
@@ -2209,6 +2297,131 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
         wake_cb = guard.wake.clone();
 
         match msg_type.as_str() {
+            "boot_progress" => {
+                if matches!(
+                    guard.state,
+                    WasmGuestState::Booting(_) | WasmGuestState::Probing(_)
+                ) {
+                    let stage_str = js_sys::Reflect::get(data, &JsValue::from_str("stage"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .unwrap_or_default();
+                    if let Some(raw_stage) = parse_boot_stage(&stage_str) {
+                        let get_u64 = |key: &str| -> u64 {
+                            js_sys::Reflect::get(data, &JsValue::from_str(key))
+                                .ok()
+                                .and_then(|v| v.as_f64())
+                                .filter(|n| *n >= 0.0 && n.is_finite())
+                                .map(|n| n as u64)
+                                .unwrap_or(0)
+                        };
+                        let holding_oom_retry = guard.oom_retried
+                            && matches!(
+                                raw_stage,
+                                WasmBootStage::PreparingStorage
+                                    | WasmBootStage::DownloadingAssets
+                                    | WasmBootStage::DecompressingImage
+                            );
+                        let (stage, done, total, loaded_bytes, total_bytes, memory_mib) =
+                            if holding_oom_retry {
+                                (
+                                    WasmBootStage::StartingVm,
+                                    0,
+                                    100,
+                                    0,
+                                    0,
+                                    guard.target_memory_mib as u64,
+                                )
+                            } else {
+                                (
+                                    raw_stage,
+                                    get_u64("done"),
+                                    get_u64("total"),
+                                    get_u64("loadedBytes"),
+                                    get_u64("totalBytes"),
+                                    get_u64("memoryMiB"),
+                                )
+                            };
+                        let percent = wasm_boot_percent(stage, done, total);
+                        let is_probing = matches!(guard.state, WasmGuestState::Probing(_));
+                        let next = WasmBootProgress {
+                            stage,
+                            percent: percent.max(guard.boot_progress.percent),
+                            loaded_bytes: if holding_oom_retry {
+                                0
+                            } else if loaded_bytes > 0 || stage == WasmBootStage::DownloadingAssets
+                            {
+                                loaded_bytes
+                            } else {
+                                guard.boot_progress.loaded_bytes
+                            },
+                            total_bytes: if holding_oom_retry {
+                                0
+                            } else if total_bytes > 0 || stage == WasmBootStage::DownloadingAssets {
+                                total_bytes
+                            } else {
+                                guard.boot_progress.total_bytes
+                            },
+                            memory_mib: if memory_mib > 0 {
+                                memory_mib as u32
+                            } else {
+                                guard.target_memory_mib as u32
+                            },
+                            oom_retry: guard.oom_retried,
+                            first_boot_unpack: guard.boot_progress.first_boot_unpack
+                                && stage == WasmBootStage::BootingKernel,
+                        };
+                        update_boot_progress_locked(&mut guard, is_probing, next);
+                    }
+                }
+            }
+            "vm_oom_retry" => {
+                let detail = js_sys::Reflect::get(data, &JsValue::from_str("detail"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_else(|| "Out of memory allocating guest RAM".into());
+                if let Some(next_mib) = wasm_memory_fallback_tier(guard.target_memory_mib) {
+                    web_sys::console::warn_1(&JsValue::from_str(&format!(
+                        "[dl-wasm-linux] {} MiB allocation failed ({detail}); respawning with {next_mib} MiB",
+                        guard.target_memory_mib
+                    )));
+                    let new_epoch = guard.boot_epoch.saturating_add(1);
+                    guard.boot_epoch = new_epoch;
+                    guard.target_memory_mib = next_mib;
+                    guard.oom_retried = true;
+                    guard.ssd_backed = false;
+                    guard.guest_control_ready = false;
+                    guard.probe = ProbePhase::AwaitingVmLoad {
+                        deadline: Instant::now() + VM_BOOT_TIMEOUT,
+                    };
+                    let next = WasmBootProgress {
+                        stage: WasmBootStage::StartingVm,
+                        percent: wasm_boot_percent(WasmBootStage::StartingVm, 0, 100),
+                        loaded_bytes: 0,
+                        total_bytes: 0,
+                        memory_mib: next_mib as u32,
+                        oom_retry: true,
+                        first_boot_unpack: false,
+                    };
+                    guard.boot_progress = next;
+                    guard.state = WasmGuestState::Booting(next);
+                    guard.state_dirty = true;
+                    let options = guard.options.clone();
+                    guard.outbound.push_back(OutboundWorkerMsg::RespawnWorker {
+                        boot_epoch: new_epoch,
+                        options,
+                        memory_mib: next_mib,
+                        force_reseed: false,
+                    });
+                } else {
+                    fail_guest_locked(
+                        &mut guard,
+                        format!(
+                            "WASM Linux VM ran out of memory at {WASM_GUEST_MIN_MEMORY_MIB} MiB: {detail}"
+                        ),
+                    );
+                }
+            }
             "vm_loaded" => {
                 if let Ok(stats_val) =
                     js_sys::Reflect::get(data, &JsValue::from_str("storageStats"))
@@ -2237,8 +2450,16 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                                 .unwrap_or(false);
                         let probe_deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
                         let ping_nonce = random_u32_nonzero();
-                        guard.state = WasmGuestState::Probing;
-                        guard.state_dirty = true;
+                        let next = WasmBootProgress {
+                            stage: WasmBootStage::BootingKernel,
+                            percent: wasm_boot_percent(WasmBootStage::BootingKernel, 0, 100),
+                            loaded_bytes: 0,
+                            total_bytes: 0,
+                            memory_mib: guard.target_memory_mib as u32,
+                            oom_retry: guard.oom_retried,
+                            first_boot_unpack: false,
+                        };
+                        update_boot_progress_locked(&mut guard, true, next);
                         guard.probe = ProbePhase::AwaitingPingAck {
                             deadline: probe_deadline,
                             ping_nonce,
@@ -2325,6 +2546,65 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
     // 1. Control & Startup Probe frames (`wire_handle == 0` or `PROBE_WIRE_HANDLE`).
     if wire_handle == 0 {
         match tag {
+            TAG_BOOT_STAGE if !payload.is_empty() => {
+                let sub_pct = payload[0];
+                let unpacking = payload.get(1).copied().unwrap_or(0) != 0;
+                if sub_pct == 0xFF {
+                    if !guard.ssd_reseed_attempted {
+                        web_sys::console::warn_1(&JsValue::from_str(
+                            "[dl-wasm-linux] Guest ext4 mount failed; respawning with forced SSD re-seed",
+                        ));
+                        guard.ssd_reseed_attempted = true;
+                        let new_epoch = guard.boot_epoch.saturating_add(1);
+                        guard.boot_epoch = new_epoch;
+                        guard.ssd_backed = false;
+                        guard.guest_control_ready = false;
+                        guard.probe = ProbePhase::AwaitingVmLoad {
+                            deadline: Instant::now() + VM_BOOT_TIMEOUT,
+                        };
+                        let next = WasmBootProgress {
+                            stage: WasmBootStage::PreparingStorage,
+                            percent: wasm_boot_percent(WasmBootStage::PreparingStorage, 0, 100),
+                            loaded_bytes: 0,
+                            total_bytes: 0,
+                            memory_mib: guard.target_memory_mib as u32,
+                            oom_retry: guard.oom_retried,
+                            first_boot_unpack: false,
+                        };
+                        guard.boot_progress = next;
+                        guard.state = WasmGuestState::Booting(next);
+                        guard.state_dirty = true;
+                        let options = guard.options.clone();
+                        let memory_mib = guard.target_memory_mib;
+                        guard.outbound.push_back(OutboundWorkerMsg::RespawnWorker {
+                            boot_epoch: new_epoch,
+                            options,
+                            memory_mib,
+                            force_reseed: true,
+                        });
+                    } else {
+                        fail_guest_locked(
+                            guard,
+                            "WASM Linux virtual SSD ext4 mount failed after re-initialization",
+                        );
+                    }
+                } else if matches!(guard.probe, ProbePhase::AwaitingPingAck { .. }) {
+                    let next = WasmBootProgress {
+                        stage: WasmBootStage::BootingKernel,
+                        percent: wasm_boot_percent(
+                            WasmBootStage::BootingKernel,
+                            u64::from(sub_pct.min(100)),
+                            100,
+                        ),
+                        loaded_bytes: 0,
+                        total_bytes: 0,
+                        memory_mib: guard.target_memory_mib as u32,
+                        oom_retry: guard.oom_retried,
+                        first_boot_unpack: unpacking,
+                    };
+                    update_boot_progress_locked(guard, true, next);
+                }
+            }
             TAG_READY if payload.len() >= 12 => {
                 let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
                 let uid = read_u32_le(&payload[4..8]).unwrap_or(u32::MAX);
@@ -2344,6 +2624,16 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                         return;
                     }
                     if nonce == 0 {
+                        let next = WasmBootProgress {
+                            stage: WasmBootStage::VerifyingRuntime,
+                            percent: wasm_boot_percent(WasmBootStage::VerifyingRuntime, 10, 100),
+                            loaded_bytes: 0,
+                            total_bytes: 0,
+                            memory_mib: guard.target_memory_mib as u32,
+                            oom_retry: guard.oom_retried,
+                            first_boot_unpack: false,
+                        };
+                        update_boot_progress_locked(guard, true, next);
                         // Cold boot initial announcement: `dl-guestd` owns `/dev/ttyS0` in raw
                         // mode, so send our explicit `TAG_PING` challenge and await its echo.
                         let epoch = guard.boot_epoch;
@@ -2370,6 +2660,20 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                                 nonce: switch_nonce,
                                 probe_nonce,
                             };
+                            let next = WasmBootProgress {
+                                stage: WasmBootStage::VerifyingRuntime,
+                                percent: wasm_boot_percent(
+                                    WasmBootStage::VerifyingRuntime,
+                                    25,
+                                    100,
+                                ),
+                                loaded_bytes: 0,
+                                total_bytes: 0,
+                                memory_mib: guard.target_memory_mib as u32,
+                                oom_retry: guard.oom_retried,
+                                first_boot_unpack: false,
+                            };
+                            update_boot_progress_locked(guard, true, next);
                             guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                                 boot_epoch: epoch,
                                 frame,
@@ -2439,6 +2743,20 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                                     output_buf: Vec::new(),
                                     spawn_acked: false,
                                 };
+                                let next = WasmBootProgress {
+                                    stage: WasmBootStage::VerifyingRuntime,
+                                    percent: wasm_boot_percent(
+                                        WasmBootStage::VerifyingRuntime,
+                                        50,
+                                        100,
+                                    ),
+                                    loaded_bytes: 0,
+                                    total_bytes: 0,
+                                    memory_mib: guard.target_memory_mib as u32,
+                                    oom_retry: guard.oom_retried,
+                                    first_boot_unpack: false,
+                                };
+                                update_boot_progress_locked(guard, true, next);
                                 guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                                     boot_epoch: epoch,
                                     frame,
@@ -2474,6 +2792,16 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                             nonce: trim_nonce,
                             witness,
                         };
+                        let next = WasmBootProgress {
+                            stage: WasmBootStage::VerifyingRuntime,
+                            percent: wasm_boot_percent(WasmBootStage::VerifyingRuntime, 90, 100),
+                            loaded_bytes: 0,
+                            total_bytes: 0,
+                            memory_mib: guard.target_memory_mib as u32,
+                            oom_retry: guard.oom_retried,
+                            first_boot_unpack: false,
+                        };
+                        update_boot_progress_locked(guard, true, next);
                         guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                             boot_epoch: epoch,
                             frame: encode_trim_fs_frame(trim_nonce),
@@ -2507,6 +2835,11 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                             guard.state = WasmGuestState::Ready(witness);
                             guard.ready_flag.store(true, Ordering::Release);
                             guard.state_dirty = true;
+                            guard
+                                .outbound
+                                .push_back(OutboundWorkerMsg::MarkSsdVerified {
+                                    boot_epoch: epoch,
+                                });
                             guard
                                 .outbound
                                 .push_back(OutboundWorkerMsg::FlushAfterTrim { boot_epoch: epoch });
@@ -2642,6 +2975,20 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                                     probe_nonce: nonce_copy,
                                     witness,
                                 };
+                                let next = WasmBootProgress {
+                                    stage: WasmBootStage::VerifyingRuntime,
+                                    percent: wasm_boot_percent(
+                                        WasmBootStage::VerifyingRuntime,
+                                        75,
+                                        100,
+                                    ),
+                                    loaded_bytes: 0,
+                                    total_bytes: 0,
+                                    memory_mib: guard.target_memory_mib as u32,
+                                    oom_retry: guard.oom_retried,
+                                    first_boot_unpack: false,
+                                };
+                                update_boot_progress_locked(guard, true, next);
                                 guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                                     boot_epoch: epoch,
                                     frame,
@@ -2947,6 +3294,96 @@ fn spawn_js_vm_host(
     Ok(())
 }
 
+fn terminate_js_host(hosts: &mut BTreeMap<u64, JsVmHost>, runtime_id: u64) {
+    if let Some(js) = hosts.remove(&runtime_id) {
+        match js.transport {
+            JsVmHostTransport::Iframe { iframe, port1, .. } => {
+                port1.set_onmessage(None);
+                port1.close();
+                iframe.set_onload(None);
+                iframe.set_onerror(None);
+                // Blank & detach the iframe so the browser immediately
+                // destroys all child `em-pthread` Workers and frees
+                // `SharedArrayBuffer` memory.
+                iframe.set_src("about:blank");
+                iframe.remove();
+            }
+            JsVmHostTransport::Worker { worker, .. } => {
+                worker.set_onmessage(None);
+                worker.set_onerror(None);
+                worker.terminate();
+            }
+        }
+    }
+}
+
+fn post_boot_msg(
+    js: &JsVmHost,
+    boot_epoch: u64,
+    options: &WasmTerminalOptions,
+    memory_mib: usize,
+    force_reseed: bool,
+) {
+    let relay = select_wasm_network_relay(
+        options.network_enabled,
+        options.network_relay_url.as_deref(),
+        Some(DEFAULT_WASM_NETWORK_RELAY_URL),
+    );
+    let cfg = js_sys::Object::new();
+    set_opt_str(
+        &cfg,
+        "opfsDiskWorkerUrl",
+        options.opfs_disk_worker_url.as_deref(),
+    );
+    set_str(&cfg, "qemuJsUrl", &options.qemu_js_url);
+    set_str(&cfg, "qemuWasmUrl", &options.qemu_wasm_url);
+    set_opt_str(&cfg, "fzstdUrl", options.fzstd_js_url.as_deref());
+    set_opt_str(&cfg, "biosUrl", options.bios_url.as_deref());
+    set_opt_str(&cfg, "vgaBiosUrl", options.vga_bios_url.as_deref());
+    set_opt_str(&cfg, "kvmVapicUrl", options.kvm_vapic_url.as_deref());
+    set_opt_str(
+        &cfg,
+        "linuxbootDmaUrl",
+        options.linuxboot_dma_url.as_deref(),
+    );
+    set_opt_str(&cfg, "efiVirtioUrl", options.efi_virtio_url.as_deref());
+    set_opt_str(&cfg, "bzimageUrl", options.bzimage_url.as_deref());
+    set_opt_str(&cfg, "initrdUrl", options.initrd_url.as_deref());
+    set_opt_str(&cfg, "ssdSeedUrl", options.ssd_seed_url.as_deref());
+    set_opt_str(&cfg, "dlBashUrl", options.dl_bash_url.as_deref());
+    set_opt_str(&cfg, "networkRelayUrl", relay.as_deref());
+    set_u64(&cfg, "cpuCores", WASM_GUEST_CPU_CORES as u64);
+    set_u64(&cfg, "memoryMiB", memory_mib as u64);
+    set_u64(&cfg, "minMemoryMiB", WASM_GUEST_MIN_MEMORY_MIB as u64);
+    set_u64(&cfg, "swapMiB", WASM_GUEST_SWAP_MIB as u64);
+    let _ = js_sys::Reflect::set(
+        &cfg,
+        &JsValue::from_str("zramEnabled"),
+        &JsValue::from_bool(WASM_GUEST_ZRAM_ENABLED),
+    );
+    let _ = js_sys::Reflect::set(
+        &cfg,
+        &JsValue::from_str("forceReseed"),
+        &JsValue::from_bool(force_reseed),
+    );
+    set_u64(&cfg, "diskGiB", WASM_GUEST_DISK_GIB);
+    set_u64(&cfg, "diskChunkMiB", WASM_GUEST_DISK_CHUNK_MIB);
+    set_str(&cfg, "opfsRootDir", &options.opfs_root_dir);
+    if !options.asset_sizes.is_empty() {
+        let sizes_obj = js_sys::Object::new();
+        for (k, v) in &options.asset_sizes {
+            set_u64(&sizes_obj, k, *v);
+        }
+        let _ = js_sys::Reflect::set(&cfg, &JsValue::from_str("assetSizes"), &sizes_obj);
+    }
+
+    let msg = js_sys::Object::new();
+    set_str(&msg, "op", "boot");
+    set_u64(&msg, "bootEpoch", boot_epoch);
+    let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("config"), &cfg);
+    host_post_message(js, &msg);
+}
+
 fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
     let messages: Vec<OutboundWorkerMsg> = {
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -2956,176 +3393,177 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
         return;
     }
 
-    JS_HOSTS.with(|map| {
-        let mut hosts = map.borrow_mut();
-        for item in messages {
-            match item {
-                OutboundWorkerMsg::Terminate => {
-                    if let Some(js) = hosts.remove(&runtime_id) {
-                        match js.transport {
-                            JsVmHostTransport::Iframe { iframe, port1, .. } => {
-                                port1.set_onmessage(None);
-                                port1.close();
-                                iframe.set_onload(None);
-                                iframe.set_onerror(None);
-                                // Blank & detach the iframe so the browser immediately
-                                // destroys all child `em-pthread` Workers and frees
-                                // `SharedArrayBuffer` memory.
-                                iframe.set_src("about:blank");
-                                iframe.remove();
-                            }
-                            JsVmHostTransport::Worker { worker, .. } => {
-                                worker.set_onmessage(None);
-                                worker.set_onerror(None);
-                                worker.terminate();
-                            }
-                        }
+    for item in messages {
+        match item {
+            OutboundWorkerMsg::Terminate => {
+                JS_HOSTS.with(|map| {
+                    let mut hosts = map.borrow_mut();
+                    terminate_js_host(&mut hosts, runtime_id);
+                });
+                break;
+            }
+            OutboundWorkerMsg::Boot {
+                boot_epoch,
+                options,
+                memory_mib,
+                force_reseed,
+            } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        post_boot_msg(js, boot_epoch, &options, memory_mib, force_reseed);
                     }
-                    break;
-                }
-                OutboundWorkerMsg::Boot {
-                    boot_epoch,
-                    options,
-                } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let relay = select_wasm_network_relay(
-                        options.network_enabled,
-                        options.network_relay_url.as_deref(),
-                        Some(DEFAULT_WASM_NETWORK_RELAY_URL),
-                    );
-                    let cfg = js_sys::Object::new();
-                    set_opt_str(
-                        &cfg,
-                        "opfsDiskWorkerUrl",
-                        options.opfs_disk_worker_url.as_deref(),
-                    );
-                    set_str(&cfg, "qemuJsUrl", &options.qemu_js_url);
-                    set_str(&cfg, "qemuWasmUrl", &options.qemu_wasm_url);
-                    set_opt_str(&cfg, "fzstdUrl", options.fzstd_js_url.as_deref());
-                    set_opt_str(&cfg, "biosUrl", options.bios_url.as_deref());
-                    set_opt_str(&cfg, "vgaBiosUrl", options.vga_bios_url.as_deref());
-                    set_opt_str(&cfg, "kvmVapicUrl", options.kvm_vapic_url.as_deref());
-                    set_opt_str(
-                        &cfg,
-                        "linuxbootDmaUrl",
-                        options.linuxboot_dma_url.as_deref(),
-                    );
-                    set_opt_str(&cfg, "efiVirtioUrl", options.efi_virtio_url.as_deref());
-                    set_opt_str(&cfg, "bzimageUrl", options.bzimage_url.as_deref());
-                    set_opt_str(&cfg, "initrdUrl", options.initrd_url.as_deref());
-                    set_opt_str(&cfg, "ssdSeedUrl", options.ssd_seed_url.as_deref());
-                    set_opt_str(&cfg, "dlBashUrl", options.dl_bash_url.as_deref());
-                    set_opt_str(&cfg, "networkRelayUrl", relay.as_deref());
-                    set_u64(&cfg, "cpuCores", WASM_GUEST_CPU_CORES as u64);
-                    set_u64(&cfg, "memoryMiB", WASM_GUEST_MEMORY_MIB as u64);
-                    set_u64(&cfg, "minMemoryMiB", WASM_GUEST_MIN_MEMORY_MIB as u64);
-                    set_u64(&cfg, "swapMiB", WASM_GUEST_SWAP_MIB as u64);
-                    let _ = js_sys::Reflect::set(
-                        &cfg,
-                        &JsValue::from_str("zramEnabled"),
-                        &JsValue::from_bool(WASM_GUEST_ZRAM_ENABLED),
-                    );
-                    set_u64(&cfg, "diskGiB", WASM_GUEST_DISK_GIB);
-                    set_u64(&cfg, "diskChunkMiB", WASM_GUEST_DISK_CHUNK_MIB);
-                    set_str(&cfg, "opfsRootDir", &options.opfs_root_dir);
-
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "boot");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("config"), &cfg);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::GetStorageStats { boot_epoch } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "get_storage_stats");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::FlushAfterTrim { boot_epoch } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "flush_after_trim");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::ScheduleIdleTrimTick {
-                    boot_epoch,
-                    delay_ms,
-                } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "schedule_idle_trim_ping");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_u64(&msg, "delayMs", delay_ms);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::GuestFrame { boot_epoch, frame } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "guest_frame");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    let arr = js_sys::Uint8Array::from(frame.as_slice());
-                    let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("frame"), &arr);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::PortOpen {
-                    boot_epoch,
-                    token,
-                    commands,
-                } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "port_open");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_str(&msg, "token", &token);
-                    let arr = js_sys::Array::new();
-                    for cmd in commands {
-                        arr.push(&JsValue::from_str(&cmd));
+                });
+            }
+            OutboundWorkerMsg::RespawnWorker {
+                boot_epoch,
+                options,
+                memory_mib,
+                force_reseed,
+            } => {
+                // Drop JS_HOSTS RefMut before spawn_js_vm_host borrows it mutably.
+                JS_HOSTS.with(|map| {
+                    let mut hosts = map.borrow_mut();
+                    terminate_js_host(&mut hosts, runtime_id);
+                });
+                match spawn_js_vm_host(
+                    runtime_id,
+                    &options.vm_host_html_url,
+                    &options.worker_script_url,
+                    Arc::clone(shared),
+                ) {
+                    Ok(()) => {
+                        JS_HOSTS.with(|map| {
+                            let hosts = map.borrow();
+                            if let Some(js) = hosts.get(&runtime_id) {
+                                post_boot_msg(js, boot_epoch, &options, memory_mib, force_reseed);
+                            }
+                        });
                     }
-                    let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("commands"), &arr);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::PortResponse {
-                    boot_epoch,
-                    token,
-                    line,
-                } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "port_response");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_str(&msg, "token", &token);
-                    set_str(&msg, "line", &line);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::PortClose { boot_epoch, token } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "port_close");
-                    set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_str(&msg, "token", &token);
-                    host_post_message(js, &msg);
+                    Err(err) => {
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        fail_guest_locked(&mut guard, err.to_string());
+                        JS_HOSTS.with(|map| {
+                            let mut hosts = map.borrow_mut();
+                            terminate_js_host(&mut hosts, runtime_id);
+                        });
+                        break;
+                    }
                 }
             }
+            OutboundWorkerMsg::MarkSsdVerified { boot_epoch } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "mark_ssd_verified");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::GetStorageStats { boot_epoch } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "get_storage_stats");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::FlushAfterTrim { boot_epoch } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "flush_after_trim");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::ScheduleIdleTrimTick {
+                boot_epoch,
+                delay_ms,
+            } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "schedule_idle_trim_ping");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        set_u64(&msg, "delayMs", delay_ms);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::GuestFrame { boot_epoch, frame } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "guest_frame");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        let arr = js_sys::Uint8Array::from(frame.as_slice());
+                        let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("frame"), &arr);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::PortOpen {
+                boot_epoch,
+                token,
+                commands,
+            } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "port_open");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        set_str(&msg, "token", &token);
+                        let arr = js_sys::Array::new();
+                        for cmd in commands {
+                            arr.push(&JsValue::from_str(&cmd));
+                        }
+                        let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("commands"), &arr);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::PortResponse {
+                boot_epoch,
+                token,
+                line,
+            } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "port_response");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        set_str(&msg, "token", &token);
+                        set_str(&msg, "line", &line);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
+            OutboundWorkerMsg::PortClose { boot_epoch, token } => {
+                JS_HOSTS.with(|map| {
+                    let hosts = map.borrow();
+                    if let Some(js) = hosts.get(&runtime_id) {
+                        let msg = js_sys::Object::new();
+                        set_str(&msg, "op", "port_close");
+                        set_u64(&msg, "bootEpoch", boot_epoch);
+                        set_str(&msg, "token", &token);
+                        host_post_message(js, &msg);
+                    }
+                });
+            }
         }
-    });
+    }
 }
 
 fn set_str(obj: &js_sys::Object, key: &str, value: &str) {

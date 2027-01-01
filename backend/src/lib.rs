@@ -103,7 +103,7 @@ pub use terminal::AndroidTerminalOptions;
 pub use terminal::wasm_linux::{WasmGuestState, WasmGuestWitness, WasmTerminalOptions};
 pub use terminal::{
     TerminalMode, TerminalOptions, TerminalOutput, TerminalOutputPage, TerminalRevision,
-    TerminalStatus,
+    TerminalStatus, WasmBootProgress, WasmBootStage,
 };
 pub use threads::{
     ThreadId, ThreadLink, ThreadMessage, ThreadMessageId, ThreadObject, ThreadPrincipal,

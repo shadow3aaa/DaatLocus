@@ -183,6 +183,7 @@
     <script type="module">
         const baseUrl = new URL("./", document.baseURI);
         const ASSET_VERSIONS = /*__DL_ASSET_VERSIONS__*/ {};
+        const ASSET_SIZES = /*__DL_ASSET_SIZES__*/ {};
         const resolveAsset = (rel) => {
             const url = new URL(rel, baseUrl);
             if (!rel.endsWith("/") && Object.prototype.hasOwnProperty.call(ASSET_VERSIONS, rel)) {
@@ -292,6 +293,17 @@
                 bzimageUrl: resolveAsset("linux/bzImage"),
                 initrdUrl: resolveAsset("linux/initrd.img.zst"),
                 ssdSeedUrl: resolveAsset("linux/ssd-seed.bin.zst"),
+                sizes: Object.freeze({
+                    qemuWasm: ASSET_SIZES["linux/qemu-system-x86_64.wasm"] || 0,
+                    initrd: ASSET_SIZES["linux/initrd.img.zst"] || 0,
+                    bzimage: ASSET_SIZES["linux/bzImage"] || 0,
+                    bios: ASSET_SIZES["linux/bios-256k.bin"] || 0,
+                    vgaBios: ASSET_SIZES["linux/vgabios-stdvga.bin"] || 0,
+                    kvmVapic: ASSET_SIZES["linux/kvmvapic.bin"] || 0,
+                    linuxbootDma: ASSET_SIZES["linux/linuxboot_dma.bin"] || 0,
+                    efiVirtio: ASSET_SIZES["linux/efi-virtio.rom"] || 0,
+                    ssdSeed: ASSET_SIZES["linux/ssd-seed.bin.zst"] || 0,
+                }),
             }),
         });
 

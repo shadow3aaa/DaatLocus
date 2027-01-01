@@ -24,8 +24,11 @@ self.addEventListener("fetch", (event) => {
     }
     if (url.origin !== self.location.origin) return;
 
+    const fetchPromise =
+        request.mode === "navigate" ? fetch(request, { cache: "no-cache" }) : fetch(request);
+
     event.respondWith(
-        fetch(request)
+        fetchPromise
             .then((response) => {
                 if (response.status === 0 || response.type === "opaque") {
                     return response;

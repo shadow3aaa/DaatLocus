@@ -751,6 +751,7 @@ def verify_pages_bundle(require_wasm: bool) -> None:
 
 
 ASSET_VERSION_PLACEHOLDER = "/*__DL_ASSET_VERSIONS__*/ {}"
+ASSET_SIZE_PLACEHOLDER = "/*__DL_ASSET_SIZES__*/ {}"
 VERSIONED_SITE_ASSETS = (
     "coi-sw.js",
     "dl-vm-host.html",
@@ -779,14 +780,24 @@ def stamp_asset_versions() -> None:
         raise RuntimeError(
             f"Missing {ASSET_VERSION_PLACEHOLDER!r} placeholder in {HERE / 'index.html'}"
         )
+    if ASSET_SIZE_PLACEHOLDER not in template:
+        raise RuntimeError(
+            f"Missing {ASSET_SIZE_PLACEHOLDER!r} placeholder in {HERE / 'index.html'}"
+        )
     versions: dict[str, str] = {}
+    sizes: dict[str, int] = {}
     for rel in VERSIONED_SITE_ASSETS:
         candidate = SITE / rel
         if candidate.is_file():
             versions[rel] = sha256(candidate.read_bytes()).hexdigest()[:12]
+            sizes[rel] = candidate.stat().st_size
     stamped = template.replace(
         ASSET_VERSION_PLACEHOLDER,
         json.dumps(versions, sort_keys=True),
+        1,
+    ).replace(
+        ASSET_SIZE_PLACEHOLDER,
+        json.dumps(sizes, sort_keys=True),
         1,
     )
     (SITE / "index.html").write_text(stamped, encoding="utf-8")

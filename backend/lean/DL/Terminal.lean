@@ -247,6 +247,70 @@ theorem wasmGuestLaunchReady (workerBooted : Bool) :
 theorem wasmIsolationRequired (workerBooted : Bool) :
     wasmGuestLaunch false workerBooted = false := rfl
 
+inductive WasmBootStage where
+  | preparingStorage
+  | downloadingAssets
+  | decompressingImage
+  | startingVm
+  | bootingKernel
+  | verifyingRuntime
+  deriving DecidableEq
+
+def wasmBootStageRange : WasmBootStage → Nat × Nat
+  | .preparingStorage => (2, 10)
+  | .downloadingAssets => (10, 55)
+  | .decompressingImage => (55, 65)
+  | .startingVm => (65, 75)
+  | .bootingKernel => (75, 90)
+  | .verifyingRuntime => (90, 99)
+
+def wasmBootPercent (stage : WasmBootStage) (done total : Nat) : Nat :=
+  let (lo, hi) := wasmBootStageRange stage
+  if total = 0 then lo
+  else lo + ((min done total) * (hi - lo)) / total
+
+def wasmMemoryFallbackTier (currentMiB : Nat) : Option Nat :=
+  if currentMiB > 1024 then some 1024
+  else if currentMiB > wasmGuestMinMemoryMiB then some wasmGuestMinMemoryMiB
+  else none
+
+theorem wasmBootPercentInRange (stage : WasmBootStage) (done total : Nat) :
+    (wasmBootStageRange stage).1 ≤ wasmBootPercent stage done total ∧
+    wasmBootPercent stage done total ≤ (wasmBootStageRange stage).2 := by
+  unfold wasmBootPercent
+  by_cases h : total = 0
+  · simp [h]
+    cases stage <;> simp [wasmBootStageRange]
+  · simp only [h, ↓reduceIte]
+    have hmul : min done total * ((wasmBootStageRange stage).2 - (wasmBootStageRange stage).1) ≤
+        total * ((wasmBootStageRange stage).2 - (wasmBootStageRange stage).1) :=
+      Nat.mul_le_mul_right _ (Nat.min_le_right done total)
+    have hdiv : (min done total * ((wasmBootStageRange stage).2 - (wasmBootStageRange stage).1)) / total ≤
+        (wasmBootStageRange stage).2 - (wasmBootStageRange stage).1 :=
+      Nat.div_le_of_le_mul hmul
+    cases stage <;> simp [wasmBootStageRange] at hdiv ⊢ <;> omega
+
+theorem wasmBootPercentBelowComplete (stage : WasmBootStage) (done total : Nat) :
+    wasmBootPercent stage done total < 100 := by
+  have h := (wasmBootPercentInRange stage done total).2
+  cases stage <;> simp [wasmBootStageRange] at h <;> omega
+
+theorem wasmMemoryFallbackDecreases (cur next : Nat) (h : wasmMemoryFallbackTier cur = some next) :
+    wasmGuestMinMemoryMiB ≤ next ∧ next < cur := by
+  unfold wasmMemoryFallbackTier at h
+  split at h
+  · simp only [Option.some.injEq] at h
+    subst h
+    refine ⟨by decide, by omega⟩
+  · split at h
+    · simp only [Option.some.injEq] at h
+      subst h
+      exact ⟨Nat.le_refl _, by omega⟩
+    · cases h
+
+theorem wasmMemoryFallbackStopsAtFloor : wasmMemoryFallbackTier wasmGuestMinMemoryMiB = none := by
+  decide
+
 def selectWasmNetworkRelay (enabled : Bool) (customRelay defaultRelay : Option String) :
     Option String :=
   if !enabled then none
@@ -463,6 +527,13 @@ structure FeatureSpec : Prop where
   wasmNoZramEnabled : wasmGuestZramEnabled = false
   wasmAutoTrimGated : ∀ a w i s, wasmAutoTrimDue false a w i s = false
   wasmAutoTrimRequiresIdle : ∀ b a w i s, a ≠ 0 → wasmAutoTrimDue b a w i s = false
+  wasmBootProgressRange : ∀ stage done total,
+    (wasmBootStageRange stage).1 ≤ wasmBootPercent stage done total ∧
+    wasmBootPercent stage done total ≤ (wasmBootStageRange stage).2
+  wasmBootProgressBelowComplete : ∀ stage done total, wasmBootPercent stage done total < 100
+  wasmMemoryFallbackBounded : ∀ cur next, wasmMemoryFallbackTier cur = some next →
+    wasmGuestMinMemoryMiB ≤ next ∧ next < cur
+  wasmMemoryFallbackFloor : wasmMemoryFallbackTier wasmGuestMinMemoryMiB = none
 
 inductive Stdio where | closed | pipe | terminal
   deriving DecidableEq
@@ -519,7 +590,9 @@ theorem verified (commands : CommandRuntime.FeatureSpec) : FeatureSpec := by
     fun _ _ _ => archiveReadScoped, fun _ _ _ _ => ownerReadScoped,
     fun _ _ => archivePageNoSkip, explicitReadNeverWrites,
     wasmIsolationRequired, disabledNoWasmRelay,
-    wasmMemoryBounds, wasmNoZram, wasmAutoTrimRequiresBoot, wasmAutoTrimIdleOnly⟩
+    wasmMemoryBounds, wasmNoZram, wasmAutoTrimRequiresBoot, wasmAutoTrimIdleOnly,
+    wasmBootPercentInRange, wasmBootPercentBelowComplete,
+    wasmMemoryFallbackDecreases, wasmMemoryFallbackStopsAtFloor⟩
   · intro host
     exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
   · intro who h yes
