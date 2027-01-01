@@ -54,6 +54,33 @@ pub(super) fn run(mut args: Vec<OsString>, posix: bool) -> i32 {
     } else {
         args
     };
+    #[cfg(target_os = "linux")]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) } == 0 {
+            const MIN_STACK: libc::rlim_t = 16 * 1024 * 1024;
+            const TARGET_STACK: libc::rlim_t = 32 * 1024 * 1024;
+            if rlim.rlim_cur < MIN_STACK && rlim.rlim_cur != libc::RLIM_INFINITY {
+                let desired = if rlim.rlim_max == libc::RLIM_INFINITY {
+                    TARGET_STACK
+                } else {
+                    TARGET_STACK.min(rlim.rlim_max)
+                };
+                if desired > rlim.rlim_cur {
+                    rlim.rlim_cur = desired;
+                    if unsafe { libc::setrlimit(libc::RLIMIT_STACK, &rlim) } != 0 {
+                        let _ = unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut rlim) };
+                    }
+                }
+            }
+            if rlim.rlim_cur == libc::RLIM_INFINITY || rlim.rlim_cur >= MIN_STACK {
+                return evaluate(args, posix, tool_port, host_path, pty_child);
+            }
+        }
+    }
     #[cfg(target_pointer_width = "32")]
     const STACK_SIZE: usize = 16 * 1024 * 1024;
     #[cfg(not(target_pointer_width = "32"))]
@@ -130,7 +157,11 @@ fn evaluate(
     invocation.interactive |= interactive;
 
     let mut executor = Executor::new_process_exit();
-    executor.set_external_file_builtins_enabled(false);
+    // DL.CommandRuntime.inProcessFileBuiltins: disabled by default on native hosts;
+    // opt-in via DL_FAST_INPROCESS_BUILTINS=1 in high-fork-cost environments.
+    let fast_file_builtins =
+        env::var_os("DL_FAST_INPROCESS_BUILTINS").is_some_and(|v| !v.is_empty() && v != "0");
+    executor.set_external_file_builtins_enabled(fast_file_builtins);
     // A private mount namespace need not mount procfs. The trusted launcher
     // supplies the absolute argv[0], and nested invocations can use $BASH.
     let image = match env::current_exe().or_else(|error| {

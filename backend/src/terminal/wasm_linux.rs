@@ -1,28 +1,37 @@
-//! Hidden-iframe / Web Worker `qemu-system-x86_64.wasm` Linux terminal runtime (`DL.Terminal` `HostPlatform.wasm`).
+//! Dedicated Web Worker (with hidden-iframe fallback) `qemu-system-x86_64.wasm` Linux
+//! terminal runtime (`DL.Terminal` `HostPlatform.wasm`).
 //!
 //! Formal contract mapping (`backend/lean/DL/Terminal.lean`):
-//! - `wasmGuestArch` (`"x86_64"`), `wasmGuestCpuCores` (`2`), `wasmGuestMemoryMiB` (`512`).
-//! - `wasmWorkspaceMount` (`"/workspace"`): active Session OPFS directory mounted
-//!   into the guest via `virtio-9p` (`cache=none`, symlinked from `/mnt/host9p/workspace`).
-//! - `guestHome` (`"/root"`) and `guestRootId` (`0`): persistent guest home in OPFS
-//!   `linux-home/`, verified for virtual UID/GID `0` before enabling launches.
+//! - `wasmGuestArch` (`"x86_64"`), `wasmGuestCpuCores` (`2`),
+//!   `wasmGuestMemoryMiB` (`2047`), `wasmGuestMinMemoryMiB` (`512`),
+//!   `wasmGuestSwapMiB` (`2048`), `wasmGuestZramEnabled` (`false`),
+//!   `wasmGuestDiskGiB` (`32`), `wasmGuestDiskChunkMiB` (`2`),
+//!   `wasmTrimMinWrittenMiB` (`64`), `wasmTrimIdleSecs` (`30`),
+//!   `wasmTrimCooldownSecs` (`60`), and `wasmAutoTrimDue`.
+//! - `wasmWorkspaceMount` (`"/workspace"`): active Session directory symlinked on
+//!   the persistent 32 GiB sparse OPFS `ext4` virtual SSD (`/dev/vda`).
+//! - `guestHome` (`"/root"`) and `guestRootId` (`0`): persistent guest home on the
+//!   virtual SSD, verified for virtual UID/GID `0` before enabling launches.
 //! - `wasmIsolationReady`, `wasmGuestLaunch`, and `WasmGuestAssumptions` (`isolationWitness`,
 //!   `bootWitness`): `worker_booted` becomes `true` if and only if Cross-Origin Isolation
-//!   is active (`SharedArrayBuffer` available) and the startup probe establishes all four
-//!   conjuncts: `arch_x86_64 && workspace_mounted && shell_responsive && exit_framed`.
+//!   is active (`SharedArrayBuffer` available) and the startup probe establishes all six
+//!   conjuncts: `arch_x86_64 && workspace_mounted && shell_responsive && exit_framed &&
+//!   ssd_mounted && trim_supported`.
 //! - `selectWasmNetworkRelay`: bridges guest `virtio-net-pci` via WISP v1 relay when
 //!   enabled (defaulting to `DEFAULT_WASM_NETWORK_RELAY_URL`) and disables outbound relay
 //!   when `network_enabled == false`.
 //! - `PlatformAssumptions`: 16-handle multiplexed binary framing over `/dev/ttyS0`
 //!   (`dl-guestd`) providing independent anonymous pipes (`tty = false`) and real
 //!   Linux kernel Unix98 PTYs (`tty = true`), immediate `TAG_OUTPUT` relay, cooked
-//!   `n_tty` input acknowledgement, and EOF-before-`TAG_EXIT` draining.
+//!   `n_tty` input acknowledgement, EOF-before-`TAG_EXIT` draining, and zero-fork
+//!   control RPCs (`TAG_TRIM_FS`, `TAG_SWITCH_WORKSPACE`, `TAG_LIST_DIRS`,
+//!   `TAG_MKDIR`, `TAG_READ_FILE`).
 //! - `ArchiveAssumptions` (`noChildAccess`): captured output streams reside strictly
 //!   in host WASM memory (`HostMemorySpool`), unreachable from the guest VM.
 //! - `(generation, core, actor, boot_epoch)` fencing: revoking a handle or rebooting
 //!   the coordinator sends `TAG_KILL` (`kill(-pgid, SIGKILL)`), tears down any launch-scoped
-//!   `/dl-port/<token>`, removes the hidden iframe to terminate all `em-pthread` workers,
-//!   and drops late frames from superseded epochs.
+//!   `/dl-port/<token>`, terminates the Dedicated Worker (or detaches fallback iframe)
+//!   to destroy all `em-pthread` workers, and drops late frames from superseded epochs.
 
 #![cfg(target_family = "wasm")]
 
@@ -55,7 +64,23 @@ pub const WASM_GUEST_ARCH: &str = "x86_64";
 /// `DL.Terminal.wasmGuestCpuCores`
 pub const WASM_GUEST_CPU_CORES: usize = 2;
 /// `DL.Terminal.wasmGuestMemoryMiB`
-pub const WASM_GUEST_MEMORY_MIB: usize = 512;
+pub const WASM_GUEST_MEMORY_MIB: usize = 2047;
+/// `DL.Terminal.wasmGuestMinMemoryMiB`
+pub const WASM_GUEST_MIN_MEMORY_MIB: usize = 512;
+/// `DL.Terminal.wasmGuestSwapMiB`
+pub const WASM_GUEST_SWAP_MIB: usize = 2048;
+/// `DL.Terminal.wasmGuestZramEnabled`
+pub const WASM_GUEST_ZRAM_ENABLED: bool = false;
+/// `DL.Terminal.wasmGuestDiskGiB`
+pub const WASM_GUEST_DISK_GIB: u64 = 32;
+/// `DL.Terminal.wasmGuestDiskChunkMiB`
+pub const WASM_GUEST_DISK_CHUNK_MIB: u64 = 2;
+/// `DL.Terminal.wasmTrimMinWrittenMiB`
+pub const WASM_TRIM_MIN_WRITTEN_MIB: u64 = 64;
+/// `DL.Terminal.wasmTrimIdleSecs`
+pub const WASM_TRIM_IDLE_SECS: u64 = 30;
+/// `DL.Terminal.wasmTrimCooldownSecs`
+pub const WASM_TRIM_COOLDOWN_SECS: u64 = 60;
 /// `DL.Terminal.guestHome`
 pub const GUEST_HOME: &str = "/root";
 /// `DL.Terminal.guestRootId`
@@ -89,6 +114,11 @@ const TAG_WRITE_STDIN: u8 = 0x02;
 const TAG_KILL: u8 = 0x03;
 const TAG_SYNC_FS: u8 = 0x04;
 const TAG_PING: u8 = 0x05;
+const TAG_TRIM_FS: u8 = 0x06;
+const TAG_SWITCH_WORKSPACE: u8 = 0x07;
+const TAG_LIST_DIRS: u8 = 0x08;
+const TAG_MKDIR: u8 = 0x09;
+const TAG_READ_FILE: u8 = 0x0A;
 
 const TAG_READY: u8 = 0x80;
 const TAG_SPAWN_ACK: u8 = 0x81;
@@ -96,6 +126,26 @@ const TAG_INPUT_ACK: u8 = 0x82;
 const TAG_OUTPUT: u8 = 0x83;
 const TAG_EXIT: u8 = 0x84;
 const TAG_SYNC_ACK: u8 = 0x85;
+const TAG_TRIM_ACK: u8 = 0x86;
+const TAG_WORKSPACE_ACK: u8 = 0x87;
+const TAG_DIRS_ACK: u8 = 0x88;
+const TAG_MKDIR_ACK: u8 = 0x89;
+const TAG_FILE_ACK: u8 = 0x8A;
+
+/// `DL.Terminal.wasmAutoTrimDue`
+pub const fn wasm_auto_trim_due(
+    booted: bool,
+    active_handles: usize,
+    written_mib: u64,
+    idle_secs: u64,
+    since_last_trim_secs: u64,
+) -> bool {
+    booted
+        && active_handles == 0
+        && written_mib >= WASM_TRIM_MIN_WRITTEN_MIB
+        && idle_secs >= WASM_TRIM_IDLE_SECS
+        && since_last_trim_secs >= WASM_TRIM_COOLDOWN_SECS
+}
 
 /// `DL.Terminal.wasmIsolationReady`
 pub const fn wasm_isolation_ready(cross_origin_isolated: bool) -> bool {
@@ -137,13 +187,20 @@ pub struct WasmGuestWitness {
     pub workspace_mounted: bool,
     pub shell_responsive: bool,
     pub exit_framed: bool,
+    pub ssd_mounted: bool,
+    pub trim_supported: bool,
 }
 
 impl WasmGuestWitness {
-    /// `WasmGuestAssumptions.bootWitness`: all 4 conjuncts must hold before
+    /// `WasmGuestAssumptions.bootWitness`: all 6 conjuncts must hold before
     /// `worker_booted` may claim `true`.
     pub const fn verified(&self) -> bool {
-        self.arch_x86_64 && self.workspace_mounted && self.shell_responsive && self.exit_framed
+        self.arch_x86_64
+            && self.workspace_mounted
+            && self.shell_responsive
+            && self.exit_framed
+            && self.ssd_mounted
+            && self.trim_supported
     }
 }
 
@@ -159,6 +216,7 @@ pub enum GuestExit {
 pub struct WasmTerminalOptions {
     pub vm_host_html_url: String,
     pub worker_script_url: String,
+    pub opfs_disk_worker_url: Option<String>,
     pub qemu_js_url: String,
     pub qemu_wasm_url: String,
     pub fzstd_js_url: Option<String>,
@@ -169,6 +227,7 @@ pub struct WasmTerminalOptions {
     pub efi_virtio_url: Option<String>,
     pub bzimage_url: Option<String>,
     pub initrd_url: Option<String>,
+    pub ssd_seed_url: Option<String>,
     pub dl_bash_url: Option<String>,
     pub network_enabled: bool,
     pub network_relay_url: Option<String>,
@@ -180,6 +239,7 @@ impl Default for WasmTerminalOptions {
         Self {
             vm_host_html_url: "./dl-vm-host.html".into(),
             worker_script_url: "./dl-vm-worker.js".into(),
+            opfs_disk_worker_url: Some("./opfs-disk-worker.js".into()),
             qemu_js_url: "./linux/qemu-x86_64.js".into(),
             qemu_wasm_url: "./linux/qemu-system-x86_64.wasm".into(),
             fzstd_js_url: Some("./linux/fzstd.js".into()),
@@ -190,6 +250,7 @@ impl Default for WasmTerminalOptions {
             efi_virtio_url: Some("./linux/efi-virtio.rom".into()),
             bzimage_url: Some("./linux/bzImage".into()),
             initrd_url: Some("./linux/initrd.img.zst".into()),
+            ssd_seed_url: Some("./linux/ssd-seed.bin.zst".into()),
             dl_bash_url: None,
             network_enabled: true,
             network_relay_url: Some(DEFAULT_WASM_NETWORK_RELAY_URL.into()),
@@ -505,6 +566,47 @@ fn encode_ping_frame(nonce: u32) -> Vec<u8> {
     build_frame(TAG_PING, 0, &nonce.to_le_bytes())
 }
 
+fn encode_trim_fs_frame(nonce: u32) -> Vec<u8> {
+    build_frame(TAG_TRIM_FS, 0, &nonce.to_le_bytes())
+}
+
+fn encode_nonce_str_frame(tag: u8, nonce: u32, text: &str) -> Result<Vec<u8>> {
+    ensure!(
+        text.len() <= u16::MAX as usize && text.len() <= 768,
+        "Control frame path exceeds guest limit"
+    );
+    let mut payload = Vec::with_capacity(6 + text.len());
+    payload.extend_from_slice(&nonce.to_le_bytes());
+    payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+    payload.extend_from_slice(text.as_bytes());
+    Ok(build_frame(tag, 0, &payload))
+}
+
+fn encode_switch_workspace_frame(nonce: u32, spec: &str) -> Result<Vec<u8>> {
+    encode_nonce_str_frame(TAG_SWITCH_WORKSPACE, nonce, spec)
+}
+
+fn encode_list_dirs_frame(nonce: u32, rel: &str) -> Result<Vec<u8>> {
+    encode_nonce_str_frame(TAG_LIST_DIRS, nonce, rel)
+}
+
+fn encode_mkdir_frame(nonce: u32, rel: &str) -> Result<Vec<u8>> {
+    encode_nonce_str_frame(TAG_MKDIR, nonce, rel)
+}
+
+fn encode_read_file_frame(nonce: u32, drop_caches: bool, path: &str) -> Result<Vec<u8>> {
+    ensure!(
+        path.len() <= u16::MAX as usize && path.len() <= 768,
+        "Read path exceeds guest limit"
+    );
+    let mut payload = Vec::with_capacity(7 + path.len());
+    payload.extend_from_slice(&nonce.to_le_bytes());
+    payload.push(u8::from(drop_caches));
+    payload.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    payload.extend_from_slice(path.as_bytes());
+    Ok(build_frame(TAG_READ_FILE, 0, &payload))
+}
+
 fn read_u32_le(bytes: &[u8]) -> Option<u32> {
     let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
@@ -513,6 +615,49 @@ fn read_u32_le(bytes: &[u8]) -> Option<u32> {
 fn read_i32_le(bytes: &[u8]) -> Option<i32> {
     let arr: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
     Some(i32::from_le_bytes(arr))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StorageStats {
+    capacity_bytes: u64,
+    allocated_bytes: u64,
+    swap_capacity_bytes: u64,
+    swap_allocated_bytes: u64,
+    written_since_trim_mib: u64,
+    total_trim_reclaimed_bytes: u64,
+    total_flushed_bytes: u64,
+    memory_mib: u64,
+}
+
+impl StorageStats {
+    fn from_js(val: &JsValue) -> Option<Self> {
+        if val.is_null() || val.is_undefined() {
+            return None;
+        }
+        let get_u64 = |key: &str| -> u64 {
+            js_sys::Reflect::get(val, &JsValue::from_str(key))
+                .ok()
+                .and_then(|v| v.as_f64())
+                .filter(|n| *n >= 0.0 && n.is_finite())
+                .map(|n| n as u64)
+                .unwrap_or(0)
+        };
+        Some(Self {
+            capacity_bytes: get_u64("capacityBytes"),
+            allocated_bytes: get_u64("allocatedBytes"),
+            swap_capacity_bytes: get_u64("swapCapacityBytes"),
+            swap_allocated_bytes: get_u64("swapAllocatedBytes"),
+            written_since_trim_mib: get_u64("writtenSinceTrimMiB"),
+            total_trim_reclaimed_bytes: get_u64("totalTrimReclaimedBytes"),
+            total_flushed_bytes: get_u64("totalFlushedBytes"),
+            memory_mib: get_u64("memoryMiB"),
+        })
+    }
+}
+
+enum PendingHomeRpc {
+    List { nonce: u32, rel_path: String },
+    Mkdir { nonce: u32, rel_path: String },
 }
 
 // ============================================================================
@@ -552,49 +697,24 @@ impl<T> std::future::Future for WasmReplyFuture<T> {
     }
 }
 
-fn resolve_waiter<T>(
-    waiter: Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>,
-    result: Result<T>,
-) {
-    let waker = {
-        let mut guard = waiter.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0 = Some(result);
-        guard.1.take()
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
-}
-
 enum OutboundWorkerMsg {
     Boot {
         boot_epoch: u64,
         options: WasmTerminalOptions,
     },
-    SwitchWorkspace {
-        boot_epoch: u64,
-        req_id: u64,
-        workspace_dir: String,
-    },
-    ReadWorkspaceFile {
-        boot_epoch: u64,
-        req_id: u64,
-        workspace_dir: String,
-        rel_path: String,
-    },
-    ListHomeDirs {
-        req_id: u64,
-        rel_path: String,
-        opfs_root_dir: String,
-    },
-    CreateHomeDir {
-        req_id: u64,
-        rel_path: String,
-        opfs_root_dir: String,
-    },
     GuestFrame {
         boot_epoch: u64,
         frame: Vec<u8>,
+    },
+    GetStorageStats {
+        boot_epoch: u64,
+    },
+    FlushAfterTrim {
+        boot_epoch: u64,
+    },
+    ScheduleIdleTrimTick {
+        boot_epoch: u64,
+        delay_ms: u64,
     },
     PortOpen {
         boot_epoch: u64,
@@ -623,7 +743,7 @@ enum ProbePhase {
     },
     SwitchingProbeWorkspace {
         deadline: Instant,
-        req_id: u64,
+        nonce: u32,
         probe_nonce: String,
     },
     RunningProbeCommand {
@@ -634,8 +754,13 @@ enum ProbePhase {
     },
     VerifyingOpfsRoundTrip {
         deadline: Instant,
-        req_id: u64,
+        nonce: u32,
         probe_nonce: String,
+        witness: WasmGuestWitness,
+    },
+    VerifyingTrim {
+        deadline: Instant,
+        nonce: u32,
         witness: WasmGuestWitness,
     },
     Settled,
@@ -695,26 +820,42 @@ struct ArchivedEntry {
 type ReplyWaiter<T> = Arc<Mutex<(Option<Result<T>>, Option<std::task::Waker>)>>;
 
 struct SharedVmState {
-    options: WasmTerminalOptions,
     boot_epoch: u64,
     ready_flag: Arc<AtomicBool>,
     state: WasmGuestState,
     probe: ProbePhase,
     state_dirty: bool,
-    next_req_id: u64,
+    ssd_backed: bool,
+    guest_control_ready: bool,
+    storage_stats: StorageStats,
+    next_control_nonce: u32,
     next_wire_handle: u32,
     next_serial: u64,
     active_workspace: Option<String>,
+    last_activity_at: Instant,
+    last_trim_at: Instant,
+    trim_in_progress: bool,
+    pending_auto_trim_nonce: Option<u32>,
+    idle_trim_timer_armed: bool,
     spool: HostMemorySpool,
     handles: BTreeMap<String, LiveHandleEntry>,
     wire_to_session: BTreeMap<(u64, u32), String>,
     archives: BTreeMap<String, ArchivedEntry>,
     tool_ports: BTreeMap<(u64, String), mpsc::Sender<String>>,
-    home_list_waiters: BTreeMap<u64, ReplyWaiter<Vec<String>>>,
-    home_mkdir_waiters: BTreeMap<u64, ReplyWaiter<()>>,
+    home_list_waiters: BTreeMap<u32, ReplyWaiter<Vec<String>>>,
+    home_mkdir_waiters: BTreeMap<u32, ReplyWaiter<()>>,
+    pending_home_rpcs: VecDeque<PendingHomeRpc>,
     deferred_wakers: Vec<std::task::Waker>,
     outbound: VecDeque<OutboundWorkerMsg>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl SharedVmState {
+    fn alloc_control_nonce(&mut self) -> u32 {
+        let nonce = self.next_control_nonce;
+        self.next_control_nonce = nonce.wrapping_add(1).max(1);
+        nonce
+    }
 }
 
 enum JsVmHostTransport {
@@ -889,17 +1030,25 @@ impl Guest {
             )
         };
 
+        let now = Instant::now();
         let mut shared_state = SharedVmState {
-            options: options.clone(),
             boot_epoch,
             ready_flag: Arc::clone(&ready_flag),
             state: initial_state,
             probe: initial_probe,
             state_dirty: dirty,
-            next_req_id: 1,
+            ssd_backed: false,
+            guest_control_ready: false,
+            storage_stats: StorageStats::default(),
+            next_control_nonce: 1,
             next_wire_handle: FIRST_USER_WIRE_HANDLE,
             next_serial: 0,
             active_workspace: None,
+            last_activity_at: now,
+            last_trim_at: now,
+            trim_in_progress: false,
+            pending_auto_trim_nonce: None,
+            idle_trim_timer_armed: false,
             spool: HostMemorySpool::default(),
             handles: BTreeMap::new(),
             wire_to_session: BTreeMap::new(),
@@ -907,6 +1056,7 @@ impl Guest {
             tool_ports: BTreeMap::new(),
             home_list_waiters: BTreeMap::new(),
             home_mkdir_waiters: BTreeMap::new(),
+            pending_home_rpcs: VecDeque::new(),
             deferred_wakers: Vec::new(),
             outbound: VecDeque::new(),
             wake: None,
@@ -934,7 +1084,7 @@ impl Guest {
         })
     }
 
-    /// List subdirectories under `/root/<rel_path>` inside the Linux VM (or OPFS `linux-home/`).
+    /// List subdirectories under `/root/<rel_path>` inside the Linux VM via `dl-guestd`.
     pub fn list_home_dirs(&self, rel_path: &str) -> WasmReplyFuture<Vec<String>> {
         let Ok(clean) = normalize_home_subpath(rel_path, false) else {
             return WasmReplyFuture::failed(anyhow::anyhow!("Invalid guest directory"));
@@ -943,23 +1093,52 @@ impl Guest {
             return WasmReplyFuture::failed(anyhow::anyhow!("WASM Linux VM host is unavailable"));
         }
         let (future, waiter) = WasmReplyFuture::pending();
-        {
+        let should_flush = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.next_req_id += 1;
-            let req_id = guard.next_req_id;
-            let opfs_root_dir = guard.options.opfs_root_dir.clone();
-            guard.home_list_waiters.insert(req_id, waiter);
-            guard.outbound.push_back(OutboundWorkerMsg::ListHomeDirs {
-                req_id,
-                rel_path: clean,
-                opfs_root_dir,
-            });
+            if let WasmGuestState::Unavailable(ref reason) = guard.state {
+                return WasmReplyFuture::failed(anyhow::anyhow!("{reason}"));
+            }
+            let nonce = guard.alloc_control_nonce();
+            guard.home_list_waiters.insert(nonce, waiter);
+            if guard.guest_control_ready {
+                let epoch = guard.boot_epoch;
+                match encode_list_dirs_frame(nonce, &clean) {
+                    Ok(frame) => {
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame,
+                        });
+                        true
+                    }
+                    Err(err) => {
+                        if let Some(w) = guard.home_list_waiters.remove(&nonce) {
+                            stash_failed_waiter(w, err, &mut guard.deferred_wakers);
+                        }
+                        false
+                    }
+                }
+            } else {
+                guard.pending_home_rpcs.push_back(PendingHomeRpc::List {
+                    nonce,
+                    rel_path: clean,
+                });
+                false
+            }
+        };
+        if should_flush {
+            flush_outbound(self.runtime_id, &self.shared);
         }
-        flush_outbound(self.runtime_id, &self.shared);
+        let wakers = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.deferred_wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
         future
     }
 
-    /// Create a directory at `/root/<rel_path>` inside the Linux VM (and persist to OPFS `linux-home/`).
+    /// Create a directory at `/root/<rel_path>` inside the Linux VM via `dl-guestd`.
     pub fn create_home_dir(&self, rel_path: &str) -> WasmReplyFuture<()> {
         let Ok(clean) = normalize_home_subpath(rel_path, true) else {
             return WasmReplyFuture::failed(anyhow::anyhow!("Invalid directory name"));
@@ -968,19 +1147,48 @@ impl Guest {
             return WasmReplyFuture::failed(anyhow::anyhow!("WASM Linux VM host is unavailable"));
         }
         let (future, waiter) = WasmReplyFuture::pending();
-        {
+        let should_flush = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            guard.next_req_id += 1;
-            let req_id = guard.next_req_id;
-            let opfs_root_dir = guard.options.opfs_root_dir.clone();
-            guard.home_mkdir_waiters.insert(req_id, waiter);
-            guard.outbound.push_back(OutboundWorkerMsg::CreateHomeDir {
-                req_id,
-                rel_path: clean,
-                opfs_root_dir,
-            });
+            if let WasmGuestState::Unavailable(ref reason) = guard.state {
+                return WasmReplyFuture::failed(anyhow::anyhow!("{reason}"));
+            }
+            let nonce = guard.alloc_control_nonce();
+            guard.home_mkdir_waiters.insert(nonce, waiter);
+            if guard.guest_control_ready {
+                let epoch = guard.boot_epoch;
+                match encode_mkdir_frame(nonce, &clean) {
+                    Ok(frame) => {
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame,
+                        });
+                        true
+                    }
+                    Err(err) => {
+                        if let Some(w) = guard.home_mkdir_waiters.remove(&nonce) {
+                            stash_failed_waiter(w, err, &mut guard.deferred_wakers);
+                        }
+                        false
+                    }
+                }
+            } else {
+                guard.pending_home_rpcs.push_back(PendingHomeRpc::Mkdir {
+                    nonce,
+                    rel_path: clean,
+                });
+                false
+            }
+        };
+        if should_flush {
+            flush_outbound(self.runtime_id, &self.shared);
         }
-        flush_outbound(self.runtime_id, &self.shared);
+        let wakers = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.deferred_wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
         future
     }
 
@@ -993,7 +1201,7 @@ impl Guest {
     }
 
     /// `DL.Terminal.wasmGuestLaunch`: returns `true` iff Cross-Origin Isolation is active
-    /// and the VM booted and passed all four `WasmGuestAssumptions` startup probe checks.
+    /// and the VM booted and passed all six `WasmGuestAssumptions` startup probe checks.
     pub fn ready(&self) -> bool {
         wasm_guest_launch(
             browser_cross_origin_isolated(),
@@ -1018,9 +1226,9 @@ impl Guest {
             .clone()
     }
 
-    /// Poll startup probe timeout & drain dirty transition bit (`Host::poll_probe`).
+    /// Poll startup probe timeout, check automatic idle TRIM, and drain dirty transition bit (`Host::poll_probe`).
     pub fn poll_probe(&self) -> bool {
-        let mut terminate = false;
+        let mut should_flush = false;
         let mut wakers = Vec::new();
         let changed = {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1029,9 +1237,8 @@ impl Guest {
                 | ProbePhase::AwaitingPingAck { deadline, .. }
                 | ProbePhase::SwitchingProbeWorkspace { deadline, .. }
                 | ProbePhase::RunningProbeCommand { deadline, .. }
-                | ProbePhase::VerifyingOpfsRoundTrip { deadline, .. } => {
-                    Instant::now() >= *deadline
-                }
+                | ProbePhase::VerifyingOpfsRoundTrip { deadline, .. }
+                | ProbePhase::VerifyingTrim { deadline, .. } => Instant::now() >= *deadline,
                 ProbePhase::Settled => false,
             };
             if timed_out {
@@ -1040,11 +1247,13 @@ impl Guest {
                     "WASM Linux VM startup probe timed out before reaching a verified shell",
                 );
                 wakers = std::mem::take(&mut guard.deferred_wakers);
-                terminate = true;
+                should_flush = true;
+            } else if maybe_trigger_or_schedule_auto_trim_locked(&mut guard) {
+                should_flush = true;
             }
             std::mem::replace(&mut guard.state_dirty, false)
         };
-        if terminate {
+        if should_flush {
             flush_outbound(self.runtime_id, &self.shared);
         }
         for waker in wakers {
@@ -1178,6 +1387,7 @@ impl Guest {
             ("HOME".to_owned(), GUEST_HOME.to_owned()),
             ("TMPDIR".to_owned(), "/tmp".to_owned()),
             ("TERM".to_owned(), "xterm-256color".to_owned()),
+            ("DL_FAST_INPROCESS_BUILTINS".to_owned(), "1".to_owned()),
         ];
 
         if let Some(port) = tool_port {
@@ -1233,23 +1443,20 @@ impl Guest {
 
             let boot_epoch = guard.boot_epoch;
             if guard.active_workspace.as_deref() != Some(workspace_spec.as_str()) {
-                // Switching `/workspace` mount in the shared guest fences any
+                // Switching `/workspace` symlink in the shared guest fences any
                 // still-live handles that were bound to the prior workspace directory.
                 fence_locked(&mut guard, |_, _, ws| ws == workspace_spec);
-                guard.next_req_id += 1;
-                let req_id = guard.next_req_id;
+                let switch_nonce = guard.alloc_control_nonce();
+                let switch_frame = encode_switch_workspace_frame(switch_nonce, &workspace_spec)?;
                 guard.active_workspace = Some(workspace_spec.clone());
                 guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
                     boot_epoch,
-                    frame: encode_sync_fs_frame(req_id as u32),
+                    frame: encode_sync_fs_frame(switch_nonce),
                 });
-                guard
-                    .outbound
-                    .push_back(OutboundWorkerMsg::SwitchWorkspace {
-                        boot_epoch,
-                        req_id,
-                        workspace_dir: workspace_spec.clone(),
-                    });
+                guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                    boot_epoch,
+                    frame: switch_frame,
+                });
             }
 
             let wire_handle_id = guard.next_wire_handle;
@@ -1271,6 +1478,7 @@ impl Guest {
                 boot_epoch,
                 frame: spawn_frame,
             });
+            guard.last_activity_at = Instant::now();
 
             let log = Arc::new(Mutex::new(HandleLog::new(guard.spool.clone())));
             guard.archives.insert(
@@ -1643,6 +1851,120 @@ fn deadline_from_ms(ms: Option<u64>) -> Instant {
     Instant::now() + Duration::from_millis(ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS))
 }
 
+fn active_live_handle_count_locked(guard: &SharedVmState) -> usize {
+    guard
+        .handles
+        .values()
+        .filter(|entry| {
+            !entry.revoked
+                && !entry
+                    .log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finished()
+        })
+        .count()
+}
+
+fn note_guest_activity_idle_check_locked(guard: &mut SharedVmState) {
+    guard.last_activity_at = Instant::now();
+    let booted = matches!(&guard.state, WasmGuestState::Ready(w) if w.verified());
+    if booted && !guard.trim_in_progress && active_live_handle_count_locked(guard) == 0 {
+        let epoch = guard.boot_epoch;
+        guard
+            .outbound
+            .push_back(OutboundWorkerMsg::GetStorageStats { boot_epoch: epoch });
+    }
+}
+
+fn maybe_trigger_or_schedule_auto_trim_locked(guard: &mut SharedVmState) -> bool {
+    let booted = matches!(&guard.state, WasmGuestState::Ready(w) if w.verified());
+    if !booted || guard.trim_in_progress {
+        return false;
+    }
+    let active_handles = active_live_handle_count_locked(guard);
+    if active_handles != 0 {
+        return false;
+    }
+    let now = Instant::now();
+    let idle_secs = now
+        .saturating_duration_since(guard.last_activity_at)
+        .as_secs();
+    let since_last_trim_secs = now.saturating_duration_since(guard.last_trim_at).as_secs();
+    let written_mib = guard.storage_stats.written_since_trim_mib;
+    if wasm_auto_trim_due(
+        booted,
+        active_handles,
+        written_mib,
+        idle_secs,
+        since_last_trim_secs,
+    ) {
+        let nonce = guard.alloc_control_nonce();
+        let epoch = guard.boot_epoch;
+        guard.trim_in_progress = true;
+        guard.pending_auto_trim_nonce = Some(nonce);
+        guard.idle_trim_timer_armed = false;
+        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+            boot_epoch: epoch,
+            frame: encode_trim_fs_frame(nonce),
+        });
+        return true;
+    }
+    if written_mib >= WASM_TRIM_MIN_WRITTEN_MIB && !guard.idle_trim_timer_armed {
+        let wait_idle = WASM_TRIM_IDLE_SECS.saturating_sub(idle_secs);
+        let wait_cool = WASM_TRIM_COOLDOWN_SECS.saturating_sub(since_last_trim_secs);
+        let wait_secs = wait_idle.max(wait_cool).max(1);
+        let epoch = guard.boot_epoch;
+        guard.idle_trim_timer_armed = true;
+        guard
+            .outbound
+            .push_back(OutboundWorkerMsg::ScheduleIdleTrimTick {
+                boot_epoch: epoch,
+                delay_ms: wait_secs.saturating_mul(1000).saturating_add(250),
+            });
+        return true;
+    }
+    false
+}
+
+fn flush_pending_home_rpcs_locked(guard: &mut SharedVmState) {
+    let epoch = guard.boot_epoch;
+    let pending = std::mem::take(&mut guard.pending_home_rpcs);
+    for req in pending {
+        match req {
+            PendingHomeRpc::List { nonce, rel_path } => {
+                match encode_list_dirs_frame(nonce, &rel_path) {
+                    Ok(frame) => {
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame,
+                        });
+                    }
+                    Err(err) => {
+                        if let Some(waiter) = guard.home_list_waiters.remove(&nonce) {
+                            stash_failed_waiter(waiter, err, &mut guard.deferred_wakers);
+                        }
+                    }
+                }
+            }
+            PendingHomeRpc::Mkdir { nonce, rel_path } => match encode_mkdir_frame(nonce, &rel_path)
+            {
+                Ok(frame) => {
+                    guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                        boot_epoch: epoch,
+                        frame,
+                    });
+                }
+                Err(err) => {
+                    if let Some(waiter) = guard.home_mkdir_waiters.remove(&nonce) {
+                        stash_failed_waiter(waiter, err, &mut guard.deferred_wakers);
+                    }
+                }
+            },
+        }
+    }
+}
+
 fn revoke_and_prune_locked(guard: &mut SharedVmState, revoked_targets: &[(String, HandleFence)]) {
     let current_epoch = guard.boot_epoch;
     let mut kill_frames = Vec::new();
@@ -1680,11 +2002,15 @@ fn revoke_and_prune_locked(guard: &mut SharedVmState, revoked_targets: &[(String
             token,
         });
     }
+    let revoked_any = !kill_frames.is_empty();
     for frame in kill_frames {
         guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
             boot_epoch: current_epoch,
             frame,
         });
+    }
+    if revoked_any {
+        note_guest_activity_idle_check_locked(guard);
     }
 }
 
@@ -1791,16 +2117,24 @@ pub(crate) fn validate_workspace_spec(raw: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn stash_waiter_result<T>(
+    waiter: ReplyWaiter<T>,
+    result: Result<T>,
+    deferred_wakers: &mut Vec<std::task::Waker>,
+) {
+    let mut slot = waiter.lock().unwrap_or_else(|e| e.into_inner());
+    slot.0 = Some(result);
+    if let Some(waker) = slot.1.take() {
+        deferred_wakers.push(waker);
+    }
+}
+
 fn stash_failed_waiter<T>(
     waiter: ReplyWaiter<T>,
     err: anyhow::Error,
     deferred_wakers: &mut Vec<std::task::Waker>,
 ) {
-    let mut slot = waiter.lock().unwrap_or_else(|e| e.into_inner());
-    slot.0 = Some(Err(err));
-    if let Some(waker) = slot.1.take() {
-        deferred_wakers.push(waker);
-    }
+    stash_waiter_result(waiter, Err(err), deferred_wakers);
 }
 
 fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
@@ -1810,6 +2144,11 @@ fn fail_guest_locked(guard: &mut SharedVmState, reason: impl Into<String>) {
     guard.state = WasmGuestState::Unavailable(reason.clone());
     guard.probe = ProbePhase::Settled;
     guard.state_dirty = true;
+    guard.guest_control_ready = false;
+    guard.trim_in_progress = false;
+    guard.pending_auto_trim_nonce = None;
+    guard.idle_trim_timer_armed = false;
+    guard.pending_home_rpcs.clear();
     // Increment `boot_epoch` so any trailing Worker frames are fenced out immediately.
     let old_epoch = guard.boot_epoch;
     guard.boot_epoch = guard.boot_epoch.saturating_add(1);
@@ -1855,61 +2194,6 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_default();
-    if msg_type == "home_dirs" || msg_type == "home_dir_created" {
-        let req_id = js_sys::Reflect::get(data, &JsValue::from_str("reqId"))
-            .ok()
-            .and_then(|v| v.as_f64())
-            .map(|n| n as u64)
-            .unwrap_or(0);
-        let ok = js_sys::Reflect::get(data, &JsValue::from_str("ok"))
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let err_msg = js_sys::Reflect::get(data, &JsValue::from_str("error"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_else(|| "Guest filesystem request failed".into());
-        if msg_type == "home_dirs" {
-            let waiter = shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .home_list_waiters
-                .remove(&req_id);
-            if let Some(waiter) = waiter {
-                let result = if ok {
-                    let dirs = js_sys::Reflect::get(data, &JsValue::from_str("dirs"))
-                        .ok()
-                        .filter(|v| js_sys::Array::is_array(v))
-                        .map(|v| {
-                            js_sys::Array::from(&v)
-                                .iter()
-                                .filter_map(|item| item.as_string())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    Ok(dirs)
-                } else {
-                    Err(anyhow::anyhow!(err_msg))
-                };
-                resolve_waiter(waiter, result);
-            }
-        } else {
-            let waiter = shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .home_mkdir_waiters
-                .remove(&req_id);
-            if let Some(waiter) = waiter {
-                let result = if ok {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(err_msg))
-                };
-                resolve_waiter(waiter, result);
-            }
-        }
-        return;
-    }
     let msg_epoch = js_sys::Reflect::get(data, &JsValue::from_str("bootEpoch"))
         .ok()
         .and_then(|v| v.as_f64())
@@ -1926,28 +2210,60 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
 
         match msg_type.as_str() {
             "vm_loaded" => {
+                if let Ok(stats_val) =
+                    js_sys::Reflect::get(data, &JsValue::from_str("storageStats"))
+                    && let Some(stats) = StorageStats::from_js(&stats_val)
+                {
+                    guard.storage_stats = stats;
+                }
+                let ssd_backed = js_sys::Reflect::get(data, &JsValue::from_str("ssdBacked"))
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                guard.ssd_backed = ssd_backed;
+
                 if matches!(guard.probe, ProbePhase::AwaitingVmLoad { .. }) {
-                    let snapshot_restored =
-                        js_sys::Reflect::get(data, &JsValue::from_str("snapshotRestored"))
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                    let probe_deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
-                    let ping_nonce = random_u32_nonzero();
-                    guard.state = WasmGuestState::Probing;
-                    guard.state_dirty = true;
-                    guard.probe = ProbePhase::AwaitingPingAck {
-                        deadline: probe_deadline,
-                        ping_nonce,
-                    };
-                    if snapshot_restored {
-                        let epoch = guard.boot_epoch;
-                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
-                            boot_epoch: epoch,
-                            frame: encode_ping_frame(ping_nonce),
-                        });
+                    if !ssd_backed {
+                        fail_guest_locked(
+                            &mut guard,
+                            "32 GiB OPFS virtual SSD requires Dedicated Worker and FileSystemSyncAccessHandle",
+                        );
+                        // Flush termination below.
+                    } else {
+                        let snapshot_restored =
+                            js_sys::Reflect::get(data, &JsValue::from_str("snapshotRestored"))
+                                .ok()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        let probe_deadline = Instant::now() + STARTUP_PROBE_TIMEOUT;
+                        let ping_nonce = random_u32_nonzero();
+                        guard.state = WasmGuestState::Probing;
+                        guard.state_dirty = true;
+                        guard.probe = ProbePhase::AwaitingPingAck {
+                            deadline: probe_deadline,
+                            ping_nonce,
+                        };
+                        if snapshot_restored {
+                            let epoch = guard.boot_epoch;
+                            guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                                boot_epoch: epoch,
+                                frame: encode_ping_frame(ping_nonce),
+                            });
+                        }
                     }
                 }
+            }
+            "storage_stats" => {
+                if let Ok(stats_val) = js_sys::Reflect::get(data, &JsValue::from_str("stats"))
+                    && let Some(stats) = StorageStats::from_js(&stats_val)
+                {
+                    guard.storage_stats = stats;
+                    let _ = maybe_trigger_or_schedule_auto_trim_locked(&mut guard);
+                }
+            }
+            "idle_trim_tick" => {
+                guard.idle_trim_timer_armed = false;
+                let _ = maybe_trigger_or_schedule_auto_trim_locked(&mut guard);
             }
             "vm_boot_error" | "vm_fault" => {
                 let detail = js_sys::Reflect::get(data, &JsValue::from_str("error"))
@@ -1955,124 +2271,6 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
                     .and_then(|v| v.as_string())
                     .unwrap_or_else(|| "WASM Linux VM Worker reported an error".into());
                 fail_guest_locked(&mut guard, detail);
-            }
-            "workspace_switched" => {
-                let req_id = js_sys::Reflect::get(data, &JsValue::from_str("reqId"))
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .map(|n| n as u64)
-                    .unwrap_or(0);
-                let ok = js_sys::Reflect::get(data, &JsValue::from_str("ok"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                if let ProbePhase::SwitchingProbeWorkspace {
-                    deadline,
-                    req_id: expected_req,
-                    ref probe_nonce,
-                } = guard.probe
-                    && req_id == expected_req
-                {
-                    if !ok {
-                        fail_guest_locked(
-                            &mut guard,
-                            "WASM Linux VM failed to mount /workspace in virtio-9p",
-                        );
-                    } else {
-                        let nonce = probe_nonce.clone();
-                        let script = format!(
-                            "test \"$(/bin/busybox id -u 2>/dev/null || id -u)\" = 0 && \
-                             test \"$(/bin/busybox id -g 2>/dev/null || id -g)\" = 0 && \
-                             test \"$(/dl-bin/uname -m)\" = '{WASM_GUEST_ARCH}' && \
-                             test -x /dl-bin/dl-bash && \
-                             printf '%s' '{nonce}' > /workspace/.dl-probe && \
-                             printf '%s' '{nonce}' > /root/.dl-probe-home && \
-                             /dl-bin/cat /workspace/.dl-probe && \
-                             rm -f /root/.dl-probe-home"
-                        );
-                        let mut argv = vec!["/dl-bin/bash".to_owned()];
-                        argv.extend(CommandPath::command_args(script, true));
-                        let env = vec![
-                            ("PATH".to_owned(), DEFAULT_GUEST_PATH.to_owned()),
-                            ("HOME".to_owned(), GUEST_HOME.to_owned()),
-                            ("TMPDIR".to_owned(), "/tmp".to_owned()),
-                        ];
-                        match encode_spawn_frame(
-                            PROBE_WIRE_HANDLE,
-                            false,
-                            80,
-                            24,
-                            WASM_WORKSPACE_MOUNT,
-                            &argv,
-                            &env,
-                        ) {
-                            Ok(frame) => {
-                                let epoch = guard.boot_epoch;
-                                guard.probe = ProbePhase::RunningProbeCommand {
-                                    deadline,
-                                    probe_nonce: nonce,
-                                    output_buf: Vec::new(),
-                                    spawn_acked: false,
-                                };
-                                guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
-                                    boot_epoch: epoch,
-                                    frame,
-                                });
-                            }
-                            Err(err) => {
-                                fail_guest_locked(&mut guard, err.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            "workspace_file" => {
-                let req_id = js_sys::Reflect::get(data, &JsValue::from_str("reqId"))
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .map(|n| n as u64)
-                    .unwrap_or(0);
-                let ok = js_sys::Reflect::get(data, &JsValue::from_str("ok"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                if let ProbePhase::VerifyingOpfsRoundTrip {
-                    req_id: expected_req,
-                    ref probe_nonce,
-                    mut witness,
-                    ..
-                } = guard.probe
-                    && req_id == expected_req
-                {
-                    let bytes_match = ok
-                        && js_sys::Reflect::get(data, &JsValue::from_str("data"))
-                            .ok()
-                            .filter(|v| !v.is_null() && !v.is_undefined())
-                            .is_some_and(|buf| {
-                                js_sys::Uint8Array::new(&buf).to_vec() == probe_nonce.as_bytes()
-                            });
-                    if bytes_match {
-                        witness.workspace_mounted = true;
-                        if witness.verified() {
-                            guard.probe = ProbePhase::Settled;
-                            guard.state = WasmGuestState::Ready(witness);
-                            guard.ready_flag.store(true, Ordering::Release);
-                            guard.state_dirty = true;
-                        } else {
-                            fail_guest_locked(
-                                &mut guard,
-                                "WASM Linux startup probe witness was incomplete",
-                            );
-                        }
-                    } else {
-                        fail_guest_locked(
-                            &mut guard,
-                            "WASM Linux /workspace marker did not persist across virtio-9p/OPFS",
-                        );
-                    }
-                }
             }
             "tool_port_request" => {
                 let token = js_sys::Reflect::get(data, &JsValue::from_str("token"))
@@ -2126,57 +2324,264 @@ fn handle_worker_message(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>, da
 fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u32, payload: &[u8]) {
     // 1. Control & Startup Probe frames (`wire_handle == 0` or `PROBE_WIRE_HANDLE`).
     if wire_handle == 0 {
-        if tag == TAG_READY && payload.len() >= 12 {
-            let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
-            let uid = read_u32_le(&payload[4..8]).unwrap_or(u32::MAX);
-            let gid = read_u32_le(&payload[8..12]).unwrap_or(u32::MAX);
+        match tag {
+            TAG_READY if payload.len() >= 12 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let uid = read_u32_le(&payload[4..8]).unwrap_or(u32::MAX);
+                let gid = read_u32_le(&payload[8..12]).unwrap_or(u32::MAX);
 
-            if let ProbePhase::AwaitingPingAck {
-                deadline,
-                ping_nonce,
-            } = guard.probe
-                && (nonce == ping_nonce || nonce == 0)
-            {
-                if uid != GUEST_ROOT_ID || gid != GUEST_ROOT_ID {
-                    fail_guest_locked(
-                        guard,
-                        format!("WASM Linux guest reported uid={uid} gid={gid}, expected 0:0"),
-                    );
-                    return;
-                }
-                if nonce == 0 {
-                    // Cold boot initial announcement: `dl-guestd` now owns `/dev/ttyS0` in raw
-                    // mode, so send our explicit `TAG_PING` challenge and await its echo.
-                    let epoch = guard.boot_epoch;
-                    guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
-                        boot_epoch: epoch,
-                        frame: encode_ping_frame(ping_nonce),
-                    });
-                    return;
-                }
-                let Ok(probe_nonce) = random_hex_128() else {
-                    fail_guest_locked(guard, "Probe randomness unavailable");
-                    return;
-                };
-                guard.next_req_id += 1;
-                let req_id = guard.next_req_id;
-                let epoch = guard.boot_epoch;
-                guard.active_workspace = Some(PROBE_WORKSPACE_NAME.to_owned());
-                guard.probe = ProbePhase::SwitchingProbeWorkspace {
+                if let ProbePhase::AwaitingPingAck {
                     deadline,
-                    req_id,
-                    probe_nonce,
-                };
-                guard
-                    .outbound
-                    .push_back(OutboundWorkerMsg::SwitchWorkspace {
-                        boot_epoch: epoch,
-                        req_id,
-                        workspace_dir: PROBE_WORKSPACE_NAME.to_owned(),
-                    });
+                    ping_nonce,
+                } = guard.probe
+                    && (nonce == ping_nonce || nonce == 0)
+                {
+                    if uid != GUEST_ROOT_ID || gid != GUEST_ROOT_ID {
+                        fail_guest_locked(
+                            guard,
+                            format!("WASM Linux guest reported uid={uid} gid={gid}, expected 0:0"),
+                        );
+                        return;
+                    }
+                    if nonce == 0 {
+                        // Cold boot initial announcement: `dl-guestd` owns `/dev/ttyS0` in raw
+                        // mode, so send our explicit `TAG_PING` challenge and await its echo.
+                        let epoch = guard.boot_epoch;
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame: encode_ping_frame(ping_nonce),
+                        });
+                        return;
+                    }
+                    guard.guest_control_ready = true;
+                    flush_pending_home_rpcs_locked(guard);
+
+                    let Ok(probe_nonce) = random_hex_128() else {
+                        fail_guest_locked(guard, "Probe randomness unavailable");
+                        return;
+                    };
+                    let switch_nonce = guard.alloc_control_nonce();
+                    match encode_switch_workspace_frame(switch_nonce, PROBE_WORKSPACE_NAME) {
+                        Ok(frame) => {
+                            let epoch = guard.boot_epoch;
+                            guard.active_workspace = Some(PROBE_WORKSPACE_NAME.to_owned());
+                            guard.probe = ProbePhase::SwitchingProbeWorkspace {
+                                deadline,
+                                nonce: switch_nonce,
+                                probe_nonce,
+                            };
+                            guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                                boot_epoch: epoch,
+                                frame,
+                            });
+                        }
+                        Err(err) => {
+                            fail_guest_locked(guard, err.to_string());
+                        }
+                    }
+                }
             }
-        } else if tag == TAG_SYNC_ACK {
-            // Guest VFS sync completed prior to workspace swap.
+            TAG_WORKSPACE_ACK if payload.len() >= 5 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let ok = payload[4] == 1;
+                if let ProbePhase::SwitchingProbeWorkspace {
+                    deadline,
+                    nonce: expected_nonce,
+                    ref probe_nonce,
+                } = guard.probe
+                    && nonce == expected_nonce
+                {
+                    if !ok {
+                        let detail = String::from_utf8_lossy(&payload[5..]);
+                        fail_guest_locked(
+                            guard,
+                            format!(
+                                "WASM Linux VM failed to switch /workspace on ext4 SSD: {detail}"
+                            ),
+                        );
+                    } else {
+                        let nonce_str = probe_nonce.clone();
+                        let script = format!(
+                            "test \"$(/bin/busybox id -u 2>/dev/null || id -u)\" = 0 && \
+                             test \"$(/bin/busybox id -g 2>/dev/null || id -g)\" = 0 && \
+                             test \"$(/dl-bin/uname -m)\" = '{WASM_GUEST_ARCH}' && \
+                             test -x /dl-bin/dl-bash && \
+                             grep -q ' / ext4 ' /proc/mounts && \
+                             grep -q '^/dev/vdb ' /proc/swaps && \
+                             ! grep -q 'zram' /proc/swaps && \
+                             printf '%s' '{nonce_str}' > /workspace/.dl-probe && \
+                             printf '%s' '{nonce_str}' > /root/.dl-probe-home && \
+                             /dl-bin/cat /workspace/.dl-probe && \
+                             rm -f /root/.dl-probe-home"
+                        );
+                        let mut argv = vec!["/dl-bin/bash".to_owned()];
+                        argv.extend(CommandPath::command_args(script, true));
+                        let env = vec![
+                            ("PATH".to_owned(), DEFAULT_GUEST_PATH.to_owned()),
+                            ("HOME".to_owned(), GUEST_HOME.to_owned()),
+                            ("TMPDIR".to_owned(), "/tmp".to_owned()),
+                            ("DL_FAST_INPROCESS_BUILTINS".to_owned(), "1".to_owned()),
+                        ];
+                        match encode_spawn_frame(
+                            PROBE_WIRE_HANDLE,
+                            false,
+                            80,
+                            24,
+                            WASM_WORKSPACE_MOUNT,
+                            &argv,
+                            &env,
+                        ) {
+                            Ok(frame) => {
+                                let epoch = guard.boot_epoch;
+                                guard.probe = ProbePhase::RunningProbeCommand {
+                                    deadline,
+                                    probe_nonce: nonce_str,
+                                    output_buf: Vec::new(),
+                                    spawn_acked: false,
+                                };
+                                guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                                    boot_epoch: epoch,
+                                    frame,
+                                });
+                            }
+                            Err(err) => {
+                                fail_guest_locked(guard, err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            TAG_FILE_ACK if payload.len() >= 5 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let ok = payload[4] == 1;
+                if let ProbePhase::VerifyingOpfsRoundTrip {
+                    deadline,
+                    nonce: expected_nonce,
+                    ref probe_nonce,
+                    mut witness,
+                } = guard.probe
+                    && nonce == expected_nonce
+                {
+                    let bytes_match = ok
+                        && &payload[5..] == probe_nonce.as_bytes()
+                        && guard.storage_stats.allocated_bytes > 0;
+                    if bytes_match {
+                        witness.workspace_mounted = true;
+                        let trim_nonce = guard.alloc_control_nonce();
+                        let epoch = guard.boot_epoch;
+                        guard.probe = ProbePhase::VerifyingTrim {
+                            deadline,
+                            nonce: trim_nonce,
+                            witness,
+                        };
+                        guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                            boot_epoch: epoch,
+                            frame: encode_trim_fs_frame(trim_nonce),
+                        });
+                    } else {
+                        fail_guest_locked(
+                            guard,
+                            "WASM Linux /workspace marker did not persist across OPFS ext4 round-trip",
+                        );
+                    }
+                }
+            }
+            TAG_TRIM_ACK if payload.len() >= 5 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let ok = payload[4] == 1;
+                if let ProbePhase::VerifyingTrim {
+                    nonce: expected_nonce,
+                    mut witness,
+                    ..
+                } = guard.probe
+                    && nonce == expected_nonce
+                {
+                    if ok {
+                        witness.trim_supported = true;
+                        if witness.verified() {
+                            let epoch = guard.boot_epoch;
+                            let now = Instant::now();
+                            guard.last_activity_at = now;
+                            guard.last_trim_at = now;
+                            guard.probe = ProbePhase::Settled;
+                            guard.state = WasmGuestState::Ready(witness);
+                            guard.ready_flag.store(true, Ordering::Release);
+                            guard.state_dirty = true;
+                            guard
+                                .outbound
+                                .push_back(OutboundWorkerMsg::FlushAfterTrim { boot_epoch: epoch });
+                        } else {
+                            fail_guest_locked(
+                                guard,
+                                "WASM Linux startup probe witness was incomplete",
+                            );
+                        }
+                    } else {
+                        fail_guest_locked(
+                            guard,
+                            "WASM Linux FITRIM discard doorbell verification failed",
+                        );
+                    }
+                    return;
+                }
+                if guard.pending_auto_trim_nonce == Some(nonce) {
+                    guard.pending_auto_trim_nonce = None;
+                    guard.trim_in_progress = false;
+                    guard.last_trim_at = Instant::now();
+                    if ok {
+                        let epoch = guard.boot_epoch;
+                        guard
+                            .outbound
+                            .push_back(OutboundWorkerMsg::FlushAfterTrim { boot_epoch: epoch });
+                    }
+                }
+            }
+            TAG_DIRS_ACK if payload.len() >= 5 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let ok = payload[4] == 1;
+                let text = String::from_utf8_lossy(&payload[5..]);
+                if let Some(waiter) = guard.home_list_waiters.remove(&nonce) {
+                    let result = if ok {
+                        let dirs = if text.is_empty() {
+                            Vec::new()
+                        } else {
+                            text.split('\n')
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        };
+                        Ok(dirs)
+                    } else {
+                        Err(anyhow::anyhow!(if text.is_empty() {
+                            "Guest directory listing failed".to_owned()
+                        } else {
+                            text.into_owned()
+                        }))
+                    };
+                    stash_waiter_result(waiter, result, &mut guard.deferred_wakers);
+                }
+            }
+            TAG_MKDIR_ACK if payload.len() >= 5 => {
+                let nonce = read_u32_le(&payload[0..4]).unwrap_or(0);
+                let ok = payload[4] == 1;
+                let text = String::from_utf8_lossy(&payload[5..]);
+                if let Some(waiter) = guard.home_mkdir_waiters.remove(&nonce) {
+                    let result = if ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!(if text.is_empty() {
+                            "Guest directory creation failed".to_owned()
+                        } else {
+                            text.into_owned()
+                        }))
+                    };
+                    stash_waiter_result(waiter, result, &mut guard.deferred_wakers);
+                }
+            }
+            TAG_SYNC_ACK => {
+                // Guest VFS sync completed prior to workspace symlink swap.
+            }
+            _ => {}
         }
         return;
     }
@@ -2224,24 +2629,28 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                             workspace_mounted: false,
                             shell_responsive: true,
                             exit_framed: true,
+                            ssd_mounted: true,
+                            trim_supported: false,
                         };
-                        guard.next_req_id += 1;
-                        let req_id = guard.next_req_id;
+                        let read_nonce = guard.alloc_control_nonce();
                         let epoch = guard.boot_epoch;
-                        guard.probe = ProbePhase::VerifyingOpfsRoundTrip {
-                            deadline: deadline_copy,
-                            req_id,
-                            probe_nonce: nonce_copy,
-                            witness,
-                        };
-                        guard
-                            .outbound
-                            .push_back(OutboundWorkerMsg::ReadWorkspaceFile {
-                                boot_epoch: epoch,
-                                req_id,
-                                workspace_dir: PROBE_WORKSPACE_NAME.to_owned(),
-                                rel_path: ".dl-probe".to_owned(),
-                            });
+                        match encode_read_file_frame(read_nonce, true, "/workspace/.dl-probe") {
+                            Ok(frame) => {
+                                guard.probe = ProbePhase::VerifyingOpfsRoundTrip {
+                                    deadline: deadline_copy,
+                                    nonce: read_nonce,
+                                    probe_nonce: nonce_copy,
+                                    witness,
+                                };
+                                guard.outbound.push_back(OutboundWorkerMsg::GuestFrame {
+                                    boot_epoch: epoch,
+                                    frame,
+                                });
+                            }
+                            Err(err) => {
+                                fail_guest_locked(guard, err.to_string());
+                            }
+                        }
                     } else {
                         let output_len = output_buf.len();
                         fail_guest_locked(
@@ -2266,6 +2675,7 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
     };
     let mut close_port_token = None;
     let mut drop_wire_mapping = false;
+    let mut handle_exited = false;
 
     if let Some(entry) = guard.handles.get_mut(&session_id) {
         if entry.revoked || entry.fence.boot_epoch != epoch {
@@ -2292,6 +2702,7 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                         ));
                         close_port_token = entry.port_token.take();
                         drop_wire_mapping = true;
+                        handle_exited = true;
                     }
                 }
                 TAG_INPUT_ACK if payload.len() >= 9 => {
@@ -2343,6 +2754,7 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
                     log.status = TerminalStatus::Exited;
                     close_port_token = entry.port_token.take();
                     drop_wire_mapping = true;
+                    handle_exited = true;
                 }
                 _ => {}
             }
@@ -2358,6 +2770,9 @@ fn handle_guest_frame_locked(guard: &mut SharedVmState, tag: u8, wire_handle: u3
             boot_epoch: epoch,
             token,
         });
+    }
+    if handle_exited {
+        note_guest_activity_idle_check_locked(guard);
     }
 }
 
@@ -2404,73 +2819,7 @@ fn spawn_js_vm_host(
         }
     });
 
-    let transport = if let Some(body) = web_sys::window()
-        .and_then(|win| win.document())
-        .and_then(|doc| doc.body())
-    {
-        let doc = web_sys::window()
-            .and_then(|win| win.document())
-            .context("Document unavailable for WASM Linux VM host iframe")?;
-        let channel = web_sys::MessageChannel::new()
-            .map_err(|err| anyhow::anyhow!("Could not create VM MessageChannel: {err:?}"))?;
-        let port1 = channel.port1();
-        let port2 = channel.port2();
-        port1.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-        port1.start();
-
-        let iframe: web_sys::HtmlIFrameElement = doc
-            .create_element("iframe")
-            .map_err(|err| anyhow::anyhow!("Could not create VM host iframe: {err:?}"))?
-            .dyn_into()
-            .map_err(|_| anyhow::anyhow!("Created VM host element is not an iframe"))?;
-        let _ = iframe.set_attribute("style", "display:none;width:0;height:0;border:0");
-        let _ = iframe.set_attribute("aria-hidden", "true");
-        let _ = iframe.set_attribute("tabindex", "-1");
-
-        let pending_port2 = Rc::new(RefCell::new(Some(port2)));
-        let iframe_for_load = iframe.clone();
-        let on_load = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-            let Some(content_win) = iframe_for_load.content_window() else {
-                return;
-            };
-            if content_win
-                .location()
-                .href()
-                .ok()
-                .is_some_and(|href| href == "about:blank")
-            {
-                return;
-            }
-            let Some(port) = pending_port2.borrow_mut().take() else {
-                return;
-            };
-            let bind_msg = js_sys::Object::new();
-            set_str(&bind_msg, "type", "__dl_bind_port__");
-            let transfer = js_sys::Array::of1(&port);
-            let _ = content_win.post_message_with_transfer(&bind_msg, "*", &transfer);
-        });
-        iframe.set_onload(Some(on_load.as_ref().unchecked_ref()));
-        iframe.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-
-        let sep = if host_html_url.contains('?') {
-            '&'
-        } else {
-            '?'
-        };
-        let encoded_script = String::from(js_sys::encode_uri_component(worker_url));
-        let src_url = format!("{host_html_url}{sep}script={encoded_script}");
-        iframe.set_src(&src_url);
-        let node: &web_sys::Node = iframe.as_ref();
-        body.append_child(node)
-            .map_err(|err| anyhow::anyhow!("Could not attach VM host iframe: {err:?}"))?;
-
-        JsVmHostTransport::Iframe {
-            iframe,
-            port1,
-            _on_load: on_load,
-            _on_error: on_error,
-        }
-    } else {
+    let worker_attempt = (|| -> Result<JsVmHostTransport> {
         let opts = web_sys::WorkerOptions::new();
         opts.set_name("dl-vm-worker");
         opts.set_type(web_sys::WorkerType::Classic);
@@ -2480,9 +2829,109 @@ fn spawn_js_vm_host(
         })?;
         worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-        JsVmHostTransport::Worker {
+        Ok(JsVmHostTransport::Worker {
             worker,
             _on_error: on_error,
+        })
+    })();
+
+    let transport = match worker_attempt {
+        Ok(worker_transport) => worker_transport,
+        Err(worker_err) => {
+            if let Some(body) = web_sys::window()
+                .and_then(|win| win.document())
+                .and_then(|doc| doc.body())
+            {
+                let doc = web_sys::window()
+                    .and_then(|win| win.document())
+                    .context("Document unavailable for WASM Linux VM host iframe")?;
+                let channel = web_sys::MessageChannel::new().map_err(|err| {
+                    anyhow::anyhow!("Could not create VM MessageChannel: {err:?}")
+                })?;
+                let port1 = channel.port1();
+                let port2 = channel.port2();
+                port1.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+                port1.start();
+
+                let iframe: web_sys::HtmlIFrameElement = doc
+                    .create_element("iframe")
+                    .map_err(|err| anyhow::anyhow!("Could not create VM host iframe: {err:?}"))?
+                    .dyn_into()
+                    .map_err(|_| anyhow::anyhow!("Created VM host element is not an iframe"))?;
+                let _ = iframe.set_attribute("style", "display:none;width:0;height:0;border:0");
+                let _ = iframe.set_attribute("aria-hidden", "true");
+                let _ = iframe.set_attribute("tabindex", "-1");
+
+                let pending_port2 = Rc::new(RefCell::new(Some(port2)));
+                let iframe_for_load = iframe.clone();
+                let on_load =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+                        let Some(content_win) = iframe_for_load.content_window() else {
+                            return;
+                        };
+                        if content_win
+                            .location()
+                            .href()
+                            .ok()
+                            .is_some_and(|href| href == "about:blank")
+                        {
+                            return;
+                        }
+                        let Some(port) = pending_port2.borrow_mut().take() else {
+                            return;
+                        };
+                        let bind_msg = js_sys::Object::new();
+                        set_str(&bind_msg, "type", "__dl_bind_port__");
+                        let transfer = js_sys::Array::of1(&port);
+                        let _ = content_win.post_message_with_transfer(&bind_msg, "*", &transfer);
+                    });
+                let shared_iframe_err = Arc::clone(&shared);
+                let on_iframe_error =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
+                        let (wake, wakers) = {
+                            let mut guard =
+                                shared_iframe_err.lock().unwrap_or_else(|e| e.into_inner());
+                            fail_guest_locked(
+                                &mut guard,
+                                "WASM Linux VM host crashed or failed to load",
+                            );
+                            (
+                                guard.wake.clone(),
+                                std::mem::take(&mut guard.deferred_wakers),
+                            )
+                        };
+                        flush_outbound(runtime_id, &shared_iframe_err);
+                        for waker in wakers {
+                            waker.wake();
+                        }
+                        if let Some(w) = wake {
+                            w();
+                        }
+                    });
+                iframe.set_onload(Some(on_load.as_ref().unchecked_ref()));
+                iframe.set_onerror(Some(on_iframe_error.as_ref().unchecked_ref()));
+
+                let sep = if host_html_url.contains('?') {
+                    '&'
+                } else {
+                    '?'
+                };
+                let encoded_script = String::from(js_sys::encode_uri_component(worker_url));
+                let src_url = format!("{host_html_url}{sep}script={encoded_script}");
+                iframe.set_src(&src_url);
+                let node: &web_sys::Node = iframe.as_ref();
+                body.append_child(node)
+                    .map_err(|err| anyhow::anyhow!("Could not attach VM host iframe: {err:?}"))?;
+
+                JsVmHostTransport::Iframe {
+                    iframe,
+                    port1,
+                    _on_load: on_load,
+                    _on_error: on_iframe_error,
+                }
+            } else {
+                return Err(worker_err);
+            }
         }
     };
 
@@ -2547,6 +2996,11 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                         Some(DEFAULT_WASM_NETWORK_RELAY_URL),
                     );
                     let cfg = js_sys::Object::new();
+                    set_opt_str(
+                        &cfg,
+                        "opfsDiskWorkerUrl",
+                        options.opfs_disk_worker_url.as_deref(),
+                    );
                     set_str(&cfg, "qemuJsUrl", &options.qemu_js_url);
                     set_str(&cfg, "qemuWasmUrl", &options.qemu_wasm_url);
                     set_opt_str(&cfg, "fzstdUrl", options.fzstd_js_url.as_deref());
@@ -2561,10 +3015,20 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     set_opt_str(&cfg, "efiVirtioUrl", options.efi_virtio_url.as_deref());
                     set_opt_str(&cfg, "bzimageUrl", options.bzimage_url.as_deref());
                     set_opt_str(&cfg, "initrdUrl", options.initrd_url.as_deref());
+                    set_opt_str(&cfg, "ssdSeedUrl", options.ssd_seed_url.as_deref());
                     set_opt_str(&cfg, "dlBashUrl", options.dl_bash_url.as_deref());
                     set_opt_str(&cfg, "networkRelayUrl", relay.as_deref());
                     set_u64(&cfg, "cpuCores", WASM_GUEST_CPU_CORES as u64);
                     set_u64(&cfg, "memoryMiB", WASM_GUEST_MEMORY_MIB as u64);
+                    set_u64(&cfg, "minMemoryMiB", WASM_GUEST_MIN_MEMORY_MIB as u64);
+                    set_u64(&cfg, "swapMiB", WASM_GUEST_SWAP_MIB as u64);
+                    let _ = js_sys::Reflect::set(
+                        &cfg,
+                        &JsValue::from_str("zramEnabled"),
+                        &JsValue::from_bool(WASM_GUEST_ZRAM_ENABLED),
+                    );
+                    set_u64(&cfg, "diskGiB", WASM_GUEST_DISK_GIB);
+                    set_u64(&cfg, "diskChunkMiB", WASM_GUEST_DISK_CHUNK_MIB);
                     set_str(&cfg, "opfsRootDir", &options.opfs_root_dir);
 
                     let msg = js_sys::Object::new();
@@ -2573,66 +3037,35 @@ fn flush_outbound(runtime_id: u64, shared: &Arc<Mutex<SharedVmState>>) {
                     let _ = js_sys::Reflect::set(&msg, &JsValue::from_str("config"), &cfg);
                     host_post_message(js, &msg);
                 }
-                OutboundWorkerMsg::SwitchWorkspace {
-                    boot_epoch,
-                    req_id,
-                    workspace_dir,
-                } => {
+                OutboundWorkerMsg::GetStorageStats { boot_epoch } => {
                     let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "switch_workspace");
+                    set_str(&msg, "op", "get_storage_stats");
                     set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_u64(&msg, "reqId", req_id);
-                    set_str(&msg, "workspaceDir", &workspace_dir);
                     host_post_message(js, &msg);
                 }
-                OutboundWorkerMsg::ReadWorkspaceFile {
-                    boot_epoch,
-                    req_id,
-                    workspace_dir,
-                    rel_path,
-                } => {
+                OutboundWorkerMsg::FlushAfterTrim { boot_epoch } => {
                     let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "read_workspace_file");
+                    set_str(&msg, "op", "flush_after_trim");
                     set_u64(&msg, "bootEpoch", boot_epoch);
-                    set_u64(&msg, "reqId", req_id);
-                    set_str(&msg, "workspaceDir", &workspace_dir);
-                    set_str(&msg, "relPath", &rel_path);
                     host_post_message(js, &msg);
                 }
-                OutboundWorkerMsg::ListHomeDirs {
-                    req_id,
-                    rel_path,
-                    opfs_root_dir,
+                OutboundWorkerMsg::ScheduleIdleTrimTick {
+                    boot_epoch,
+                    delay_ms,
                 } => {
                     let Some(js) = hosts.get(&runtime_id) else {
                         continue;
                     };
                     let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "list_home_dirs");
-                    set_u64(&msg, "reqId", req_id);
-                    set_str(&msg, "relPath", &rel_path);
-                    set_str(&msg, "opfsRootDir", &opfs_root_dir);
-                    host_post_message(js, &msg);
-                }
-                OutboundWorkerMsg::CreateHomeDir {
-                    req_id,
-                    rel_path,
-                    opfs_root_dir,
-                } => {
-                    let Some(js) = hosts.get(&runtime_id) else {
-                        continue;
-                    };
-                    let msg = js_sys::Object::new();
-                    set_str(&msg, "op", "create_home_dir");
-                    set_u64(&msg, "reqId", req_id);
-                    set_str(&msg, "relPath", &rel_path);
-                    set_str(&msg, "opfsRootDir", &opfs_root_dir);
+                    set_str(&msg, "op", "schedule_idle_trim_ping");
+                    set_u64(&msg, "bootEpoch", boot_epoch);
+                    set_u64(&msg, "delayMs", delay_ms);
                     host_post_message(js, &msg);
                 }
                 OutboundWorkerMsg::GuestFrame { boot_epoch, frame } => {

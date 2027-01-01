@@ -200,7 +200,39 @@ def wasmWorkspaceMount : String := "/workspace"
 
 def wasmGuestArch : String := "x86_64"
 def wasmGuestCpuCores : Nat := 2
-def wasmGuestMemoryMiB : Nat := 512
+/-- 32-bit `wasm32` QEMU (`HOST_LONG_BITS == 32`) enforces a strict `< 2048 MiB`
+    simulated RAM ceiling (`2047 MiB` max). -/
+def wasmGuestMemoryMiB : Nat := 2047
+def wasmGuestMinMemoryMiB : Nat := 512
+def wasmGuestSwapMiB : Nat := 2048
+def wasmGuestZramEnabled : Bool := false
+def wasmGuestDiskGiB : Nat := 32
+def wasmGuestDiskChunkMiB : Nat := 2
+def wasmTrimMinWrittenMiB : Nat := 64
+def wasmTrimIdleSecs : Nat := 30
+def wasmTrimCooldownSecs : Nat := 60
+
+def wasmAutoTrimDue (booted : Bool) (activeHandles writtenMiB idleSecs sinceLastTrimSecs : Nat) : Bool :=
+  booted && activeHandles == 0 &&
+  writtenMiB >= wasmTrimMinWrittenMiB &&
+  idleSecs >= wasmTrimIdleSecs &&
+  sinceLastTrimSecs >= wasmTrimCooldownSecs
+
+theorem wasmMemoryBounds : wasmGuestMinMemoryMiB ≤ wasmGuestMemoryMiB := by
+  decide
+
+theorem wasmNoZram : wasmGuestZramEnabled = false := rfl
+
+theorem wasmAutoTrimRequiresBoot (a w i s : Nat) :
+    wasmAutoTrimDue false a w i s = false := rfl
+
+theorem wasmAutoTrimIdleOnly (b : Bool) (a w i s : Nat) (h : a ≠ 0) :
+    wasmAutoTrimDue b a w i s = false := by
+  simp [wasmAutoTrimDue, h]
+
+theorem wasmAutoTrimRequiresWrites (b : Bool) (a w i s : Nat) (h : w < wasmTrimMinWrittenMiB) :
+    wasmAutoTrimDue b a w i s = false := by
+  simp [wasmAutoTrimDue, Nat.not_le.mpr h]
 
 def wasmIsolationReady (crossOriginIsolated : Bool) : Bool :=
   crossOriginIsolated
@@ -236,13 +268,16 @@ theorem enabledUsesDefaultWasmRelay (defaultRelay : Option String) :
 /-- Explicit platform assumptions for the in-browser 64-bit x86_64 WASM Linux VM:
     Cross-Origin Isolation enables `SharedArrayBuffer` pthreads, cold boot reaches
     a responsive `x86_64` shell prompt, `/workspace` reflects and persists the
-    Session workspace files across commands, and PTY/serial I/O preserves ordered
-    byte delivery and exit status framing. -/
+    Session workspace files across commands, PTY/serial I/O preserves ordered byte
+    delivery and exit status framing, a 32 GiB chunked sparse `ext4` virtual SSD
+    plus 2 GiB SSD swap (without `zram`) are backed by OPFS
+    `FileSystemSyncAccessHandle` in a Dedicated Worker, and `FITRIM` discards
+    reclaim freed 2 MiB OPFS chunks. -/
 structure WasmGuestAssumptions (isolated booted : Bool)
-    (arch64 workspaceMounted shellResponsive exitFramed : Prop) : Prop where
+    (arch64 workspaceMounted shellResponsive exitFramed ssdMounted trimReclaims : Prop) : Prop where
   isolationWitness : booted = true → isolated = true
   bootWitness : booted = true →
-    arch64 ∧ workspaceMounted ∧ shellResponsive ∧ exitFramed
+    arch64 ∧ workspaceMounted ∧ shellResponsive ∧ exitFramed ∧ ssdMounted ∧ trimReclaims
 
 structure ModeFeatures : Prop where
   defaultAutomatic : effectiveMode none = .automatic
@@ -424,6 +459,10 @@ structure FeatureSpec : Prop where
   cursorReadOnly : ∀ id cursor, explicitRead id cursor true = false
   wasmIsolationGate : ∀ booted, wasmGuestLaunch false booted = false
   wasmRelayDisabled : ∀ custom fallback, selectWasmNetworkRelay false custom fallback = none
+  wasmMemoryFloor : wasmGuestMinMemoryMiB ≤ wasmGuestMemoryMiB
+  wasmNoZramEnabled : wasmGuestZramEnabled = false
+  wasmAutoTrimGated : ∀ a w i s, wasmAutoTrimDue false a w i s = false
+  wasmAutoTrimRequiresIdle : ∀ b a w i s, a ≠ 0 → wasmAutoTrimDue b a w i s = false
 
 inductive Stdio where | closed | pipe | terminal
   deriving DecidableEq
@@ -479,7 +518,8 @@ theorem verified (commands : CommandRuntime.FeatureSpec) : FeatureSpec := by
     fun _ _ => rfl, fun _ _ _ _ => rfl, assignedWorkspaceStable,
     fun _ _ _ => archiveReadScoped, fun _ _ _ _ => ownerReadScoped,
     fun _ _ => archivePageNoSkip, explicitReadNeverWrites,
-    wasmIsolationRequired, disabledNoWasmRelay⟩
+    wasmIsolationRequired, disabledNoWasmRelay,
+    wasmMemoryBounds, wasmNoZram, wasmAutoTrimRequiresBoot, wasmAutoTrimIdleOnly⟩
   · intro host
     exact commands.publishedDispatch host ("bash", .shell false) (by simp [CommandRuntime.catalog])
   · intro who h yes

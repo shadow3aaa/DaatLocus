@@ -181,9 +181,9 @@ structure TerminalContract (d : Device) : Prop where
     Terminal.GuestAssumptions true reexec workspace home uid gid apk tty →
     Terminal.guestLaunch true = true ∧ reexec ∧ workspace ∧ home ∧
       uid = Terminal.guestRootId ∧ gid = Terminal.guestRootId ∧ apk
-  wasmGuestReady : ∀ {isolated arch64 ws sh ex},
-    Terminal.WasmGuestAssumptions isolated true arch64 ws sh ex →
-    Terminal.wasmGuestLaunch isolated true = true ∧ arch64 ∧ ws ∧ sh ∧ ex
+  wasmGuestReady : ∀ {isolated arch64 ws sh ex ssd trim},
+    Terminal.WasmGuestAssumptions isolated true arch64 ws sh ex ssd trim →
+    Terminal.wasmGuestLaunch isolated true = true ∧ arch64 ∧ ws ∧ sh ∧ ex ∧ ssd ∧ trim
 
 theorem terminalContract (d : Device) : TerminalContract d :=
   ⟨terminalVerified, terminalRecoveryDoesNotReissue, recordedReceiptIsGenuine,

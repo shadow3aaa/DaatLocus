@@ -33,12 +33,17 @@ jobs:
         with:
           bun-version: latest
       - uses: Swatinem/rust-cache@v2
-      - name: Install wasm-bindgen-cli, Binaryen, and Zstandard
+      - name: Cache stripped Linux kernel build
+        uses: actions/cache@v4
+        with:
+          path: target/web-runtime/cache/kernel
+          key: dl-kernel-${{ runner.os }}-${{ hashFiles('dl-app/web/kernel/**') }}
+      - name: Install wasm-bindgen-cli, Binaryen, Zstandard, and kernel build tools
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd
+          sudo apt-get install -y --no-install-recommends zstd flex bison bc libelf-dev libssl-dev e2fsprogs
           BIN_DIR="$RUNNER_TEMP/wb-bin"
           mkdir -p "$BIN_DIR"
           echo "$BIN_DIR" >> "$GITHUB_PATH"

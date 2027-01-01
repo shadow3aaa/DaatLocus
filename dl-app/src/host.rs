@@ -67,6 +67,9 @@ fn wasm_terminal_options() -> dl_backend::WasmTerminalOptions {
         if let Some(s) = get_str(&cfg, "opfsRootDir") {
             opts.opfs_root_dir = s;
         }
+        if let Some(s) = get_str(&cfg, "opfsDiskWorkerUrl") {
+            opts.opfs_disk_worker_url = Some(s);
+        }
         if let Some(s) = get_str(&cfg, "vmHostHtmlUrl") {
             opts.vm_host_html_url = s;
         }
@@ -115,6 +118,9 @@ fn wasm_terminal_options() -> dl_backend::WasmTerminalOptions {
             }
             if let Some(s) = get_str(&linux, "initrdUrl") {
                 opts.initrd_url = Some(s);
+            }
+            if let Some(s) = get_str(&linux, "ssdSeedUrl") {
+                opts.ssd_seed_url = Some(s);
             }
             if let Some(s) = get_str(&linux, "dlBashUrl") {
                 opts.dl_bash_url = Some(s);

@@ -86,6 +86,16 @@ def shellAliases (bundled sameBundleChild toolPort : Bool) : List (String × Str
   (if bundled || sameBundleChild then [("grep", "grep")] else []) ++
   (if bundled && toolPort then [("head", "head"), ("cat", "cat"), ("wc", "wc")] else [])
 
+/-- Opt-in in-process file utilities for high-fork-cost environments (e.g.
+    WASM Linux). Defaults to `false` on native hosts; `shellAliases` still
+    overrides `grep` and tool-port-observed stages regardless of this flag. -/
+def inProcessFileBuiltins (fastMode : Bool) : Bool := fastMode
+
+theorem defaultDisablesFileBuiltins : inProcessFileBuiltins false = false := rfl
+
+theorem toolPortOverridesCat : (shellAliases true false true).lookup "cat" = some "cat" := by
+  decide +kernel
+
 inductive ShellSource where | command | script | stdin
   deriving DecidableEq
 
@@ -282,6 +292,8 @@ structure FeatureSpec : Prop where
   missingPrimaryReinstalls : ∀ catalog, selectBundleAction false catalog = .installFromStaging
   missingCatalogReinstalls : ∀ primary, selectBundleAction primary false = .installFromStaging
   bundleDisjointFromLaunches : ∀ digest, bundleSubdir digest ≠ launchesSubdir
+  defaultFileBuiltinsOff : inProcessFileBuiltins false = false
+  toolPortKeepsCatAlias : (shellAliases true false true).lookup "cat" = some "cat"
 
 theorem verified : FeatureSpec := by
   constructor
@@ -347,5 +359,7 @@ theorem verified : FeatureSpec := by
   · intro digest h
     have := congrArg (fun s => s.toList.head?) h
     simp [bundleSubdir, launchesSubdir] at this
+  · exact defaultDisablesFileBuiltins
+  · exact toolPortOverridesCat
 
 end DL.CommandRuntime

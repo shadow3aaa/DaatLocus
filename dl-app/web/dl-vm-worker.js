@@ -68,6 +68,438 @@ const unsyncedOpfsPaths = new Set();
 /** @type {Map<string, { requestsOffset: number }>} */
 const activeToolPorts = new Map();
 
+// ============================================================================
+// Chunked Sparse OPFS Virtual SSD / Swap Bridge (`opfs-disk-worker.js`)
+// ============================================================================
+
+const DISK_CHUNK_BYTES = 2 * 1024 * 1024;
+const DISK_CHUNK_SHIFT = 21;
+const SSD_CAPACITY_BYTES = 32 * 1024 * 1024 * 1024; // 32 GiB usable
+const SWAP_CAPACITY_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB usable
+const DISK_DOORBELL_BYTES = 4096;
+const SSD_TOTAL_BYTES = SSD_CAPACITY_BYTES + DISK_DOORBELL_BYTES;
+const SWAP_TOTAL_BYTES = SWAP_CAPACITY_BYTES + DISK_DOORBELL_BYTES;
+const SSD_NUM_CHUNKS = SSD_CAPACITY_BYTES / DISK_CHUNK_BYTES;
+const SWAP_NUM_CHUNKS = SWAP_CAPACITY_BYTES / DISK_CHUNK_BYTES;
+
+const DISK_CTRL_BYTES = 1024;
+const DISK_DATA_BYTES = 4 * 1024 * 1024;
+const SSD_BITSET_BYTES = SSD_NUM_CHUNKS / 8;
+const SWAP_BITSET_BYTES = SWAP_NUM_CHUNKS / 8;
+const DISK_DATA_OFFSET = DISK_CTRL_BYTES;
+const SSD_BITSET_OFFSET = DISK_DATA_OFFSET + DISK_DATA_BYTES;
+const SWAP_BITSET_OFFSET = SSD_BITSET_OFFSET + SSD_BITSET_BYTES;
+const DISK_SAB_BYTES = SWAP_BITSET_OFFSET + SWAP_BITSET_BYTES;
+
+const DCTRL_SEQ = 0;
+const DCTRL_STATE = 1;
+const DCTRL_OP = 2;
+const DCTRL_DISK = 3;
+const DCTRL_OFF_LO = 4;
+const DCTRL_OFF_HI = 5;
+const DCTRL_LEN_LO = 6;
+const DCTRL_LEN_HI = 7;
+const DCTRL_RET_LO = 8;
+const DCTRL_RET_HI = 9;
+const DCTRL_ERR = 10;
+const DCTRL_SSD_ALLOC_CHUNKS = 11;
+const DCTRL_SWAP_ALLOC_CHUNKS = 12;
+const DCTRL_WRITTEN_SINCE_TRIM_MB = 13;
+const DCTRL_TOTAL_TRIM_RECLAIMED_LO = 14;
+const DCTRL_TOTAL_TRIM_RECLAIMED_HI = 15;
+const DCTRL_TOTAL_FLUSHED_LO = 16;
+const DCTRL_TOTAL_FLUSHED_HI = 17;
+
+const DSTATE_PENDING = 1;
+const DSTATE_ERROR = 3;
+
+const DOP_READ = 1;
+const DOP_WRITE = 2;
+const DOP_FLUSH = 3;
+const DOP_TRIM = 4;
+const DOP_STATS = 5;
+const DOP_TRIM_COMPLETE = 6;
+
+const TRIM_DOORBELL_MAGIC = [0x44, 0x4C, 0x54, 0x52, 0x49, 0x4D, 0x30, 0x31]; // "DLTRIM01"
+
+let diskWorker = null;
+let diskSab = null;
+let diskCtrl = null;
+let diskData = null;
+let diskSsdBitset = null;
+let diskSwapBitset = null;
+let diskSeq = 0;
+let diskWorkerNeedsWakeMsg = typeof Atomics.waitAsync !== "function";
+let actualBootMemoryMiB = 2047;
+let idleTrimTimer = null;
+
+function readDiskU64(loIdx, hiIdx) {
+    const lo = Atomics.load(diskCtrl, loIdx) >>> 0;
+    const hi = Atomics.load(diskCtrl, hiIdx) >>> 0;
+    return hi * 4294967296 + lo;
+}
+
+function diskSabCall(op, diskId, offset, length) {
+    if (!diskCtrl) {
+        throw new Error("OPFS disk worker is not initialized");
+    }
+    const offVal = Math.max(0, Math.floor(offset));
+    const lenVal = Math.max(0, Math.floor(length));
+    Atomics.store(diskCtrl, DCTRL_OP, op | 0);
+    Atomics.store(diskCtrl, DCTRL_DISK, diskId | 0);
+    Atomics.store(diskCtrl, DCTRL_OFF_LO, offVal >>> 0);
+    Atomics.store(diskCtrl, DCTRL_OFF_HI, Math.floor(offVal / 4294967296) >>> 0);
+    Atomics.store(diskCtrl, DCTRL_LEN_LO, lenVal >>> 0);
+    Atomics.store(diskCtrl, DCTRL_LEN_HI, Math.floor(lenVal / 4294967296) >>> 0);
+    Atomics.store(diskCtrl, DCTRL_ERR, 0);
+    Atomics.store(diskCtrl, DCTRL_STATE, DSTATE_PENDING);
+    diskSeq = (diskSeq + 1) | 0;
+    Atomics.store(diskCtrl, DCTRL_SEQ, diskSeq);
+    Atomics.notify(diskCtrl, DCTRL_SEQ, 1);
+    if (diskWorkerNeedsWakeMsg && diskWorker) {
+        diskWorker.postMessage({ op: "wake" });
+    }
+
+    const deadline = Date.now() + 60000;
+    while (Atomics.load(diskCtrl, DCTRL_STATE) === DSTATE_PENDING) {
+        const rem = deadline - Date.now();
+        if (rem <= 0) {
+            throw new Error(`OPFS disk op ${op} timed out`);
+        }
+        Atomics.wait(diskCtrl, DCTRL_STATE, DSTATE_PENDING, Math.min(rem, 5000));
+    }
+
+    const state = Atomics.load(diskCtrl, DCTRL_STATE);
+    const err = Atomics.load(diskCtrl, DCTRL_ERR);
+    if (state === DSTATE_ERROR || err !== 0) {
+        const e = new Error(`OPFS disk op ${op} failed with errno ${err}`);
+        e.errno = err || 5;
+        throw e;
+    }
+    return readDiskU64(DCTRL_RET_LO, DCTRL_RET_HI);
+}
+
+function isRangeUnallocated(diskId, startByte, lenBytes) {
+    const bitset = diskId === 0 ? diskSsdBitset : diskSwapBitset;
+    if (!bitset || lenBytes <= 0) return false;
+    const firstChunk = Math.floor(startByte / DISK_CHUNK_BYTES);
+    const lastChunk = Math.floor((startByte + lenBytes - 1) / DISK_CHUNK_BYTES);
+    for (let c = firstChunk; c <= lastChunk; c++) {
+        const word = Atomics.load(bitset, c >>> 5);
+        if ((word & (1 << (c & 31))) !== 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function snapshotStorageStats() {
+    if (!diskCtrl) {
+        return {
+            capacityBytes: SSD_CAPACITY_BYTES,
+            allocatedBytes: 0,
+            swapCapacityBytes: SWAP_CAPACITY_BYTES,
+            swapAllocatedBytes: 0,
+            chunkBytes: DISK_CHUNK_BYTES,
+            writtenSinceTrimMiB: 0,
+            totalTrimReclaimedBytes: 0,
+            totalFlushedBytes: 0,
+            memoryMiB: actualBootMemoryMiB,
+        };
+    }
+    return {
+        capacityBytes: SSD_CAPACITY_BYTES,
+        allocatedBytes: (Atomics.load(diskCtrl, DCTRL_SSD_ALLOC_CHUNKS) >>> 0) * DISK_CHUNK_BYTES,
+        swapCapacityBytes: SWAP_CAPACITY_BYTES,
+        swapAllocatedBytes: (Atomics.load(diskCtrl, DCTRL_SWAP_ALLOC_CHUNKS) >>> 0) * DISK_CHUNK_BYTES,
+        chunkBytes: DISK_CHUNK_BYTES,
+        writtenSinceTrimMiB: Atomics.load(diskCtrl, DCTRL_WRITTEN_SINCE_TRIM_MB) >>> 0,
+        totalTrimReclaimedBytes: readDiskU64(
+            DCTRL_TOTAL_TRIM_RECLAIMED_LO,
+            DCTRL_TOTAL_TRIM_RECLAIMED_HI
+        ),
+        totalFlushedBytes: readDiskU64(DCTRL_TOTAL_FLUSHED_LO, DCTRL_TOTAL_FLUSHED_HI),
+        memoryMiB: actualBootMemoryMiB,
+    };
+}
+
+function postStorageStats() {
+    postToHost({
+        type: "storage_stats",
+        bootEpoch: currentBootEpoch,
+        stats: snapshotStorageStats(),
+    });
+}
+
+function wasmTailCallsSupported() {
+    try {
+        return WebAssembly.validate(new Uint8Array([
+            0, 97, 115, 109, 1, 0, 0, 0,
+            1, 6, 1, 96, 1, 127, 1, 127,
+            3, 2, 1, 0,
+            4, 4, 1, 112, 0, 1,
+            10, 11, 1, 9, 0, 32, 0, 32, 0, 19, 0, 0, 11,
+        ]));
+    } catch (_) {
+        return false;
+    }
+}
+
+function waitForDiskWorkerMessage(worker, expectedTypes) {
+    return new Promise((resolve, reject) => {
+        const onMsg = (ev) => {
+            const d = ev.data;
+            if (!d) return;
+            if (d.type === "init_error") {
+                worker.removeEventListener("message", onMsg);
+                worker.removeEventListener("error", onErr);
+                reject(new Error(d.error || "OPFS disk worker initialization failed"));
+                return;
+            }
+            if (expectedTypes.includes(d.type)) {
+                worker.removeEventListener("message", onMsg);
+                worker.removeEventListener("error", onErr);
+                resolve(d);
+            }
+        };
+        const onErr = (ev) => {
+            worker.removeEventListener("message", onMsg);
+            worker.removeEventListener("error", onErr);
+            reject(new Error((ev && ev.message) || "OPFS disk worker crashed"));
+        };
+        worker.addEventListener("message", onMsg);
+        worker.addEventListener("error", onErr);
+    });
+}
+
+async function initDiskWorkerAndSab(cfg) {
+    if (diskWorker) {
+        try {
+            diskWorker.terminate();
+        } catch (_) {}
+        diskWorker = null;
+    }
+    const workerUrl = cfg.opfsDiskWorkerUrl;
+    if (!workerUrl || typeof Worker !== "function" || typeof window !== "undefined") {
+        // Requires Dedicated Worker context so `Atomics.wait` never runs on UI main thread.
+        return { ready: false, hasLegacyData: false };
+    }
+    const worker = new Worker(workerUrl, { type: "classic", name: "dl-opfs-disk-worker" });
+    diskWorker = worker;
+
+    const seedCheckPromise = waitForDiskWorkerMessage(worker, ["seed_check"]);
+    worker.postMessage({ op: "needs_seed", opfsRootDir: cfg.opfsRootDir || "daat-locus-v1" });
+    const seedCheck = await seedCheckPromise;
+
+    let ssdSeedBuffer = null;
+    if (seedCheck.needsSeed) {
+        if (!cfg.ssdSeedUrl) {
+            throw new Error("Missing linux/ssd-seed.bin.zst URL for first-boot SSD setup");
+        }
+        const compressedSeed = await fetchBinaryAsset(cfg.ssdSeedUrl);
+        ssdSeedBuffer = await decompressIfNeeded(compressedSeed, cfg.fzstdUrl);
+    }
+
+    diskSab = new SharedArrayBuffer(DISK_SAB_BYTES);
+    diskCtrl = new Int32Array(diskSab, 0, DISK_CTRL_BYTES / 4);
+    diskData = new Uint8Array(diskSab, DISK_DATA_OFFSET, DISK_DATA_BYTES);
+    diskSsdBitset = new Int32Array(diskSab, SSD_BITSET_OFFSET, SSD_BITSET_BYTES / 4);
+    diskSwapBitset = new Int32Array(diskSab, SWAP_BITSET_OFFSET, SWAP_BITSET_BYTES / 4);
+    diskSeq = 0;
+
+    const readyPromise = waitForDiskWorkerMessage(worker, ["ready"]);
+    const transfer = ssdSeedBuffer ? [ssdSeedBuffer] : [];
+    worker.postMessage(
+        {
+            op: "init",
+            opfsRootDir: cfg.opfsRootDir || "daat-locus-v1",
+            sab: diskSab,
+            ssdSeedBuffer,
+        },
+        transfer
+    );
+    await readyPromise;
+    return { ready: true, hasLegacyData: Boolean(seedCheck.hasLegacyData) };
+}
+
+function mountOpfsBlockDevices(FS) {
+    const disks = {
+        "ssd.img": { diskId: 0, usableBytes: SSD_CAPACITY_BYTES, totalBytes: SSD_TOTAL_BYTES },
+        "swap.img": { diskId: 1, usableBytes: SWAP_CAPACITY_BYTES, totalBytes: SWAP_TOTAL_BYTES },
+    };
+
+    const readTrimDoorbell = (buffer, offset, length) => {
+        if (length < 24) return null;
+        const view = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, 24);
+        for (let i = 0; i < 8; i++) {
+            if (view[i] !== TRIM_DOORBELL_MAGIC[i]) return null;
+        }
+        const dv = new DataView(view.buffer, view.byteOffset, 24);
+        const startLo = dv.getUint32(8, true);
+        const startHi = dv.getUint32(12, true);
+        const lenLo = dv.getUint32(16, true);
+        const lenHi = dv.getUint32(20, true);
+        return {
+            startByte: startHi * 4294967296 + startLo,
+            lenBytes: lenHi * 4294967296 + lenLo,
+        };
+    };
+
+    const dirOps = {
+        getattr(node) {
+            const now = new Date();
+            return {
+                dev: 1,
+                ino: node.id,
+                mode: node.mode,
+                nlink: 2,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: 4096,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                blksize: 4096,
+                blocks: 0,
+            };
+        },
+        lookup(parent, name) {
+            const def = disks[name];
+            if (!def) throw new FS.ErrnoError(44 /* ENOENT */);
+            const node = FS.createNode(parent, name, S_IFREG | 0o600, 0);
+            node.node_ops = fileNodeOps;
+            node.stream_ops = fileStreamOps;
+            node.__dlDisk = def;
+            return node;
+        },
+        readdir() {
+            return [".", "..", "ssd.img", "swap.img"];
+        },
+        setattr() {},
+    };
+
+    const fileNodeOps = {
+        getattr(node) {
+            const def = node.__dlDisk;
+            const now = new Date();
+            return {
+                dev: 1,
+                ino: node.id,
+                mode: node.mode,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: def ? def.totalBytes : 0,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                blksize: 4096,
+                blocks: def ? Math.ceil(def.totalBytes / 512) : 0,
+            };
+        },
+        setattr() {},
+    };
+
+    const fileStreamOps = {
+        llseek(stream, offset, whence) {
+            const def = stream.node.__dlDisk;
+            const size = def ? def.totalBytes : 0;
+            let pos = offset;
+            if (whence === 1) pos += stream.position;
+            else if (whence === 2) pos += size;
+            if (pos < 0) throw new FS.ErrnoError(28 /* EINVAL */);
+            return pos;
+        },
+        read(stream, buffer, offset, length, position) {
+            const def = stream.node.__dlDisk;
+            if (!def || length <= 0) return 0;
+            const startPos = position === undefined ? stream.position : position;
+            if (startPos < 0 || startPos >= def.totalBytes) return 0;
+            const totalLen = Math.min(length, def.totalBytes - startPos);
+            const dst = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, totalLen);
+
+            if (startPos >= def.usableBytes) {
+                dst.fill(0);
+                return totalLen;
+            }
+            const usableLen = Math.min(totalLen, def.usableBytes - startPos);
+            if (totalLen > usableLen) {
+                dst.fill(0, usableLen);
+            }
+            if (isRangeUnallocated(def.diskId, startPos, usableLen)) {
+                dst.fill(0, 0, usableLen);
+                return totalLen;
+            }
+
+            let done = 0;
+            while (done < usableLen) {
+                const take = Math.min(usableLen - done, DISK_DATA_BYTES);
+                if (isRangeUnallocated(def.diskId, startPos + done, take)) {
+                    dst.fill(0, done, done + take);
+                } else {
+                    diskSabCall(DOP_READ, def.diskId, startPos + done, take);
+                    dst.set(diskData.subarray(0, take), done);
+                }
+                done += take;
+            }
+            return totalLen;
+        },
+        write(stream, buffer, offset, length, position) {
+            const def = stream.node.__dlDisk;
+            if (!def || length <= 0) return 0;
+            const startPos = position === undefined ? stream.position : position;
+            if (startPos < 0 || startPos >= def.totalBytes) return 0;
+
+            if (startPos === def.usableBytes) {
+                const trimCmd = readTrimDoorbell(buffer, offset, length);
+                if (trimCmd && !isRangeUnallocated(def.diskId, trimCmd.startByte, trimCmd.lenBytes)) {
+                    diskSabCall(DOP_TRIM, def.diskId, trimCmd.startByte, trimCmd.lenBytes);
+                }
+                return length;
+            }
+            if (startPos > def.usableBytes) {
+                return length;
+            }
+
+            const usableLen = Math.min(length, def.usableBytes - startPos);
+            const src = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, usableLen);
+            let done = 0;
+            while (done < usableLen) {
+                const take = Math.min(usableLen - done, DISK_DATA_BYTES);
+                diskData.set(src.subarray(done, done + take), 0);
+                diskSabCall(DOP_WRITE, def.diskId, startPos + done, take);
+                done += take;
+            }
+            return length;
+        },
+    };
+
+    const blkMountType = {
+        mount() {
+            const root = FS.createNode(null, "/", S_IFDIR | 0o755, 0);
+            root.node_ops = dirOps;
+            return root;
+        },
+        syncfs(_mount, _populate, callback) {
+            try {
+                if (diskCtrl) {
+                    diskSabCall(DOP_FLUSH, 0, 0, 0);
+                    diskSabCall(DOP_FLUSH, 1, 0, 0);
+                    postStorageStats();
+                }
+                if (typeof callback === "function") callback(null);
+            } catch (err) {
+                if (typeof callback === "function") callback(err);
+            }
+        },
+    };
+
+    ensureMemfsDir(FS, "/disks", 0o755);
+    FS.mount(blkMountType, {}, "/disks");
+}
+
 /** Incoming `/dev/ttyS0` byte accumulator for `dl-guestd` frame parsing. */
 let rxBuffer = new Uint8Array(HEADER_LEN + MAX_FRAME_PAYLOAD * 2);
 let rxLen = 0;
@@ -706,10 +1138,7 @@ function installMemfsHooks(FS) {
     const probeFile = `${probeDir}/f`;
     FS.mkdir(probeDir, 0o755);
     FS.writeFile(probeFile, new Uint8Array(0));
-    const dirNode = FS.lookupPath(probeDir).node;
     const fileNode = FS.lookupPath(probeFile).node;
-    const dirOps = dirNode.node_ops;
-    const fileNodeOps = fileNode.node_ops;
     const fileStreamOps = fileNode.stream_ops;
 
     if (!fileStreamOps.__dlHooked) {
@@ -719,109 +1148,6 @@ function installMemfsHooks(FS) {
             const ret = origWrite.call(this, stream, buffer, offset, length, position, canOwn);
             if (!suppressOpfsMirror && stream && stream.node) {
                 inspectToolPortWrite(FS, stream.node);
-                try {
-                    const p = FS.getPath(stream.node);
-                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
-                        scheduleOpfsWrite(p, readMemfsNodeBytes(FS, stream.node));
-                    }
-                } catch (_) {}
-            }
-            return ret;
-        };
-    }
-
-    if (!fileNodeOps.__dlHooked) {
-        fileNodeOps.__dlHooked = true;
-        const origSetattr = fileNodeOps.setattr;
-        fileNodeOps.setattr = function (node, attr) {
-            const ret = origSetattr.call(this, node, attr);
-            if (!suppressOpfsMirror && attr && typeof attr.size === "number" && node) {
-                try {
-                    const p = FS.getPath(node);
-                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
-                        scheduleOpfsWrite(p, readMemfsNodeBytes(FS, node));
-                    }
-                } catch (_) {}
-            }
-            return ret;
-        };
-    }
-
-    if (!dirOps.__dlHooked) {
-        dirOps.__dlHooked = true;
-        const origMknod = dirOps.mknod;
-        dirOps.mknod = function (parent, name, mode, dev) {
-            const node = origMknod.call(this, parent, name, mode, dev);
-            if (!suppressOpfsMirror && node) {
-                try {
-                    const p = FS.getPath(node);
-                    if (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/")) {
-                        if ((mode & S_IFMT) === S_IFDIR) {
-                            scheduleOpfsMkdir(p);
-                        } else if ((mode & S_IFMT) === S_IFREG) {
-                            scheduleOpfsWrite(p, new Uint8Array(0));
-                        }
-                    }
-                } catch (_) {}
-            }
-            return node;
-        };
-
-        const origUnlink = dirOps.unlink;
-        dirOps.unlink = function (parent, name) {
-            let p = null;
-            if (!suppressOpfsMirror) {
-                try {
-                    const base = FS.getPath(parent);
-                    p = base === "/" ? `/${name}` : `${base}/${name}`;
-                } catch (_) {}
-            }
-            const ret = origUnlink.call(this, parent, name);
-            if (p && (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/"))) {
-                scheduleOpfsRemove(p);
-            }
-            return ret;
-        };
-
-        const origRmdir = dirOps.rmdir;
-        dirOps.rmdir = function (parent, name) {
-            let p = null;
-            if (!suppressOpfsMirror) {
-                try {
-                    const base = FS.getPath(parent);
-                    p = base === "/" ? `/${name}` : `${base}/${name}`;
-                } catch (_) {}
-            }
-            const ret = origRmdir.call(this, parent, name);
-            if (p && (p.startsWith("/host9p/workspace/") || p.startsWith("/host9p/root/"))) {
-                scheduleOpfsRemove(p);
-            }
-            return ret;
-        };
-
-        const origRename = dirOps.rename;
-        dirOps.rename = function (oldNode, newDir, newName) {
-            let oldPath = null;
-            if (!suppressOpfsMirror) {
-                try {
-                    oldPath = FS.getPath(oldNode);
-                } catch (_) {}
-            }
-            const ret = origRename.call(this, oldNode, newDir, newName);
-            if (!suppressOpfsMirror) {
-                try {
-                    const newPath = FS.getPath(oldNode);
-                    if (oldPath && oldPath !== newPath) {
-                        scheduleOpfsRemove(oldPath);
-                    }
-                    if (newPath.startsWith("/host9p/workspace/") || newPath.startsWith("/host9p/root/")) {
-                        if ((oldNode.mode & S_IFMT) === S_IFDIR) {
-                            scheduleOpfsMkdir(newPath);
-                        } else if ((oldNode.mode & S_IFMT) === S_IFREG) {
-                            scheduleOpfsWrite(newPath, readMemfsNodeBytes(FS, oldNode));
-                        }
-                    }
-                } catch (_) {}
             }
             return ret;
         };
@@ -1839,6 +2165,10 @@ async function handleBoot(msg) {
     const cfg = msg.config || {};
     currentBootEpoch = bootEpoch;
     activeConfig = cfg;
+    if (idleTrimTimer !== null) {
+        clearTimeout(idleTrimTimer);
+        idleTrimTimer = null;
+    }
     rxLen = 0;
     ptyRxQueue.length = 0;
     ptyRxOffset = 0;
@@ -1850,8 +2180,18 @@ async function handleBoot(msg) {
         );
     }
 
-    await initOpfsHandles(cfg.opfsRootDir);
-    const homeSnapshot = opfsLinuxHome ? await snapshotOpfsTree(opfsLinuxHome) : [];
+    const diskInit = await initDiskWorkerAndSab(cfg);
+    let legacyRootSnap = [];
+    let legacyWsSnap = [];
+    if (diskInit.hasLegacyData) {
+        await initOpfsHandles(cfg.opfsRootDir);
+        if (opfsLinuxHome) {
+            legacyRootSnap = await snapshotOpfsTree(opfsLinuxHome);
+        }
+        if (opfsWorkspacesRoot) {
+            legacyWsSnap = await snapshotOpfsTree(opfsWorkspacesRoot);
+        }
+    }
 
     if (!cfg.qemuJsUrl || !cfg.qemuWasmUrl || !cfg.bzimageUrl || !cfg.initrdUrl) {
         throw new Error("Missing required QEMU x86_64 asset URLs in WasmTerminalOptions");
@@ -1895,64 +2235,57 @@ async function handleBoot(msg) {
         throw new Error("QEMU WASM loader module did not export a default initializer");
     }
 
-    const memArg = `${Number.isInteger(cfg.memoryMiB) && cfg.memoryMiB > 0 ? cfg.memoryMiB : 512}M`;
+    const requestedMem = Math.min(
+        2047,
+        Number.isInteger(cfg.memoryMiB) && cfg.memoryMiB > 0 ? cfg.memoryMiB : 2047
+    );
+    const memTiers = [];
+    for (const m of [requestedMem, 1024, 512]) {
+        if (m <= requestedMem && !memTiers.includes(m)) memTiers.push(m);
+    }
     const smpArg = String(Number.isInteger(cfg.cpuCores) && cfg.cpuCores > 0 ? cfg.cpuCores : 2);
-    const tuneText = [
+    const cpuModelArg =
+        typeof cfg.cpuFlags === "string" && cfg.cpuFlags.length > 0
+            ? cfg.cpuFlags
+            : "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+cx16,+rdrand,+bmi1,+bmi2,+erms";
+    const defaultChain = wasmTailCallsSupported() ? "chain=1" : "chain=2";
+    const ua = (globalScope.navigator && globalScope.navigator.userAgent) || "";
+    const isWebKit = /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|Firefox/i.test(ua);
+    const defaultTuneLines = [
         "max=40000",
-        "chain=2",
+        defaultChain,
         "tsc=1",
         "fasttci=1",
         "lazywasm=1",
-        "share=1",
-        "gcmem=300",
-    ].join("\n") + "\n";
+        "hotshare=1",
+        "gflush=4",
+        "tlbmin=10",
+        "tlbgrow=13",
+        "deoptfast=1",
+        "lddeopt=1",
+        "hammock=1",
+        "xmmcache=31",
+    ];
+    if (isWebKit) {
+        defaultTuneLines.push("share=1", "gcmem=300");
+    }
+    const tuneLines = Array.isArray(cfg.tuneLines) && cfg.tuneLines.length > 0
+        ? cfg.tuneLines
+        : defaultTuneLines;
+    const tuneText = tuneLines.join("\n") + "\n";
 
-    const modArg = {
-        mainScriptUrlOrBlob: qemuJsUrlWithNoGc,
-        locateFile(path) {
-            if (path.endsWith(".wasm")) return cfg.qemuWasmUrl;
-            return new URL(path, qemuJsUrlWithNoGc).toString();
-        },
-        pty: customPty,
-        print(text) {
-            console.log("[qemu]", text);
-        },
-        printErr(text) {
-            console.warn("[qemu:err]", text);
-        },
-        preRun: [
-            function (mod) {
-                const FS = mod.FS;
-                qemuFS = FS;
-                writeMemfsFile(FS, "/bootbox-tune", textEncoder.encode(tuneText), 0o644);
-                ensureMemfsDir(FS, "/pack", 0o755);
-                for (const [name, buf] of romBuffers) {
-                    writeMemfsFile(FS, `/pack/${name}`, new Uint8Array(buf), 0o644);
-                }
-                writeMemfsFile(FS, "/pack/bzImage", new Uint8Array(bzImageBuf), 0o644);
-                writeMemfsFile(FS, "/pack/initrd.img", new Uint8Array(initrdBuf), 0o644);
-
-                ensureMemfsDir(FS, "/host9p", 0o755);
-                ensureMemfsDir(FS, "/host9p/workspace", 0o755);
-                ensureMemfsDir(FS, "/host9p/root", 0o700);
-                ensureMemfsDir(FS, "/host9p/dl-port", 0o755);
-                if (dlBashBuf) {
-                    ensureMemfsDir(FS, "/host9p/dl-bin", 0o755);
-                    writeMemfsFile(FS, "/host9p/dl-bin/dl-bash", new Uint8Array(dlBashBuf), 0o755);
-                }
-                populateMemfsFromSnapshot(FS, "/host9p/root", homeSnapshot);
-                installMemfsHooks(FS);
-                installTtyPollOverride(mod);
-            },
-        ],
-        arguments: [
+    let instance = null;
+    let chosenMem = memTiers[memTiers.length - 1];
+    let lastBootErr = null;
+    for (const memMiB of memTiers) {
+        const qemuArgs = [
             "-object",
             "main-loop,id=mainloop0,thread-pool-max=4",
             "-nographic",
             "-cpu",
-            "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+cx16,+rdrand",
+            cpuModelArg,
             "-m",
-            memArg,
+            `${memMiB}M`,
             "-accel",
             "tcg,tb-size=256,thread=multi",
             "-smp",
@@ -1964,17 +2297,103 @@ async function handleBoot(msg) {
             "-initrd",
             "/pack/initrd.img",
             "-append",
-            "quiet loglevel=3 init_on_alloc=0 console=ttyS0,115200n8 lpj=1000000 nokaslr nohz=on nowatchdog nosoftlockup audit=0 mitigations=off tsc=reliable no_timer_check cryptomgr.notests random.trust_cpu=on rdinit=/init",
+            "quiet loglevel=3 console=ttyS0,115200n8 lpj=1000000 nohz=on preempt=none tsc=reliable no_timer_check random.trust_cpu=on rdinit=/init",
             "-virtfs",
             "local,path=/host9p,mount_tag=host9p,security_model=passthrough,id=host9p",
             "-netdev",
             "socket,id=vmnic,connect=127.0.0.1:7002",
             "-device",
             "virtio-net-pci,netdev=vmnic,mac=02:00:00:00:00:01,romfile=",
-        ],
-    };
+        ];
+        if (diskInit.ready) {
+            qemuArgs.push(
+                "-drive",
+                "file=/disks/ssd.img,format=raw,if=none,id=vd0,cache=writeback",
+                "-device",
+                "virtio-blk-pci,drive=vd0,romfile=",
+                "-drive",
+                "file=/disks/swap.img,format=raw,if=none,id=vd1,cache=writeback",
+                "-device",
+                "virtio-blk-pci,drive=vd1,romfile="
+            );
+        }
 
-    const instance = await initQemu(modArg);
+        const modArg = {
+            mainScriptUrlOrBlob: qemuJsUrlWithNoGc,
+            locateFile(path) {
+                if (path.endsWith(".wasm")) {
+                    return globalScope.location
+                        ? new URL(cfg.qemuWasmUrl, globalScope.location.href).toString()
+                        : cfg.qemuWasmUrl;
+                }
+                return new URL(path, qemuJsUrlWithNoGc).toString();
+            },
+            pty: customPty,
+            print(text) {
+                console.log("[qemu]", text);
+            },
+            printErr(text) {
+                console.warn("[qemu:err]", text);
+            },
+            preRun: [
+                function (mod) {
+                    const FS = mod.FS;
+                    qemuFS = FS;
+                    writeMemfsFile(FS, "/bootbox-tune", textEncoder.encode(tuneText), 0o644);
+                    ensureMemfsDir(FS, "/pack", 0o755);
+                    for (const [name, buf] of romBuffers) {
+                        writeMemfsFile(FS, `/pack/${name}`, new Uint8Array(buf), 0o644);
+                    }
+                    writeMemfsFile(FS, "/pack/bzImage", new Uint8Array(bzImageBuf), 0o644);
+                    writeMemfsFile(FS, "/pack/initrd.img", new Uint8Array(initrdBuf), 0o644);
+
+                    if (diskInit.ready) {
+                        mountOpfsBlockDevices(FS);
+                    }
+
+                    ensureMemfsDir(FS, "/host9p", 0o755);
+                    ensureMemfsDir(FS, "/host9p/dl-port", 0o755);
+                    if (dlBashBuf) {
+                        ensureMemfsDir(FS, "/host9p/dl-bin", 0o755);
+                        writeMemfsFile(FS, "/host9p/dl-bin/dl-bash", new Uint8Array(dlBashBuf), 0o755);
+                    }
+                    if (legacyRootSnap.length > 0 || legacyWsSnap.length > 0) {
+                        ensureMemfsDir(FS, "/host9p/legacy-migrate", 0o755);
+                        if (legacyRootSnap.length > 0) {
+                            populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/root", legacyRootSnap);
+                        }
+                        if (legacyWsSnap.length > 0) {
+                            populateMemfsFromSnapshot(FS, "/host9p/legacy-migrate/workspaces", legacyWsSnap);
+                        }
+                    }
+                    installMemfsHooks(FS);
+                    installTtyPollOverride(mod);
+                },
+            ],
+            arguments: qemuArgs,
+        };
+
+        try {
+            instance = await initQemu(modArg);
+            chosenMem = memMiB;
+            break;
+        } catch (err) {
+            lastBootErr = err;
+            const text = err && err.message ? err.message : String(err);
+            const isOom =
+                err instanceof RangeError ||
+                /out of memory|could not allocate|WebAssembly\.Memory|Aborted\(OOM\)/i.test(text);
+            if (!isOom || memMiB === memTiers[memTiers.length - 1]) {
+                throw err;
+            }
+            console.warn(`[dl-vm-worker] ${memMiB} MiB allocation failed (${text}); retrying lower tier`);
+        }
+    }
+    if (!instance) {
+        throw lastBootErr || new Error("Failed to initialize QEMU instance");
+    }
+
+    actualBootMemoryMiB = chosenMem;
     qemuInstance = instance;
     if (instance.FS && !qemuFS) {
         qemuFS = instance.FS;
@@ -1986,6 +2405,9 @@ async function handleBoot(msg) {
         bootEpoch,
         arch: "x86_64",
         snapshotRestored: false,
+        actualMemoryMiB: actualBootMemoryMiB,
+        ssdBacked: diskInit.ready,
+        storageStats: snapshotStorageStats(),
     });
 }
 
@@ -2380,6 +2802,27 @@ function handleHostMessage(msg) {
         return;
     }
 
+    if (msg.op === "get_storage_stats") {
+        postStorageStats();
+        return;
+    }
+
+    if (msg.op === "schedule_idle_trim_ping") {
+        if (idleTrimTimer !== null) {
+            clearTimeout(idleTrimTimer);
+            idleTrimTimer = null;
+        }
+        const delayMs = Math.max(250, Number(msg.delayMs) || 1000);
+        const epoch = msg.bootEpoch;
+        idleTrimTimer = setTimeout(() => {
+            idleTrimTimer = null;
+            if (epoch === currentBootEpoch) {
+                postToHost({ type: "idle_trim_tick", bootEpoch: epoch });
+            }
+        }, delayMs);
+        return;
+    }
+
     workerCmdQueue = workerCmdQueue.then(async () => {
         try {
             switch (msg.op) {
@@ -2391,6 +2834,18 @@ function handleHostMessage(msg) {
                     break;
                 case "read_workspace_file":
                     await handleReadWorkspaceFile(msg);
+                    break;
+                case "flush_storage":
+                    if (diskCtrl) {
+                        diskSabCall(DOP_FLUSH, 0, 0, 0);
+                        postStorageStats();
+                    }
+                    break;
+                case "flush_after_trim":
+                    if (diskCtrl) {
+                        diskSabCall(DOP_TRIM_COMPLETE, 0, 0, 0);
+                        postStorageStats();
+                    }
                     break;
                 case "guest_frame":
                     if (msg.bootEpoch === currentBootEpoch && msg.frame) {

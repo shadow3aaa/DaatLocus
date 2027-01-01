@@ -1,0 +1,89 @@
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -84,6 +84,10 @@
+ 
+ 	/* For zoned device */
+ 	unsigned int zone_sectors;
++
++	/* DaatLocus trailing-4KiB discard doorbell */
++	bool dl_trim_doorbell;
++	u64 dl_trim_sector;
+ };
+ 
+ struct virtblk_req {
+@@ -106,6 +110,7 @@
+ 	} in_hdr;
+ 
+ 	size_t in_hdr_len;
++	u8 dl_trim_buf[SECTOR_SIZE];
+ 
+ 	struct sg_table sg_table;
+ 	struct scatterlist sg[];
+@@ -410,6 +415,28 @@
+ 	blk_status_t status;
+ 	int num;
+ 
++	if (req_op(req) == REQ_OP_DISCARD && vblk->dl_trim_doorbell) {
++		__le64 start_byte = cpu_to_le64((u64)blk_rq_pos(req) << SECTOR_SHIFT);
++		__le64 len_bytes = cpu_to_le64((u64)blk_rq_bytes(req));
++
++		memset(vbr->dl_trim_buf, 0, sizeof(vbr->dl_trim_buf));
++		memcpy(vbr->dl_trim_buf, "DLTRIM01", 8);
++		memcpy(vbr->dl_trim_buf + 8, &start_byte, sizeof(start_byte));
++		memcpy(vbr->dl_trim_buf + 16, &len_bytes, sizeof(len_bytes));
++		vbr->out_hdr.ioprio = cpu_to_virtio32(vblk->vdev, req_get_ioprio(req));
++		vbr->out_hdr.type = cpu_to_virtio32(vblk->vdev, VIRTIO_BLK_T_OUT);
++		vbr->out_hdr.sector = cpu_to_virtio64(vblk->vdev, vblk->dl_trim_sector);
++		vbr->in_hdr.status = 0;
++		vbr->in_hdr_len = sizeof(vbr->in_hdr.status);
++		memset(&vbr->sg_table, 0, sizeof(vbr->sg_table));
++		sg_init_one(vbr->sg, vbr->dl_trim_buf, sizeof(vbr->dl_trim_buf));
++		vbr->sg_table.sgl = vbr->sg;
++		vbr->sg_table.nents = 1;
++		vbr->sg_table.orig_nents = 1;
++		blk_mq_start_request(req);
++		return BLK_STS_OK;
++	}
++
+ 	status = virtblk_setup_cmd(vblk->vdev, req, vbr);
+ 	if (unlikely(status))
+ 		return status;
+@@ -921,6 +948,10 @@
+ 
+ 	/* Host must always specify the capacity. */
+ 	virtio_cread(vdev, struct virtio_blk_config, capacity, &capacity);
++	if (vblk->dl_trim_doorbell && capacity > 4096 && (capacity & 4095) == 8) {
++		capacity -= 8;
++		vblk->dl_trim_sector = capacity;
++	}
+ 
+ 	nblocks = DIV_ROUND_UP_ULL(capacity, queue_logical_block_size(q) >> 9);
+ 
+@@ -1497,9 +1528,27 @@
+ 	if (err)
+ 		goto out_free_vq;
+ 
++	vblk->dl_trim_doorbell = false;
++	vblk->dl_trim_sector = 0;
++	{
++		u64 raw_cap = 0;
++
++		virtio_cread(vdev, struct virtio_blk_config, capacity, &raw_cap);
++		if (raw_cap > 4096 && (raw_cap & 4095) == 8) {
++			vblk->dl_trim_doorbell = true;
++			vblk->dl_trim_sector = raw_cap - 8;
++		}
++	}
++
+ 	err = virtblk_read_limits(vblk, &lim);
+ 	if (err)
+ 		goto out_free_tags;
++
++	if (vblk->dl_trim_doorbell) {
++		lim.max_hw_discard_sectors = UINT_MAX >> 9;
++		lim.max_discard_segments = 1;
++		lim.discard_granularity = 4096;
++	}
+ 
+ 	if (virtblk_get_cache_mode(vdev))
+ 		lim.features |= BLK_FEAT_WRITE_CACHE;

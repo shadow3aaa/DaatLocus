@@ -1,4 +1,5 @@
-"""Prepare 64-bit x86_64 Linux guest binaries, Alpine initramfs, QEMU-Wasm assets, and WASM site for DaatLocus Web.
+"""Prepare 64-bit x86_64 Linux guest binaries, stripped Linux 6.12 LTS kernel,
+sparse 32 GiB ext4 seed, Alpine initramfs, QEMU-Wasm assets, and WASM site for DaatLocus Web.
 
 Symmetric counterpart to `dl-app/android/prepare.py`:
 1. Cross-compiles `dl-guestd.c` to static `x86_64-linux-musl` ELF64 (`EM_X86_64 == 62`) via `zig cc`.
@@ -7,19 +8,19 @@ Symmetric counterpart to `dl-app/android/prepare.py`:
    `tool_port` RPC client support.
 3. Fetches and SHA-256-verifies pinned `qemu-system-x86_64.wasm` + `qemu-x86_64.js` (GPL-2.0,
    from `yu314-coder/Bootbox` build of `ktock/qemu-wasm`), PC-BIOS ROMs (`ktock/qemu-wasm`),
-   `fzstd` (MIT), Alpine Linux v3.24 `x86_64` minirootfs, and `linux-virt` kernel + `virtio-9p`
-   and `virtio-net` modules, preserving third-party license texts under `third-party/`.
-4. Strips optional PKCS#7 module signatures after APK SHA-256 verification so guest `insmod`
-   completes immediately under Wasm TCG, then packs the full Alpine `x86_64` minirootfs,
-   modules, `/sbin/dl-guestd`, `/dl-bin/dl-bash` + 96 applet symlinks, and `/init` into a
-   single Zstandard-compressed SVR4 `newc` CPIO image (`linux/initrd.img.zst`).
-5. With `--build-wasm`, compiles `dl-app` for `wasm32-unknown-unknown`, runs `wasm-bindgen`
+   `fzstd` (MIT), Alpine Linux v3.24 `x86_64` minirootfs, and Linux 6.12.20 LTS kernel source.
+4. Builds (and content-hash caches) a stripped built-in-driver `x86_64` `bzImage` with
+   `dl-app/web/kernel/dl-x86_64.config` and `virtio-blk-trim-doorbell.patch` (zero loadable
+   modules, no stack auto-zero/mitigations/paravirt overhead, trailing-4 KiB discard doorbell).
+5. Packs the Alpine `x86_64` minirootfs, `/sbin/dl-guestd`, `/dl-bin/dl-bash` + 96 applet
+   symlinks, and `/init` into `linux/initrd.img.zst`, and emits a tiny Zstd-compressed sparse
+   32 GiB `ext4` extent seed (`linux/ssd-seed.bin.zst`) for first-boot OPFS SSD provisioning.
+6. With `--build-wasm`, compiles `dl-app` for `wasm32-unknown-unknown`, runs `wasm-bindgen`
    (and optional `wasm-opt`), writes `.nojekyll`, stamps asset content hashes into `index.html`,
    and verifies GitHub Pages size quotas.
 """
 
 import argparse
-import gzip
 from hashlib import sha256
 import json
 import os
@@ -31,6 +32,7 @@ import stat
 import struct
 import subprocess
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -46,8 +48,17 @@ ALPINE_BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
 ALPINE_VERSION = "3.24.4"
 ALPINE_MINIROOTFS_REL = f"releases/x86_64/alpine-minirootfs-{ALPINE_VERSION}-x86_64.tar.gz"
 ALPINE_MINIROOTFS_SHA256 = "cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012"
-ALPINE_LINUX_VIRT_APK = "linux-virt-6.18.71-r0.apk"
-ALPINE_LINUX_VIRT_SHA256 = "8101fae26b5d3e66a1975b09959fb578b6fccea2ef896d4adb757da70dd4b6b2"
+
+KERNEL_VERSION = "6.12.20"
+KERNEL_TARBALL_NAME = f"linux-{KERNEL_VERSION}.tar.xz"
+KERNEL_URL = f"https://cdn.kernel.org/pub/linux/kernel/v6.x/{KERNEL_TARBALL_NAME}"
+KERNEL_SHA256 = "230e89b07b0ab82e74f07ecc1bee3105dca81d0ef4a97f900929c407249b6ac7"
+KERNEL_CONFIG_FRAGMENT = HERE / "kernel/dl-x86_64.config"
+KERNEL_TRIM_PATCH = HERE / "kernel/virtio-blk-trim-doorbell.patch"
+
+SSD_DISK_BYTES = 32 * 1024 * 1024 * 1024
+SSD_CHUNK_BYTES = 2 * 1024 * 1024
+SSD_SEED_MAGIC = b"DLSD0001"
 
 BOOTBOX_COMMIT = "1b73309b4112f92fb259ee85f6fb742415b529f6"
 BOOTBOX_RAW_BASE = f"https://raw.githubusercontent.com/yu314-coder/Bootbox/{BOOTBOX_COMMIT}"
@@ -75,19 +86,6 @@ V86_COMMIT = "d7a5364d4c760cd9f758a3b5fe6654180f3c1e80"
 V86_LICENSE_URL = f"https://raw.githubusercontent.com/copy/v86/{V86_COMMIT}/LICENSE"
 V86_LICENSE_SHA256 = "3f61ba65e3215b09ef264ba8d777d73c19644309fbb705967634eb5147e500a0"
 
-MODULE_SIG_MAGIC = b"~Module signature appended~\n"
-
-INITRD_MODULES = (
-    ("kernel/fs/netfs/netfs.ko", "lib/modules/netfs.ko"),
-    ("kernel/net/9p/9pnet.ko", "lib/modules/9pnet.ko"),
-    ("kernel/net/9p/9pnet_virtio.ko", "lib/modules/9pnet_virtio.ko"),
-    ("kernel/fs/9p/9p.ko", "lib/modules/9p.ko"),
-    ("kernel/net/core/failover.ko", "lib/modules/failover.ko"),
-    ("kernel/drivers/net/net_failover.ko", "lib/modules/net_failover.ko"),
-    ("kernel/drivers/net/virtio_net.ko", "lib/modules/virtio_net.ko"),
-    ("kernel/net/packet/af_packet.ko", "lib/modules/af_packet.ko"),
-)
-
 PAGES_MAX_FILE_BYTES = 95 * 1024 * 1024
 PAGES_MAX_SITE_BYTES = 950 * 1024 * 1024
 
@@ -113,7 +111,7 @@ def fetch_url(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
         if expected_sha256 is None or sha256(dest.read_bytes()).hexdigest() == expected_sha256:
             return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "DaatLocus-WebPrepare/2.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "DaatLocus-WebPrepare/3.0"})
     with urllib.request.urlopen(req, timeout=180) as resp:
         data = resp.read()
     if expected_sha256 is not None:
@@ -124,41 +122,119 @@ def fetch_url(url: str, dest: Path, expected_sha256: str | None = None) -> Path:
     return dest
 
 
-def fetch_alpine_linux_virt(cache_dir: Path) -> Path:
-    pinned_dest = cache_dir / ALPINE_LINUX_VIRT_APK
-    pinned_url = f"{ALPINE_BASE}/main/x86_64/{ALPINE_LINUX_VIRT_APK}"
-    try:
-        return fetch_url(pinned_url, pinned_dest, ALPINE_LINUX_VIRT_SHA256)
-    except urllib.error.HTTPError as err:
-        if err.code != 404:
-            raise
+def build_stripped_kernel() -> Path:
+    cache_dir = OUT / "cache/kernel"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    config_bytes = KERNEL_CONFIG_FRAGMENT.read_bytes()
+    patch_bytes = KERNEL_TRIM_PATCH.read_bytes()
+    key = sha256(
+        KERNEL_SHA256.encode("ascii") + b"\0" + config_bytes + b"\0" + patch_bytes
+    ).hexdigest()[:16]
+    cached_bzimage = cache_dir / f"bzImage-{KERNEL_VERSION}-{key}"
+    if cached_bzimage.is_file() and cached_bzimage.stat().st_size > 1_000_000:
+        print(f"Using cached stripped kernel: {cached_bzimage}")
+        return cached_bzimage
 
-    # Alpine rotates `main/x86_64/` to newer patch builds; fall back to `APKINDEX.tar.gz`.
-    index_path = fetch_url(
-        f"{ALPINE_BASE}/main/x86_64/APKINDEX.tar.gz",
-        cache_dir / "APKINDEX-x86_64.tar.gz",
-    )
-    with tarfile.open(index_path, mode="r:gz") as tf:
-        index_bytes = tf.extractfile("APKINDEX").read()
+    tarball = fetch_url(KERNEL_URL, cache_dir / KERNEL_TARBALL_NAME, KERNEL_SHA256)
+    with tempfile.TemporaryDirectory(prefix="dl-kernel-build-") as tmp_root:
+        tmp_path = Path(tmp_root)
+        subprocess.run(
+            ["tar", "-xJf", str(tarball), "-C", str(tmp_path)],
+            check=True,
+        )
+        src_dir = tmp_path / f"linux-{KERNEL_VERSION}"
+        subprocess.run(
+            ["patch", "-p1", "-d", str(src_dir), "-i", str(KERNEL_TRIM_PATCH)],
+            check=True,
+        )
+        make_env = os.environ.copy()
+        make_env["KBUILD_BUILD_USER"] = "daat-locus"
+        make_env["KBUILD_BUILD_HOST"] = "build"
+        make_env["ARCH"] = "x86_64"
+        subprocess.run(["make", "x86_64_defconfig"], cwd=src_dir, env=make_env, check=True)
+        subprocess.run(
+            ["./scripts/kconfig/merge_config.sh", "-m", ".config", str(KERNEL_CONFIG_FRAGMENT)],
+            cwd=src_dir,
+            env=make_env,
+            check=True,
+        )
+        subprocess.run(["make", "olddefconfig"], cwd=src_dir, env=make_env, check=True)
+        nproc = str(os.cpu_count() or 2)
+        subprocess.run(["make", f"-j{nproc}", "bzImage"], cwd=src_dir, env=make_env, check=True)
+        built = src_dir / "arch/x86/boot/bzImage"
+        if not built.is_file():
+            raise RuntimeError(f"Kernel build succeeded without producing {built}")
+        shutil.copyfile(built, cached_bzimage)
+        print(f"Built stripped Linux {KERNEL_VERSION} bzImage: {cached_bzimage.stat().st_size / (1024 * 1024):.2f} MiB")
+    return cached_bzimage
 
-    version = None
-    for stanza in index_bytes.decode("utf-8", "replace").split("\n\n"):
-        fields = {}
-        for line in stanza.splitlines():
-            if len(line) >= 2 and line[1] == ":":
-                fields[line[0]] = line[2:]
-        if fields.get("P") == "linux-virt" and "V" in fields:
-            version = fields["V"]
-            break
-    if not version:
-        raise RuntimeError("Could not locate P:linux-virt in Alpine main/x86_64 APKINDEX")
 
-    apk_name = f"linux-virt-{version}.apk"
-    dest = fetch_url(f"{ALPINE_BASE}/main/x86_64/{apk_name}", cache_dir / apk_name)
-    with tarfile.open(dest, mode="r:gz", ignore_zeros=True) as tf:
-        if "boot/vmlinuz-virt" not in tf.getnames():
-            raise RuntimeError(f"{apk_name} does not contain boot/vmlinuz-virt")
-    return dest
+def build_ssd_seed(dest: Path) -> None:
+    mkfs_ext4 = shutil.which("mkfs.ext4") or "/usr/sbin/mkfs.ext4"
+    if not Path(mkfs_ext4).is_file():
+        raise SystemExit("`mkfs.ext4` (e2fsprogs) is required to build linux/ssd-seed.bin.zst")
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise SystemExit("`zstd` CLI is required to compress linux/ssd-seed.bin.zst")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="dl-ssd-seed-") as tmp_root:
+        tmp_path = Path(tmp_root)
+        img = tmp_path / "ssd.img"
+        raw_seed = tmp_path / "ssd-seed.bin"
+        with open(img, "wb") as f:
+            f.truncate(SSD_DISK_BYTES)
+        subprocess.run(
+            [
+                mkfs_ext4, "-q", "-F",
+                "-b", "4096",
+                "-i", "65536",
+                "-m", "0",
+                "-O", "sparse_super2,extent,64bit,flex_bg",
+                "-J", "size=16",
+                "-L", "dl-ssd",
+                "-E", "lazy_itable_init=1,lazy_journal_init=1",
+                str(img),
+            ],
+            check=True,
+        )
+        extents: list[tuple[int, bytes]] = []
+        with open(img, "rb") as f:
+            fd = f.fileno()
+            pos = 0
+            while pos < SSD_DISK_BYTES:
+                try:
+                    data_pos = os.lseek(fd, pos, os.SEEK_DATA)
+                except OSError:
+                    break
+                try:
+                    hole_pos = os.lseek(fd, data_pos, os.SEEK_HOLE)
+                except OSError:
+                    hole_pos = SSD_DISK_BYTES
+                cur = data_pos
+                while cur < hole_pos:
+                    take = min(hole_pos - cur, SSD_CHUNK_BYTES)
+                    os.lseek(fd, cur, os.SEEK_SET)
+                    payload = f.read(take)
+                    if payload and any(payload):
+                        extents.append((cur, payload))
+                    cur += take
+                pos = hole_pos
+
+        with open(raw_seed, "wb") as out_f:
+            out_f.write(struct.pack("<8sQII", SSD_SEED_MAGIC, SSD_DISK_BYTES, SSD_CHUNK_BYTES, len(extents)))
+            for off, payload in extents:
+                out_f.write(struct.pack("<QI", off, len(payload)))
+                out_f.write(payload)
+
+        subprocess.run(
+            [zstd_bin, "-19", "-T0", "-q", "-f", str(raw_seed), "-o", str(dest)],
+            check=True,
+        )
+        print(
+            f"Built sparse 32 GiB ext4 seed: {len(extents)} extents, "
+            f"{raw_seed.stat().st_size / 1024:.1f} KiB raw -> {dest.stat().st_size / 1024:.1f} KiB zst"
+        )
 
 
 def verify_x86_64_static_elf(path: Path) -> None:
@@ -302,6 +378,7 @@ def stage_web_shell_files() -> None:
         "coi-sw.js",
         "dl-vm-host.html",
         "opfs-sync-worker.js",
+        "opfs-disk-worker.js",
         "dl-vm-worker.js",
     ):
         shutil.copyfile(HERE / filename, SITE / filename)
@@ -419,35 +496,6 @@ class CpioNewcBuilder:
                 raw_tmp.unlink()
 
 
-def extract_kernel_and_modules(linux_virt_apk: Path) -> tuple[bytes, dict[str, bytes]]:
-    bzimage = None
-    modules: dict[str, bytes] = {}
-    with tarfile.open(linux_virt_apk, mode="r:gz", ignore_zeros=True) as tf:
-        for member in tf.getmembers():
-            norm = member.name.lstrip("./")
-            if norm == "boot/vmlinuz-virt":
-                extracted = tf.extractfile(member)
-                if extracted is None:
-                    raise RuntimeError("Failed to read boot/vmlinuz-virt from linux-virt apk")
-                bzimage = extracted.read()
-                continue
-            for suffix, dest_path in INITRD_MODULES:
-                if norm.endswith("/" + suffix) or norm.endswith("/" + suffix + ".gz"):
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        raise RuntimeError(f"Failed to read {member.name} from linux-virt apk")
-                    raw = extracted.read()
-                    if norm.endswith(".gz"):
-                        raw = gzip.decompress(raw)
-                    modules[dest_path] = strip_module_signature(raw)
-    if bzimage is None:
-        raise RuntimeError(f"Missing boot/vmlinuz-virt in {linux_virt_apk}")
-    missing = [dest_path for _, dest_path in INITRD_MODULES if dest_path not in modules]
-    if missing:
-        raise RuntimeError(f"Missing required kernel modules in {linux_virt_apk}: {missing}")
-    return bzimage, modules
-
-
 def build_initramfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
     cache = OUT / "cache/alpine"
     minirootfs = fetch_url(
@@ -455,12 +503,13 @@ def build_initramfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
         cache / PurePosixPath(ALPINE_MINIROOTFS_REL).name,
         ALPINE_MINIROOTFS_SHA256,
     )
-    linux_virt_apk = fetch_alpine_linux_virt(cache)
-    bzimage, modules = extract_kernel_and_modules(linux_virt_apk)
-    (LINUX_DIR / "bzImage").write_bytes(bzimage)
+    bzimage_path = build_stripped_kernel()
+    shutil.copyfile(bzimage_path, LINUX_DIR / "bzImage")
+    build_ssd_seed(LINUX_DIR / "ssd-seed.bin.zst")
+    THIRD_PARTY.mkdir(parents=True, exist_ok=True)
     (THIRD_PARTY / "alpine-source.txt").write_text(
         f"Alpine Linux {ALPINE_VERSION} x86_64: {ALPINE_BASE}/releases/x86_64/\n"
-        f"Kernel package: {ALPINE_BASE}/main/x86_64/{linux_virt_apk.name}\n",
+        f"Linux kernel {KERNEL_VERSION} (GPL-2.0): {KERNEL_URL}\n",
         encoding="utf-8",
     )
 
@@ -506,15 +555,13 @@ def build_initramfs(guestd_bin: Path, dl_bash_bin: Path) -> None:
         ("sys", 0o555),
         ("tmp", 0o1777),
         ("mnt/host9p", 0o755),
+        ("mnt/ssd", 0o755),
         ("root", 0o700),
+        ("workspaces", 0o755),
         ("dl-bin", 0o755),
         ("dl-port", 0o755),
-        ("lib/modules", 0o755),
     ):
         cpio.ensure_dir(d, mode)
-
-    for _, dest_path in INITRD_MODULES:
-        cpio.add_file(dest_path, modules[dest_path], 0o644)
 
     cpio.add_file("sbin/dl-guestd", guestd_bin.read_bytes(), 0o755)
     cpio.add_file("dl-bin/dl-bash", dl_bash_bin.read_bytes(), 0o755)
@@ -640,6 +687,7 @@ def verify_pages_bundle(require_wasm: bool) -> None:
         SITE / "coi-sw.js",
         SITE / "dl-vm-host.html",
         SITE / "opfs-sync-worker.js",
+        SITE / "opfs-disk-worker.js",
         SITE / "dl-vm-worker.js",
         LINUX_DIR / "qemu-x86_64.js",
         LINUX_DIR / "qemu-system-x86_64.wasm",
@@ -651,6 +699,7 @@ def verify_pages_bundle(require_wasm: bool) -> None:
         LINUX_DIR / "efi-virtio.rom",
         LINUX_DIR / "bzImage",
         LINUX_DIR / "initrd.img.zst",
+        LINUX_DIR / "ssd-seed.bin.zst",
     ]
     if require_wasm:
         required.extend([SITE / "pkg/dl_app_lib.js", SITE / "pkg/dl_app_lib_bg.wasm"])
@@ -697,6 +746,7 @@ VERSIONED_SITE_ASSETS = (
     "coi-sw.js",
     "dl-vm-host.html",
     "opfs-sync-worker.js",
+    "opfs-disk-worker.js",
     "dl-vm-worker.js",
     "pkg/dl_app_lib.js",
     "pkg/dl_app_lib_bg.wasm",
@@ -710,6 +760,7 @@ VERSIONED_SITE_ASSETS = (
     "linux/efi-virtio.rom",
     "linux/bzImage",
     "linux/initrd.img.zst",
+    "linux/ssd-seed.bin.zst",
 )
 
 

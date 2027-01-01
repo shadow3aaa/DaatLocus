@@ -275,6 +275,7 @@
         window.__DL_WEB_CONFIG__ = Object.freeze({
             opfsRootDir: "daat-locus-v1",
             opfsWorkerUrl: resolveAsset("opfs-sync-worker.js"),
+            opfsDiskWorkerUrl: resolveAsset("opfs-disk-worker.js"),
             vmHostHtmlUrl: resolveAsset("dl-vm-host.html"),
             vmWorkerUrl: resolveAsset("dl-vm-worker.js"),
             corsProxyUrl: "https://dl-gateway.shadow3.work/_dl_proxy?url={url}",
@@ -290,6 +291,7 @@
                 efiVirtioUrl: resolveAsset("linux/efi-virtio.rom"),
                 bzimageUrl: resolveAsset("linux/bzImage"),
                 initrdUrl: resolveAsset("linux/initrd.img.zst"),
+                ssdSeedUrl: resolveAsset("linux/ssd-seed.bin.zst"),
             }),
         });
 
