@@ -158,7 +158,17 @@ def build_stripped_kernel() -> Path:
             env=make_env,
             check=True,
         )
+        subprocess.run(["./scripts/config", "--disable", "WERROR"], cwd=src_dir, env=make_env, check=True)
         subprocess.run(["make", "olddefconfig"], cwd=src_dir, env=make_env, check=True)
+        flag_probe = subprocess.run(
+            ["gcc", "-x", "c", "-Werror", "-Wno-unterminated-string-initialization", "-c", "/dev/null", "-o", "/dev/null"],
+            capture_output=True,
+            check=False,
+        )
+        if flag_probe.returncode == 0:
+            existing_kcflags = make_env.get("KCFLAGS", "").strip()
+            flag = "-Wno-unterminated-string-initialization"
+            make_env["KCFLAGS"] = f"{existing_kcflags} {flag}".strip() if existing_kcflags else flag
         nproc = str(os.cpu_count() or 2)
         subprocess.run(["make", f"-j{nproc}", "bzImage"], cwd=src_dir, env=make_env, check=True)
         built = src_dir / "arch/x86/boot/bzImage"
